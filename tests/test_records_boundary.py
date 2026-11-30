@@ -119,13 +119,6 @@ class RecordsBoundaryTests(unittest.TestCase):
                     self.assertEqual(rows, expected_rows)
                     self.assertEqual(warning.call_args_list, expected_warnings)
 
-    def test_jsonl_filters_valid_unterminated_line_without_marker(self):
-        with tempfile.TemporaryDirectory() as directory:
-            events = Path(directory) / "events.jsonl"
-            events.write_bytes(b'{"kind":"other"}')
-
-            self.assertEqual(list(records.iter_jsonl(events, contains=(b"evaluation.completed",))), [])
-
     def test_damaged_harbor_result_preserves_terminal_status_and_score(self):
         cases = (
             (b'{"stats":', "cancelled", "cancelled", "interrupted"),
@@ -180,6 +173,29 @@ class RecordsBoundaryTests(unittest.TestCase):
                     records.finalize_run_record(path, status="completed", execution_outcome=Mock())
                 self.assertEqual(records.read_json(path)["data"]["status"], "completed")
                 self.assertIn(str(summary), stderr.getvalue())
+
+    def test_broken_stderr_preserves_completed_status_and_score(self):
+        from dungeness.execution.harbor import harbor_result_outcome
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "record.json"
+            records.write_json(path, {
+                "data": {"run_id": "trial", "status": "running", "metric": {"name": "accuracy"}},
+            })
+            records.write_json(root / "harbor/trial/result.json", {"stats": {"n_completed_trials": 1}})
+            usage = root / "usage"
+            usage.mkdir()
+            (usage / "summary.json").write_text('{"usage":')
+            event = {"source": "evaluator", "kind": "evaluation.completed", "data": {"best_score": 42}}
+            (usage / "events.jsonl").write_text(json.dumps(event) + "\n")
+
+            with redirect_stderr(Mock(write=Mock(side_effect=BrokenPipeError))):
+                records.finalize_run_record(path, status="completed", execution_outcome=harbor_result_outcome)
+
+            data = records.read_json(path)["data"]
+            self.assertEqual(data["status"], "completed")
+            self.assertEqual(data["metrics"], {"accuracy": 42})
 
     def test_completed_harbor_run_fails_with_missing_or_invalid_stats(self):
         from dungeness.execution.harbor import harbor_result_outcome

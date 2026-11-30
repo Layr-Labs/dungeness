@@ -60,11 +60,14 @@ def check(root: Path) -> None:
     )
     assert data.get("metrics") == metrics, "VERIFY: evaluator score was not published"
 
-    compiler.RUNS_ROOT = runs
+    previous_runs_root = compiler.RUNS_ROOT
     try:
+        compiler.RUNS_ROOT = runs
         resume = compiler.resolve_resume_source(run_id, [PurePosixPath("solution")], "maximize")
     except Exception as error:
         raise AssertionError("VERIFY: damaged run files prevented resume") from error
+    finally:
+        compiler.RUNS_ROOT = previous_runs_root
     assert resume["candidate_files"]["solution"].read_text() == candidate_text, (
         "VERIFY: resume did not recover the saved candidate"
     )

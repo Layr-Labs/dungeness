@@ -362,7 +362,8 @@ def finalize_run_record(
 
 
 def warn_damaged_run_file(path: Path) -> None:
-    print(f">> warning: skipped damaged run data in {path}", file=sys.stderr)
+    with suppress(OSError, ValueError):
+        print(f">> warning: skipped damaged run data in {path}", file=sys.stderr)
 
 
 def _enrich_usage(data: dict[str, Any], usage_dir: Path) -> None:

@@ -133,7 +133,7 @@ class RuntimeVerificationTests(unittest.TestCase):
     def test_run_file_check_requires_errors_and_interrupted_score(self):
         with patch.object(sys, "path", sys.path.copy()):
             fixture = runpy.run_path(REPOSITORY / "script/verify/run_files.py")
-        records, compiler = fixture["records"], fixture["compiler"]
+        records = fixture["records"]
         write_json = records.write_json
         cases = (
             ("damaged", "error", "damaged execution result did not record the read error"),
@@ -152,7 +152,7 @@ class RuntimeVerificationTests(unittest.TestCase):
                     write_json(path, value)
 
                 with patch.object(records, "write_json", side_effect=write_without_field), \
-                     patch.object(compiler, "RUNS_ROOT", compiler.RUNS_ROOT), redirect_stderr(io.StringIO()):
+                     redirect_stderr(io.StringIO()):
                     with self.assertRaisesRegex(AssertionError, f"VERIFY: {assertion}"):
                         fixture["check"](root)
 
@@ -160,9 +160,11 @@ class RuntimeVerificationTests(unittest.TestCase):
         with patch.object(sys, "path", sys.path.copy()):
             fixture = runpy.run_path(REPOSITORY / "script/verify/run_files.py")
         compiler = fixture["compiler"]
-        with patch.object(compiler, "RUNS_ROOT", compiler.RUNS_ROOT), redirect_stderr(io.StringIO()) as stderr:
+        runs_root = compiler.RUNS_ROOT
+        with redirect_stderr(io.StringIO()) as stderr:
             fixture["check"](self.root)
 
+        self.assertEqual(compiler.RUNS_ROOT, runs_root)
         summary = self.root / "runs/fixture/prior/usage/summary.json"
         self.assertIn(f"skipped damaged run data in {summary}\n", stderr.getvalue())
 
