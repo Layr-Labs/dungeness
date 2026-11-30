@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_record_model import REPOSITORY_ROOT, build, write_run_spec
+from test_record_model import REPOSITORY_ROOT, build, cli, write_run_spec
 
 
 class ResumeTests(unittest.TestCase):
@@ -45,6 +45,49 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(resumed["score_history"], [0.125, 0.75])
         self.assertEqual(resumed["best_score"], 0.75)
         self.assertEqual(self.resolve("minimize")["score_history"], [0.125])
+
+    def test_resume_skips_damaged_run_files(self):
+        self.lookup.stop()
+        self.candidate.write_text("final candidate")
+        (self.prior / "record.json").write_text('{"data":{"run_id":"prior"}}')
+        stray = self.root / "team/stray/record.json"
+        stray.parent.mkdir(parents=True)
+        events = self.usage / "events.jsonl"
+        event = '{"kind":"evaluation.completed","data":{"status":"ok","score":0.75}}'
+        cases = (
+            (b"[]", b""),
+            (b"\xc3", b""),
+            (b"{}", b'{"kind":"evaluation.completed","data":{"message":"\xc3'),
+        )
+        with patch.object(build, "RUNS_ROOT", self.root):
+            for record_contents, extra_event in cases:
+                with self.subTest(record_contents=record_contents, extra_event=extra_event):
+                    stray.write_bytes(record_contents)
+                    events.write_bytes(event.encode() + b"\n" + extra_event)
+                    resumed = self.resolve()
+                    self.assertEqual(resumed["candidate_files"], {"solution": self.candidate})
+                    self.assertEqual(resumed["score_history"], [0.75])
+
+    def test_resume_reports_damaged_record_of_selected_run(self):
+        self.lookup.stop()
+        self.candidate.write_text("final candidate")
+        namespaced = self.root / "team/prior"
+        namespaced.parent.mkdir()
+        with patch.object(build, "RUNS_ROOT", self.root):
+            for directory in (self.prior, namespaced):
+                with self.subTest(directory=directory):
+                    path = self.prior / "record.json"
+                    path.write_text("[]")
+                    if directory == namespaced:
+                        self.prior.rename(namespaced)
+                    with self.assertRaisesRegex(ValueError, r"--resume-from: .*record.*(damaged|could not be read)"):
+                        self.resolve()
+
+    def test_cli_evaluations_skip_damaged_lines_and_keep_original_json(self):
+        events = self.usage / "events.jsonl"
+        event = '{"kind":"evaluation.completed", "source":"evaluator", "data":{"score":0.75}}'
+        events.write_bytes(b"[]\n" + event.encode() + b'\n{"kind":"evaluation.completed","data":"\xc3')
+        self.assertEqual(cli.read_evaluation_event_lines(events), [(json.loads(event), event)])
 
     def test_resume_rejects_missing_candidate(self):
         with self.assertRaisesRegex(ValueError, "no candidate"):

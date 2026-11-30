@@ -1,4 +1,6 @@
 """Record storage works without importing execution or assuming a checkout root."""
+from contextlib import redirect_stderr
+import io
 import os
 import json
 from pathlib import Path
@@ -14,6 +16,76 @@ from dungeness import records
 
 
 class RecordsBoundaryTests(unittest.TestCase):
+    def test_damaged_harbor_result_preserves_terminal_status_and_score(self):
+        cases = (
+            (b'{"stats":', "cancelled", "cancelled", "interrupted"),
+            (b'{"stats":', "completed", "failed", None),
+            (b"[]", "completed", "failed", None),
+            (b'{"stats":"\xc3', "completed", "failed", None),
+        )
+        for contents, status, expected, error in cases:
+            with self.subTest(contents=contents, status=status), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root / "record.json"
+                records.write_json(path, {
+                    "data": {"run_id": "trial", "status": "running", "metric": {"name": "accuracy"}},
+                })
+                result_path = root / "harbor/trial/result.json"
+                result_path.parent.mkdir(parents=True)
+                result_path.write_bytes(contents)
+                events = root / "usage/events.jsonl"
+                events.parent.mkdir()
+                event = {"source": "evaluator", "kind": "evaluation.completed", "data": {"best_score": 42}}
+                events.write_bytes(json.dumps(event).encode() + b'\n{"message":"\xc3')
+
+                stderr = io.StringIO()
+                outcome = Mock()
+                with redirect_stderr(stderr):
+                    records.finalize_run_record(path, status=status, error=error, execution_outcome=outcome)
+                result = records.read_json(path)["data"]
+                self.assertEqual(result["status"], expected)
+                self.assertIn("finished_at", result)
+                self.assertEqual(result["metrics"], {"accuracy": 42})
+                self.assertEqual(result["error"], error or "The execution result could not be read.")
+                self.assertIn(str(result_path), stderr.getvalue())
+                self.assertIn(str(events), stderr.getvalue())
+                outcome.assert_not_called()
+
+    def test_damaged_auxiliary_summary_does_not_prevent_finalization(self):
+        cases = (
+            ("summary.json", b"[]"),
+            ("eval-summary.json", b'{"best_score":'),
+            ("research-state-summary.json", b"\xc3"),
+        )
+        for filename, contents in cases:
+            with self.subTest(filename=filename), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root / "record.json"
+                records.write_json(path, {"data": {"run_id": "trial", "status": "running"}})
+                summary = root / "usage" / filename
+                summary.parent.mkdir()
+                summary.write_bytes(contents)
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    records.finalize_run_record(path, status="completed", execution_outcome=Mock())
+                self.assertEqual(records.read_json(path)["data"]["status"], "completed")
+                self.assertIn(str(summary), stderr.getvalue())
+
+    def test_execution_result_interpretation_error_preserves_terminal_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "record.json"
+            records.write_json(path, {"data": {"run_id": "trial", "status": "running"}})
+            result_path = root / "harbor/trial/result.json"
+            records.write_json(result_path, {"stats": {}})
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                records.finalize_run_record(
+                    path, status="completed", execution_outcome=Mock(side_effect=ValueError("damaged result")),
+                )
+            self.assertEqual(records.read_json(path)["data"]["status"], "failed")
+            self.assertIn(str(result_path), stderr.getvalue())
+
     def test_damaged_event_line_does_not_hide_completed_evaluations_or_cancellation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
