@@ -1,5 +1,5 @@
 """Cross-run continuation preserves candidates and separates them from scores."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -86,8 +86,12 @@ class ResumeTests(unittest.TestCase):
     def test_cli_evaluations_skip_damaged_lines_and_keep_original_json(self):
         events = self.usage / "events.jsonl"
         event = '{"kind":"evaluation.completed", "source":"evaluator", "data":{"score":0.75}}'
-        events.write_bytes(b"[]\n" + event.encode() + b'\n{"kind":"evaluation.completed","data":"\xc3')
-        self.assertEqual(cli.read_evaluation_event_lines(events), [(json.loads(event), event)])
+        torn = b'{"kind":"evaluation.completed","data":"\xc3'
+        events.write_bytes(b"[]\n" + torn + b"\n" + event.encode() + b"\n" + torn)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.assertEqual(cli.read_evaluation_event_lines(events), [(json.loads(event), event)])
+        self.assertEqual(stderr.getvalue().splitlines(), [f">> warning: skipped damaged run data in {events}"])
 
     def test_resume_rejects_missing_candidate(self):
         with self.assertRaisesRegex(ValueError, "no candidate"):

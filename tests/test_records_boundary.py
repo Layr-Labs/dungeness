@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -16,6 +16,63 @@ from dungeness import records
 
 
 class RecordsBoundaryTests(unittest.TestCase):
+    def test_legacy_directory_matches_with_damaged_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            legacy = root / "prior"
+            legacy.mkdir()
+            (legacy / "record.json").write_text("[]")
+
+            self.assertEqual(records.find_run_directory(root, "prior"), legacy)
+
+    def test_strict_legacy_lookup_rejects_damaged_record_before_namespaced_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            legacy_record = root / "prior/record.json"
+            legacy_record.parent.mkdir()
+            legacy_record.write_text("[]")
+            records.write_json(root / "team/prior/record.json", {"data": {"run_id": "prior"}})
+
+            with self.assertRaises(ValueError) as caught:
+                records.find_run_directory(root, "prior", reject_damaged_record=True)
+            self.assertEqual(str(caught.exception), f"run record could not be read: {legacy_record}")
+
+    def test_unexpected_enrichment_error_writes_terminal_record_and_propagates(self):
+        cases = (
+            ("completed", "usage", None, "failed", "The run could not be finalized."),
+            ("completed", "execution", None, "failed", "The run could not be finalized."),
+            ("cancelled", "usage", "interrupted", "cancelled", "interrupted"),
+        )
+        for status, stage, error, expected_status, expected_error in cases:
+            with self.subTest(status=status, stage=stage), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "record.json"
+                records.write_json(path, {"data": {"run_id": "trial", "status": "running"}})
+                records.write_json(path.parent / "harbor/trial/result.json", {"stats": {}})
+                exception = RuntimeError("unexpected enrichment error")
+                outcome = Mock(side_effect=exception if stage == "execution" else None)
+                with patch.object(records, "_enrich_usage", side_effect=exception if stage == "usage" else None):
+                    with self.assertRaises(RuntimeError) as caught:
+                        records.finalize_run_record(path, status=status, error=error, execution_outcome=outcome)
+                self.assertIs(caught.exception, exception)
+                result = records.read_json(path)
+                self.assertEqual(result["data"]["status"], expected_status)
+                self.assertEqual(result["data"]["error"], expected_error)
+                self.assertEqual(result["published_at"], result["data"]["finished_at"])
+
+    def test_jsonl_prefilter_skips_unrelated_lines_before_decoding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / "events.jsonl"
+            valid = '{"kind":"evaluation.completed"}'
+            events.write_bytes(b'{"kind":"other"}\n{"message":"\xc3\n' + valid.encode() + b"\n")
+            warning = Mock()
+            with patch.object(records.json, "loads", wraps=json.loads) as decode:
+                rows = list(records.iter_jsonl(
+                    events, contains=(b"web.accounting", b"evaluation.completed"), on_damage=warning,
+                ))
+            self.assertEqual(rows, [({"kind": "evaluation.completed"}, valid)])
+            decode.assert_called_once_with(valid + "\n")
+            warning.assert_not_called()
+
     def test_damaged_harbor_result_preserves_terminal_status_and_score(self):
         cases = (
             (b'{"stats":', "cancelled", "cancelled", "interrupted"),
@@ -36,7 +93,7 @@ class RecordsBoundaryTests(unittest.TestCase):
                 events = root / "usage/events.jsonl"
                 events.parent.mkdir()
                 event = {"source": "evaluator", "kind": "evaluation.completed", "data": {"best_score": 42}}
-                events.write_bytes(json.dumps(event).encode() + b'\n{"message":"\xc3')
+                events.write_bytes(json.dumps(event).encode() + b'\n{"kind":"evaluation.completed","message":"\xc3')
 
                 stderr = io.StringIO()
                 outcome = Mock()

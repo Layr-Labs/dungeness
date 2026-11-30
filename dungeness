@@ -1413,7 +1413,9 @@ def read_evaluation_event_lines(
 
     return [
         (event, raw_line)
-        for event, raw_line in records.iter_jsonl(path)
+        for event, raw_line in records.iter_jsonl(
+            path, contains=(b"evaluation.completed",), on_damage=records.warn_damaged_run_file,
+        )
         if event.get("source") == "evaluator" and event.get("kind") == "evaluation.completed"
     ]
 
@@ -1506,7 +1508,9 @@ def run_references(run_dir: Path, runs_root: Path) -> list[str]:
     for record_path in sorted(runs_root.rglob("record.json")):
         if record_path == target_record_path:
             continue
-        _, record = records.read_json_object(record_path)
+        state, record = records.read_json_object(record_path)
+        if state == "damaged":
+            raise SystemExit(f"cannot verify run references because {record_path} is invalid")
         if record is None:
             continue
         if value_references_any(record.get("relations"), identities):

@@ -75,7 +75,7 @@ def report(run_id: str) -> dict | None:
         else REPO / "runs" / run_id / "usage"
     )
     events = []
-    for event, _ in records.iter_jsonl(usage_dir / "events.jsonl"):
+    for event, _ in records.iter_jsonl(usage_dir / "events.jsonl", contains=(b"model.accounting",)):
         data = event.get("data")
         if event.get("kind") == "model.accounting" and isinstance(data, dict):
             events.append(data)

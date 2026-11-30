@@ -63,12 +63,16 @@ def read_json_object(
 
 
 def iter_jsonl(
-    path: Path, *, on_damage: Callable[[Path], None] | None = None,
+    path: Path, *,
+    contains: tuple[bytes, ...] | None = None,
+    on_damage: Callable[[Path], None] | None = None,
 ) -> Iterator[tuple[dict[str, Any], str]]:
     damaged = False
     try:
         with _open_run_file(path) as handle:
             for line in handle:
+                if contains is not None and not any(marker in line for marker in contains):
+                    continue
                 if not line.strip():
                     continue
                 try:
@@ -97,11 +101,9 @@ def find_run_directory(
     damaged_match = None
     if legacy.is_dir():
         legacy_record = legacy / "record.json"
-        state, _ = read_json_object(legacy_record)
-        if state == "damaged":
-            damaged_match = legacy_record
-        else:
-            matches.append(legacy)
+        if reject_damaged_record and read_json_object(legacy_record)[0] == "damaged":
+            raise ValueError(f"run record could not be read: {legacy_record}")
+        matches.append(legacy)
     for path in root.rglob("record.json"):
         if path.parent == legacy:
             continue
@@ -335,6 +337,10 @@ def finalize_run_record(
         status, error = _enrich_execution(
             data, run_dir / "harbor" / run_id / "result.json", status, error, execution_outcome,
         )
+    except BaseException:
+        if status == "completed":
+            status, error = "failed", "The run could not be finalized."
+        raise
     finally:
         data["status"] = status
         if error is not None:
@@ -342,7 +348,7 @@ def finalize_run_record(
         write_json(record_path, record)
 
 
-def _warn_damaged_run_file(path: Path) -> None:
+def warn_damaged_run_file(path: Path) -> None:
     print(f">> warning: skipped damaged run data in {path}", file=sys.stderr)
 
 
@@ -351,7 +357,7 @@ def _read_auxiliary_json(
 ) -> tuple[Literal["valid", "missing", "damaged"], dict[str, Any] | None]:
     state, value = read_json_object(path)
     if state == "damaged":
-        _warn_damaged_run_file(path)
+        warn_damaged_run_file(path)
     return state, value
 
 
@@ -366,7 +372,11 @@ def _enrich_usage(data: dict[str, Any], usage_dir: Path) -> None:
         dict,
     ):
         evaluation_summary.update(usage_summary["evaluation"])
-    for event, _ in iter_jsonl(usage_dir / "events.jsonl", on_damage=_warn_damaged_run_file):
+    for event, _ in iter_jsonl(
+        usage_dir / "events.jsonl",
+        contains=(b"evaluation.completed",),
+        on_damage=warn_damaged_run_file,
+    ):
         if event.get("source") != "evaluator" or event.get("kind") != "evaluation.completed":
             continue
         event_data = event.get("data")
@@ -418,8 +428,8 @@ def _enrich_execution(
     if harbor_result is not None and status == "completed":
         try:
             harbor_status, harbor_error = execution_outcome(harbor_result)
-        except Exception:
-            _warn_damaged_run_file(path)
+        except ValueError:
+            warn_damaged_run_file(path)
             state, harbor_result = "damaged", None
         else:
             if harbor_status is not None:

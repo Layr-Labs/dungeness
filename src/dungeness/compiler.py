@@ -1736,7 +1736,9 @@ def resolve_resume_source(
     usage_dir = prior_dir / "usage"
     canonical_queries: list[str] = []
     canonical_evaluation_events: list[dict[str, Any]] = []
-    for event, _ in records.iter_jsonl(usage_dir / "events.jsonl"):
+    for event, _ in records.iter_jsonl(
+        usage_dir / "events.jsonl", contains=(b"web.accounting", b"evaluation.completed"),
+    ):
         data = event.get("data")
         if not isinstance(data, dict):
             continue
