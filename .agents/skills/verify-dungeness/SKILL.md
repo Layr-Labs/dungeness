@@ -33,7 +33,7 @@ Run `python3 script/verify-runtime.py --doctor` to print the image, Docker and C
 
 The scored run writes a candidate from the local Anthropic Messages response. The stock adapter retries one settled 429. The gateway rejects the next request after the synthetic charge exhausts the run budget. The offline verifier records score 42 for the expected candidate. The evidence records both gateway and provider counts.
 
-The run file check copies an offline fixture, truncates the execution result, appends a torn event, and adds a stray record. Finalization must record failure and publish the intact evaluator score. Resume must recover the candidate and score history. The `fragile-run-reader` fault restores the strict execution result read and must fail at the terminal status assertion. This check starts no containers.
+The run file check copies an offline fixture, truncates the execution result and usage summary, appends a torn event, and adds a stray record. Finalization must record failure and publish the intact evaluator score. Resume must recover the candidate and score history. The `fragile-run-reader` fault restores the strict execution result read and must fail with `VERIFY: finalization raised on damaged run files`. This check starts no containers.
 
 The same check interrupts finalization while reading the execution outcome and verifies that the interruption propagates after a failed status is saved. The `unguarded-finalization` fault skips that write and must fail at the interrupted run's terminal status assertion.
 

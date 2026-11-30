@@ -763,7 +763,7 @@ FAULTS = {
     "replay-after-cut": "AssertionError: VERIFY: replay after ambiguous dispatch reached inference",
     "wrong-policy-digest": "VERIFY: public policy digest does not match the registry",
     "failed-run-boundary": "AssertionError: Unexpected reachability: host",
-    "fragile-run-reader": "AssertionError: VERIFY: damaged execution result prevented terminal run status",
+    "fragile-run-reader": "AssertionError: VERIFY: finalization raised on damaged run files",
     "unguarded-finalization": "AssertionError: VERIFY: interrupted finalization left the run without a terminal status",
 }
 

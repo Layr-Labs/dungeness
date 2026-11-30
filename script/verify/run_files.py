@@ -39,6 +39,7 @@ def check(root: Path) -> None:
     run = runs / "fixture" / run_id
     shutil.copytree(fixture, run)
     (run / result_path).write_text('{"stats":')
+    (run / "usage/summary.json").write_text('{"usage":')
     with (run / events_path).open("ab") as events:
         events.write(b'{"kind":"evaluation.completed","data":{"message":"\xc3')
     stray = runs / "fixture/stray/record.json"
@@ -51,7 +52,7 @@ def check(root: Path) -> None:
             record_path, status="completed", execution_outcome=harbor_result_outcome,
         )
     except Exception as error:
-        raise AssertionError(TERMINAL_STATUS) from error
+        raise AssertionError("VERIFY: finalization raised on damaged run files") from error
     data = records.read_json(record_path)["data"]
     assert data["status"] == "failed" and data.get("finished_at"), TERMINAL_STATUS
     assert data.get("error") == "The execution result could not be read.", (

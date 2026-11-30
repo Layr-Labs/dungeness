@@ -75,10 +75,8 @@ def iter_jsonl(
     try:
         with _open_run_file(path) as handle:
             for line in handle:
-                if line.endswith(b"\n") and (
-                    (contains is not None and not any(marker in line for marker in contains))
-                    or not line.strip()
-                ):
+                matches = contains is None or any(marker in line for marker in contains)
+                if line.endswith(b"\n") and (not matches or not line.strip()):
                     continue
                 try:
                     raw = line.decode("utf-8")
@@ -86,10 +84,10 @@ def iter_jsonl(
                 except (ValueError, RecursionError):
                     damaged = True
                     continue
-                if isinstance(value, dict):
-                    yield value, raw.rstrip("\r\n")
-                else:
+                if not isinstance(value, dict):
                     damaged = True
+                elif matches:
+                    yield value, raw.rstrip("\r\n")
     except OSError as error:
         if raise_io_errors:
             raise
@@ -355,7 +353,7 @@ def finalize_run_record(
             data["error"] = error
         try:
             write_json(record_path, record)
-        except BaseException as write_error:
+        except Exception as write_error:
             if not enrichment_failed:
                 raise
             with suppress(OSError, ValueError):

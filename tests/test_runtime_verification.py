@@ -114,7 +114,7 @@ class RuntimeVerificationTests(unittest.TestCase):
             code, _ = self.loop["run_file_check"](self.root, self.evidence, "run-files", None)
             self.assertEqual(code, 0, (self.logs / "run-files.log").read_text())
             for fault, assertion in (
-                ("fragile-run-reader", "damaged execution result prevented terminal run status"),
+                ("fragile-run-reader", "finalization raised on damaged run files"),
                 ("unguarded-finalization", "interrupted finalization left the run without a terminal status"),
             ):
                 with self.subTest(fault=fault):
@@ -126,7 +126,9 @@ class RuntimeVerificationTests(unittest.TestCase):
                     with patch.dict(self.loop, scratch=lambda *_: nullcontext(mutated)):
                         self.loop["proof"](self.evidence, None, None, None, fault=fault)
                     self.assertEqual(self.evidence["faults"][-1]["status"], "detected")
-                    self.assertIn(f"AssertionError: VERIFY: {assertion}", (self.logs / f"{fault}.log").read_text())
+                    lines = (self.logs / f"{fault}.log").read_text().splitlines()
+                    self.assertEqual([line for line in lines if line.startswith("AssertionError:")],
+                                     [f"AssertionError: VERIFY: {assertion}"])
 
     def test_run_file_check_requires_errors_and_interrupted_score(self):
         with patch.object(sys, "path", sys.path.copy()):
@@ -153,6 +155,32 @@ class RuntimeVerificationTests(unittest.TestCase):
                      patch.object(compiler, "RUNS_ROOT", compiler.RUNS_ROOT), redirect_stderr(io.StringIO()):
                     with self.assertRaisesRegex(AssertionError, f"VERIFY: {assertion}"):
                         fixture["check"](root)
+
+    def test_run_file_check_exercises_damaged_usage_summary(self):
+        with patch.object(sys, "path", sys.path.copy()):
+            fixture = runpy.run_path(REPOSITORY / "script/verify/run_files.py")
+        compiler = fixture["compiler"]
+        with patch.object(compiler, "RUNS_ROOT", compiler.RUNS_ROOT), redirect_stderr(io.StringIO()) as stderr:
+            fixture["check"](self.root)
+
+        summary = self.root / "runs/fixture/prior/usage/summary.json"
+        self.assertIn(f"skipped damaged run data in {summary}\n", stderr.getvalue())
+
+    def test_run_file_check_distinguishes_finalization_exception_from_nonterminal_status(self):
+        with patch.object(sys, "path", sys.path.copy()):
+            fixture = runpy.run_path(REPOSITORY / "script/verify/run_files.py")
+        error = ValueError("damaged run files")
+        cases = (
+            (error, "finalization raised on damaged run files"),
+            (None, "damaged execution result prevented terminal run status"),
+        )
+        for cause, assertion in cases:
+            with self.subTest(assertion=assertion):
+                root = self.root / ("raised" if cause else "nonterminal")
+                with patch.object(fixture["records"], "finalize_run_record", side_effect=cause):
+                    with self.assertRaisesRegex(AssertionError, f"^VERIFY: {assertion}$") as caught:
+                        fixture["check"](root)
+                self.assertIs(caught.exception.__cause__, cause)
 
     def test_malformed_route_report_fails_command_evidence(self):
         def command(_argv, _cwd, _env, output, _stderr):
