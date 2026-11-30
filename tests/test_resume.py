@@ -87,11 +87,24 @@ class ResumeTests(unittest.TestCase):
         events = self.usage / "events.jsonl"
         event = '{"kind":"evaluation.completed", "source":"evaluator", "data":{"score":0.75}}'
         torn = b'{"kind":"evaluation.completed","data":"\xc3'
-        events.write_bytes(b"[]\n" + torn + b"\n" + event.encode() + b"\n" + torn)
+        events.write_bytes(b'["evaluation.completed"]\n' + torn + b"\n" + event.encode() + b"\n" + torn)
         stderr = io.StringIO()
         with redirect_stderr(stderr):
             self.assertEqual(cli.read_evaluation_event_lines(events), [(json.loads(event), event)])
         self.assertEqual(stderr.getvalue().splitlines(), [f">> warning: skipped damaged run data in {events}"])
+
+    def test_cli_run_lookup_warns_about_damaged_matching_record(self):
+        runs = self.root / "runs"
+        good = runs / "team-a/prior"
+        good.mkdir(parents=True)
+        (good / "record.json").write_text('{"data":{"run_id":"prior"}}')
+        damaged = runs / "team-b/prior/record.json"
+        damaged.parent.mkdir(parents=True)
+        damaged.write_text("[]")
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.assertEqual(cli.find_run_directory("prior", runs), good)
+        self.assertEqual(stderr.getvalue().splitlines(), [f">> warning: skipped damaged run data in {damaged}"])
 
     @unittest.skipIf(os.geteuid() == 0, "root can read the event file despite permissions")
     def test_cli_evaluations_reports_unreadable_file(self):

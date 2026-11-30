@@ -128,6 +128,32 @@ class RuntimeVerificationTests(unittest.TestCase):
                     self.assertEqual(self.evidence["faults"][-1]["status"], "detected")
                     self.assertIn(f"AssertionError: VERIFY: {assertion}", (self.logs / f"{fault}.log").read_text())
 
+    def test_run_file_check_requires_errors_and_interrupted_score(self):
+        with patch.object(sys, "path", sys.path.copy()):
+            fixture = runpy.run_path(REPOSITORY / "script/verify/run_files.py")
+        records, compiler = fixture["records"], fixture["compiler"]
+        write_json = records.write_json
+        cases = (
+            ("damaged", "error", "damaged execution result did not record the read error"),
+            ("interrupted", "metrics", "interrupted finalization did not publish the evaluator score"),
+            ("interrupted", "error", "interrupted finalization did not record an error"),
+        )
+        for stage, field, assertion in cases:
+            with self.subTest(stage=stage, field=field):
+                root = self.root / f"{stage}-{field}"
+
+                def write_without_field(path, value):
+                    data = value.get("data", {})
+                    interrupted = path.parent == root / "fixture"
+                    if path.name == "record.json" and data.get("status") == "failed" and interrupted == (stage == "interrupted"):
+                        data.pop(field, None)
+                    write_json(path, value)
+
+                with patch.object(records, "write_json", side_effect=write_without_field), \
+                     patch.object(compiler, "RUNS_ROOT", compiler.RUNS_ROOT), redirect_stderr(io.StringIO()):
+                    with self.assertRaisesRegex(AssertionError, f"VERIFY: {assertion}"):
+                        fixture["check"](root)
+
     def test_malformed_route_report_fails_command_evidence(self):
         def command(_argv, _cwd, _env, output, _stderr):
             output.write(b"not JSON")

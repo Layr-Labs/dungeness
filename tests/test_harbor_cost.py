@@ -11,6 +11,19 @@ from test_record_model import REPOSITORY_ROOT, load_module
 
 
 class HarborCostTests(unittest.TestCase):
+    def test_cost_lookup_warns_about_damaged_legacy_record(self):
+        with patch.dict(sys.modules, litellm=Mock()):
+            cost = load_module("harbor_cost", REPOSITORY_ROOT / "adapters/harbor/cost.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            record = root / "runs/prior/record.json"
+            record.parent.mkdir(parents=True)
+            record.write_text("[]")
+            stderr = io.StringIO()
+            with patch.object(cost, "REPO", root), redirect_stderr(stderr):
+                self.assertEqual(cost.find_run_directory("prior"), record.parent)
+            self.assertEqual(stderr.getvalue().splitlines(), [f">> warning: skipped damaged run data in {record}"])
+
     def test_cost_lookup_skips_damaged_run_files_and_warns_once_per_log(self):
         with patch.dict(sys.modules, litellm=Mock()):
             cost = load_module("harbor_cost", REPOSITORY_ROOT / "adapters/harbor/cost.py")

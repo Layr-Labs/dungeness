@@ -6,6 +6,7 @@ Historical evidence is read for compatibility; no services or containers start h
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -74,9 +75,10 @@ def iter_jsonl(
     try:
         with _open_run_file(path) as handle:
             for line in handle:
-                if contains is not None and not any(marker in line for marker in contains):
-                    continue
-                if not line.strip():
+                if line.endswith(b"\n") and (
+                    (contains is not None and not any(marker in line for marker in contains))
+                    or not line.strip()
+                ):
                     continue
                 try:
                     raw = line.decode("utf-8")
@@ -111,7 +113,10 @@ def find_run_directory(
         state, record = read_json_object(path)
         if record is None:
             if state == "damaged" and path.parent.name == run_id:
-                damaged_match = damaged_match or path
+                if reject_damaged_record:
+                    damaged_match = damaged_match or path
+                else:
+                    warn_damaged_run_file(path)
             continue
         data = record.get("data")
         recorded_id = (
@@ -121,7 +126,7 @@ def find_run_directory(
         )
         if recorded_id == run_id:
             matches.add(path.parent)
-    if reject_damaged_record and damaged_match is not None:
+    if damaged_match is not None:
         raise ValueError(f"run record could not be read: {damaged_match}")
     if len(matches) > 1:
         raise ValueError(f"run id is ambiguous across namespaces: {run_id}")
@@ -333,12 +338,14 @@ def finalize_run_record(
     record["published_at"] = finished_at
     data["finished_at"] = finished_at
 
+    enrichment_failed = False
     try:
         _enrich_usage(data, run_dir / "usage")
         status, error = _enrich_execution(
             data, run_dir / "harbor" / run_id / "result.json", status, error, execution_outcome,
         )
     except BaseException:
+        enrichment_failed = True
         if status == "completed":
             status, error = "failed", "The run could not be finalized."
         raise
@@ -346,7 +353,14 @@ def finalize_run_record(
         data["status"] = status
         if error is not None:
             data["error"] = error
-        write_json(record_path, record)
+        try:
+            write_json(record_path, record)
+        except BaseException as write_error:
+            if not enrichment_failed:
+                raise
+            with suppress(OSError, ValueError):
+                print(f">> warning: could not write terminal run record {record_path}: {write_error}",
+                      file=sys.stderr)
 
 
 def warn_damaged_run_file(path: Path) -> None:
@@ -419,21 +433,18 @@ def _enrich_execution(
     execution_outcome: Callable[[dict[str, object]], tuple[str | None, str | None]],
 ) -> tuple[str, str | None]:
     state, harbor_result = read_json_object(path, on_damage=warn_damaged_run_file)
-    if harbor_result is not None and not isinstance(harbor_result.get("stats"), dict):
-        warn_damaged_run_file(path)
-        state, harbor_result = "damaged", None
     if harbor_result is None:
         if state == "damaged" and status == "completed":
             return "failed", "The execution result could not be read."
         return status, error
-    if status == "completed":
-        harbor_status, harbor_error = execution_outcome(harbor_result)
-        if harbor_status is not None:
-            status, error = harbor_status, error or harbor_error
     data["execution"] = {
         key: harbor_result[key]
         for key in ("id", "started_at", "updated_at", "finished_at", "n_total_trials", "stats")
         if key in harbor_result
     }
+    if status == "completed":
+        harbor_status, harbor_error = execution_outcome(harbor_result)
+        if harbor_status is not None:
+            status, error = harbor_status, error or harbor_error
     return status, error
 

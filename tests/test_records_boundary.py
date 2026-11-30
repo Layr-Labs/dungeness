@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -101,6 +101,22 @@ class RecordsBoundaryTests(unittest.TestCase):
             decode.assert_called_once_with(valid + "\n")
             warning.assert_not_called()
 
+    def test_jsonl_decodes_unterminated_line_even_without_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / "events.jsonl"
+            cases = (
+                (b'{"kind":"evalu', [], [call(events)]),
+                (b'{"kind":"other"}', [({"kind": "other"}, '{"kind":"other"}')], []),
+                (b"   ", [], [call(events)]),
+            )
+            for contents, expected_rows, expected_warnings in cases:
+                with self.subTest(contents=contents):
+                    events.write_bytes(contents)
+                    warning = Mock()
+                    rows = list(records.iter_jsonl(events, contains=(b"evaluation.completed",), on_damage=warning))
+                    self.assertEqual(rows, expected_rows)
+                    self.assertEqual(warning.call_args_list, expected_warnings)
+
     def test_damaged_harbor_result_preserves_terminal_status_and_score(self):
         cases = (
             (b'{"stats":', "cancelled", "cancelled", "interrupted"),
@@ -156,7 +172,7 @@ class RecordsBoundaryTests(unittest.TestCase):
                 self.assertEqual(records.read_json(path)["data"]["status"], "completed")
                 self.assertIn(str(summary), stderr.getvalue())
 
-    def test_harbor_result_with_missing_or_invalid_stats_is_damaged(self):
+    def test_completed_harbor_run_fails_with_missing_or_invalid_stats(self):
         from dungeness.execution.harbor import harbor_result_outcome
 
         for payload in ({}, {"stats": "x"}):
@@ -171,8 +187,25 @@ class RecordsBoundaryTests(unittest.TestCase):
                 data = records.read_json(path)["data"]
                 self.assertEqual(data["status"], "failed")
                 self.assertEqual(data["error"], "The execution result could not be read.")
-                self.assertNotIn("execution", data)
-                self.assertEqual(stderr.getvalue().splitlines(), [f">> warning: skipped damaged run data in {result_path}"])
+                self.assertEqual(data["execution"], payload)
+                self.assertEqual(stderr.getvalue(), "")
+                self.assertEqual(harbor_result_outcome(payload), ("failed", data["error"]))
+
+    def test_cancelled_run_keeps_partial_harbor_execution_fields(self):
+        from dungeness.execution.harbor import harbor_result_outcome
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.json"
+            records.write_json(path, {"data": {"run_id": "trial", "status": "running"}})
+            result = {"id": "j", "started_at": "t"}
+            records.write_json(path.parent / "harbor/trial/result.json", result)
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                records.finalize_run_record(path, status="cancelled", execution_outcome=harbor_result_outcome)
+            data = records.read_json(path)["data"]
+            self.assertEqual(data["status"], "cancelled")
+            self.assertEqual(data["execution"], result)
+            self.assertEqual(stderr.getvalue(), "")
 
     def test_outcome_exceptions_propagate_after_failed_terminal_write(self):
         for exception in (ValueError("unexpected outcome error"), KeyboardInterrupt()):
@@ -188,6 +221,25 @@ class RecordsBoundaryTests(unittest.TestCase):
                 data = records.read_json(path)["data"]
                 self.assertEqual(data["status"], "failed")
                 self.assertTrue(data["finished_at"])
+                self.assertEqual(data["execution"], {"stats": {}})
+
+    def test_terminal_write_error_preserves_original_interrupt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.json"
+            records.write_json(path, {"data": {"run_id": "trial", "status": "running"}})
+            records.write_json(path.parent / "harbor/trial/result.json", {"stats": {}})
+            interrupt = KeyboardInterrupt()
+            stderr = io.StringIO()
+            with patch.object(records, "write_json", side_effect=OSError("write failed")) as write, redirect_stderr(stderr):
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    records.finalize_run_record(
+                        path, status="completed", execution_outcome=Mock(side_effect=interrupt),
+                    )
+            self.assertIs(caught.exception, interrupt)
+            write.assert_called_once()
+            self.assertEqual(stderr.getvalue().splitlines(), [
+                f">> warning: could not write terminal run record {path}: write failed",
+            ])
 
     def test_damaged_event_line_does_not_hide_completed_evaluations_or_cancellation(self):
         with tempfile.TemporaryDirectory() as directory:

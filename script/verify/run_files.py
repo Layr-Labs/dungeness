@@ -28,6 +28,7 @@ def check(root: Path) -> None:
     result_path = harbor_dir / "result.json"
     records.write_json(fixture / result_path, {"stats": {"n_completed_trials": 1}})
     score = 42
+    metrics = {"fixture_score": score}
     events_path = Path("usage/events.jsonl")
     (fixture / events_path).parent.mkdir()
     event = {"kind": "evaluation.completed", "source": "evaluator",
@@ -53,7 +54,10 @@ def check(root: Path) -> None:
         raise AssertionError(TERMINAL_STATUS) from error
     data = records.read_json(record_path)["data"]
     assert data["status"] == "failed" and data.get("finished_at"), TERMINAL_STATUS
-    assert data.get("metrics") == {"fixture_score": score}, "VERIFY: evaluator score was not published"
+    assert data.get("error") == "The execution result could not be read.", (
+        "VERIFY: damaged execution result did not record the read error"
+    )
+    assert data.get("metrics") == metrics, "VERIFY: evaluator score was not published"
 
     compiler.RUNS_ROOT = runs
     try:
@@ -79,6 +83,8 @@ def check(root: Path) -> None:
     assert data["status"] == "failed" and data.get("finished_at"), (
         "VERIFY: interrupted finalization left the run without a terminal status"
     )
+    assert data.get("metrics") == metrics, "VERIFY: interrupted finalization did not publish the evaluator score"
+    assert data.get("error"), "VERIFY: interrupted finalization did not record an error"
 
 
 if __name__ == "__main__":
