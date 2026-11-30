@@ -1,5 +1,5 @@
 """Cost reports use the intact evidence in retained run files."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 from pathlib import Path
 import sys
@@ -11,13 +11,13 @@ from test_record_model import REPOSITORY_ROOT, load_module
 
 
 class HarborCostTests(unittest.TestCase):
-    def test_cost_lookup_skips_damaged_run_files(self):
+    def test_cost_lookup_skips_damaged_run_files_and_warns_once_per_log(self):
         with patch.dict(sys.modules, litellm=Mock()):
             cost = load_module("harbor_cost", REPOSITORY_ROOT / "adapters/harbor/cost.py")
         cases = (
             (b"[]", "events.jsonl", b""),
-            (b"{}", "events.jsonl", b'{"kind":"model.accounting","data":"\xc3'),
-            (b"{}", "model-events.jsonl", b"[]\n"),
+            (b"{}", "events.jsonl", b'{"kind":"model.accounting","data":"\xc3\n' * 2),
+            (b"{}", "model-events.jsonl", b"[]\n" * 2),
         )
         for record_contents, filename, extra_event in cases:
             with self.subTest(record_contents=record_contents, filename=filename), tempfile.TemporaryDirectory() as directory:
@@ -33,7 +33,10 @@ class HarborCostTests(unittest.TestCase):
                 if filename == "events.jsonl":
                     event = b'{"kind":"model.accounting","data":' + event + b'}'
                 (usage / filename).write_bytes(event + b"\n" + extra_event)
-                with patch.object(cost, "REPO", root), redirect_stdout(io.StringIO()):
+                stderr = io.StringIO()
+                with patch.object(cost, "REPO", root), redirect_stdout(io.StringIO()), redirect_stderr(stderr):
                     report = cost.report("prior")
                 self.assertEqual(report["priced_requests"], 1)
                 self.assertEqual(report["captured_usd"], 0.125)
+                expected = [f">> warning: skipped damaged run data in {usage / filename}"] if extra_event else []
+                self.assertEqual(stderr.getvalue().splitlines(), expected)

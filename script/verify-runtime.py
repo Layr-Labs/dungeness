@@ -745,6 +745,10 @@ def seed(root, name):
                 '    try:\n        _enrich_usage(data, run_dir / "usage")',
                 '    read_json(run_dir / "harbor" / run_id / "result.json")\n'
                 '    try:\n        _enrich_usage(data, run_dir / "usage")')
+    elif name == "unguarded-finalization":
+        replace(root, "src/dungeness/records.py",
+                '        raise\n    finally:\n        data["status"] = status',
+                '        raise\n    else:\n        data["status"] = status')
     else:
         raise ValueError(name)
 
@@ -760,6 +764,7 @@ FAULTS = {
     "wrong-policy-digest": "VERIFY: public policy digest does not match the registry",
     "failed-run-boundary": "AssertionError: Unexpected reachability: host",
     "fragile-run-reader": "AssertionError: VERIFY: damaged execution result prevented terminal run status",
+    "unguarded-finalization": "AssertionError: VERIFY: interrupted finalization left the run without a terminal status",
 }
 
 
@@ -782,7 +787,7 @@ def proof(evidence, base, stock, env, *, fault=None):
                 elif name in {"lost-retry-flag", "credential-in-harness", "credential-in-artifact",
                               "repeated-budget-rejection"}:
                     code, log = scored_run(root, base, stock, case, name, env)
-                elif name == "fragile-run-reader":
+                elif name in {"fragile-run-reader", "unguarded-finalization"}:
                     code, log = run_file_check(root, case, name, env)
                 else:
                     code, log = gateway_check(root, base, case, name, env,

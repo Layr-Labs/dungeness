@@ -93,6 +93,37 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(cli.read_evaluation_event_lines(events), [(json.loads(event), event)])
         self.assertEqual(stderr.getvalue().splitlines(), [f">> warning: skipped damaged run data in {events}"])
 
+    @unittest.skipIf(os.geteuid() == 0, "root can read the event file despite permissions")
+    def test_cli_evaluations_reports_unreadable_file(self):
+        events = self.usage / "events.jsonl"
+        events.write_text("{}\n")
+        events.chmod(0)
+        with self.assertRaises(SystemExit) as caught:
+            cli.read_evaluation_event_lines(events)
+        self.assertTrue(str(caught.exception).startswith(f"could not read evaluation events: {events}: "))
+        self.assertIsInstance(caught.exception.__cause__, PermissionError)
+
+    def test_resume_warns_once_per_damaged_usage_file(self):
+        self.candidate.write_text("final candidate")
+        files = {
+            "events.jsonl": b'{"kind":"evaluation.completed","data":"\xc3',
+            "web-events.jsonl": b'[]\n{"query":"prior work"}\n[]\n',
+            "eval-events.jsonl": b'[]\n{"status":"ok","score":0.75}\n[]\n',
+            "summary.json": b"[]",
+            "eval-summary.json": b'{"best_score":',
+        }
+        for name, contents in files.items():
+            (self.usage / name).write_bytes(contents)
+
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            resumed = self.resolve()
+        self.assertEqual(resumed["queries"], ["prior work"])
+        self.assertEqual(resumed["score_history"], [0.75])
+        self.assertCountEqual(stderr.getvalue().splitlines(), [
+            f">> warning: skipped damaged run data in {self.usage / name}" for name in files
+        ])
+
     def test_resume_rejects_missing_candidate(self):
         with self.assertRaisesRegex(ValueError, "no candidate"):
             self.resolve()

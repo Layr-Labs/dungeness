@@ -1804,6 +1804,19 @@ class RecordModelTests(unittest.TestCase):
                 remove.assert_not_called()
             self.assertEqual(str(caught.exception), f"cannot verify run references because {damaged} is invalid")
 
+    def test_prune_reports_damaged_target_record(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            record = root / "runs/team/prior/record.json"
+            record.parent.mkdir(parents=True)
+            record.write_text("[]")
+
+            with patch.object(cli, "REPO_ROOT", root), patch.object(cli.shutil, "rmtree") as remove:
+                with self.assertRaises(SystemExit) as caught:
+                    cli.prune_run(argparse.Namespace(run_id="prior", yes=True))
+                remove.assert_not_called()
+            self.assertEqual(str(caught.exception), f"run record could not be read: {record}")
+
     def test_prune_cancellation_and_run_id_validation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

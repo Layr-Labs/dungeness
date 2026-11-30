@@ -53,11 +53,13 @@ def read_json(path: Path) -> dict[str, Any] | None:
 
 
 def read_json_object(
-    path: Path,
+    path: Path, *, on_damage: Callable[[Path], None] | None = None,
 ) -> tuple[Literal["valid", "missing", "damaged"], dict[str, Any] | None]:
     try:
         value = read_json(path)
     except (OSError, ValueError, RuntimeError):
+        if on_damage is not None:
+            on_damage(path)
         return "damaged", None
     return ("missing", None) if value is None else ("valid", value)
 
@@ -66,6 +68,7 @@ def iter_jsonl(
     path: Path, *,
     contains: tuple[bytes, ...] | None = None,
     on_damage: Callable[[Path], None] | None = None,
+    raise_io_errors: bool = False,
 ) -> Iterator[tuple[dict[str, Any], str]]:
     damaged = False
     try:
@@ -85,10 +88,11 @@ def iter_jsonl(
                     yield value, raw.rstrip("\r\n")
                 else:
                     damaged = True
-    except FileNotFoundError:
-        return
-    except OSError:
-        damaged = True
+    except OSError as error:
+        if raise_io_errors:
+            raise
+        if not isinstance(error, FileNotFoundError):
+            damaged = True
     if damaged and on_damage is not None:
         on_damage(path)
 
@@ -97,16 +101,13 @@ def find_run_directory(
     root: Path, run_id: str, *, reject_damaged_record: bool = False,
 ) -> Path | None:
     legacy = root / run_id
-    matches: list[Path] = []
+    matches: set[Path] = set()
+    record_paths = set(root.rglob("record.json"))
     damaged_match = None
     if legacy.is_dir():
-        legacy_record = legacy / "record.json"
-        if reject_damaged_record and read_json_object(legacy_record)[0] == "damaged":
-            raise ValueError(f"run record could not be read: {legacy_record}")
-        matches.append(legacy)
-    for path in root.rglob("record.json"):
-        if path.parent == legacy:
-            continue
+        matches.add(legacy)
+        record_paths.add(legacy / "record.json")
+    for path in sorted(record_paths):
         state, record = read_json_object(path)
         if record is None:
             if state == "damaged" and path.parent.name == run_id:
@@ -119,12 +120,12 @@ def find_run_directory(
             else record.get("id")
         )
         if recorded_id == run_id:
-            matches.append(path.parent)
+            matches.add(path.parent)
+    if reject_damaged_record and damaged_match is not None:
+        raise ValueError(f"run record could not be read: {damaged_match}")
     if len(matches) > 1:
         raise ValueError(f"run id is ambiguous across namespaces: {run_id}")
-    if not matches and reject_damaged_record and damaged_match is not None:
-        raise ValueError(f"run record could not be read: {damaged_match}")
-    return matches[0] if matches else None
+    return next(iter(matches), None)
 
 
 def write_json(path: Path, value: dict[str, object]) -> None:
@@ -352,17 +353,8 @@ def warn_damaged_run_file(path: Path) -> None:
     print(f">> warning: skipped damaged run data in {path}", file=sys.stderr)
 
 
-def _read_auxiliary_json(
-    path: Path,
-) -> tuple[Literal["valid", "missing", "damaged"], dict[str, Any] | None]:
-    state, value = read_json_object(path)
-    if state == "damaged":
-        warn_damaged_run_file(path)
-    return state, value
-
-
 def _enrich_usage(data: dict[str, Any], usage_dir: Path) -> None:
-    _, usage_summary = _read_auxiliary_json(usage_dir / "summary.json")
+    _, usage_summary = read_json_object(usage_dir / "summary.json", on_damage=warn_damaged_run_file)
     if usage_summary is not None and isinstance(usage_summary.get("usage"), dict):
         data["usage"] = usage_summary["usage"]
 
@@ -386,7 +378,7 @@ def _enrich_usage(data: dict[str, Any], usage_dir: Path) -> None:
             if key in event_data:
                 evaluation_summary[key] = event_data[key]
     if not evaluation_summary:
-        _, legacy_evaluation = _read_auxiliary_json(usage_dir / "eval-summary.json")
+        _, legacy_evaluation = read_json_object(usage_dir / "eval-summary.json", on_damage=warn_damaged_run_file)
         if legacy_evaluation is not None:
             evaluation_summary.update(
                 {
@@ -408,7 +400,9 @@ def _enrich_usage(data: dict[str, Any], usage_dir: Path) -> None:
             data["metrics"] = {metric["name"]: best_score}
 
     # Read-only compatibility for retained historical runs; no controller is launched.
-    _, research_state_summary = _read_auxiliary_json(usage_dir / "research-state-summary.json")
+    _, research_state_summary = read_json_object(
+        usage_dir / "research-state-summary.json", on_damage=warn_damaged_run_file,
+    )
     if research_state_summary is not None:
         data["research_state"] = {
             key: value
@@ -424,23 +418,22 @@ def _enrich_execution(
     error: str | None,
     execution_outcome: Callable[[dict[str, object]], tuple[str | None, str | None]],
 ) -> tuple[str, str | None]:
-    state, harbor_result = _read_auxiliary_json(path)
-    if harbor_result is not None and status == "completed":
-        try:
-            harbor_status, harbor_error = execution_outcome(harbor_result)
-        except ValueError:
-            warn_damaged_run_file(path)
-            state, harbor_result = "damaged", None
-        else:
-            if harbor_status is not None:
-                status, error = harbor_status, error or harbor_error
-    if harbor_result is not None:
-        data["execution"] = {
-            key: harbor_result[key]
-            for key in ("id", "started_at", "updated_at", "finished_at", "n_total_trials", "stats")
-            if key in harbor_result
-        }
-    if state == "damaged" and status == "completed":
-        return "failed", "The execution result could not be read."
+    state, harbor_result = read_json_object(path, on_damage=warn_damaged_run_file)
+    if harbor_result is not None and not isinstance(harbor_result.get("stats"), dict):
+        warn_damaged_run_file(path)
+        state, harbor_result = "damaged", None
+    if harbor_result is None:
+        if state == "damaged" and status == "completed":
+            return "failed", "The execution result could not be read."
+        return status, error
+    if status == "completed":
+        harbor_status, harbor_error = execution_outcome(harbor_result)
+        if harbor_status is not None:
+            status, error = harbor_status, error or harbor_error
+    data["execution"] = {
+        key: harbor_result[key]
+        for key in ("id", "started_at", "updated_at", "finished_at", "n_total_trials", "stats")
+        if key in harbor_result
+    }
     return status, error
 

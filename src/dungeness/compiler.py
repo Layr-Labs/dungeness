@@ -1738,6 +1738,7 @@ def resolve_resume_source(
     canonical_evaluation_events: list[dict[str, Any]] = []
     for event, _ in records.iter_jsonl(
         usage_dir / "events.jsonl", contains=(b"web.accounting", b"evaluation.completed"),
+        on_damage=records.warn_damaged_run_file,
     ):
         data = event.get("data")
         if not isinstance(data, dict):
@@ -1750,19 +1751,21 @@ def resolve_resume_source(
             canonical_evaluation_events.append(data)
 
     best_score = None
-    _, summary = records.read_json_object(usage_dir / "summary.json")
+    _, summary = records.read_json_object(usage_dir / "summary.json", on_damage=records.warn_damaged_run_file)
     if summary is not None:
         evaluation = summary.get("evaluation")
         if isinstance(evaluation, dict):
             best_score = evaluation.get("best_score")
     if best_score is None:
-        _, legacy_summary = records.read_json_object(usage_dir / "eval-summary.json")
+        _, legacy_summary = records.read_json_object(
+            usage_dir / "eval-summary.json", on_damage=records.warn_damaged_run_file,
+        )
         if legacy_summary is not None:
             best_score = legacy_summary.get("best_score")
 
     queries = list(canonical_queries)
     if not queries:
-        for event, _ in records.iter_jsonl(usage_dir / "web-events.jsonl"):
+        for event, _ in records.iter_jsonl(usage_dir / "web-events.jsonl", on_damage=records.warn_damaged_run_file):
             query = event.get("query")
             if isinstance(query, str) and query and query not in queries:
                 queries.append(query)
@@ -1772,7 +1775,9 @@ def resolve_resume_source(
     score_history: list[float] = []
     evaluation_events = list(canonical_evaluation_events)
     if not evaluation_events:
-        evaluation_events = [event for event, _ in records.iter_jsonl(usage_dir / "eval-events.jsonl")]
+        evaluation_events = [
+            event for event, _ in records.iter_jsonl(usage_dir / "eval-events.jsonl", on_damage=records.warn_damaged_run_file)
+        ]
     if evaluation_events:
         best = None
         for event in evaluation_events:

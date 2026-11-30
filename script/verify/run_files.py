@@ -65,6 +65,21 @@ def check(root: Path) -> None:
     )
     assert resume["score_history"] == [score], "VERIFY: resume lost the completed evaluation"
 
+    def interrupt_outcome(_result):
+        raise KeyboardInterrupt
+
+    record_path = fixture / "record.json"
+    try:
+        records.finalize_run_record(record_path, status="completed", execution_outcome=interrupt_outcome)
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("VERIFY: finalization did not propagate the interruption")
+    data = records.read_json(record_path)["data"]
+    assert data["status"] == "failed" and data.get("finished_at"), (
+        "VERIFY: interrupted finalization left the run without a terminal status"
+    )
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="runtime-run-files-") as directory:

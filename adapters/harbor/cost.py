@@ -75,12 +75,16 @@ def report(run_id: str) -> dict | None:
         else REPO / "runs" / run_id / "usage"
     )
     events = []
-    for event, _ in records.iter_jsonl(usage_dir / "events.jsonl", contains=(b"model.accounting",)):
+    for event, _ in records.iter_jsonl(
+        usage_dir / "events.jsonl", contains=(b"model.accounting",), on_damage=records.warn_damaged_run_file,
+    ):
         data = event.get("data")
         if event.get("kind") == "model.accounting" and isinstance(data, dict):
             events.append(data)
     if not events:
-        events = [event for event, _ in records.iter_jsonl(usage_dir / "model-events.jsonl")]
+        events = [
+            event for event, _ in records.iter_jsonl(usage_dir / "model-events.jsonl", on_damage=records.warn_damaged_run_file)
+        ]
     if not events:
         print(f"{run_id}: no model accounting events")
         return None

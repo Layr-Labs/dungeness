@@ -1358,10 +1358,12 @@ def evaluation_events_command(run_dir: Path) -> str:
     return shlex.join(["./dungeness", "evals", str(target)])
 
 
-def find_run_directory(run_id: str, runs_root: Path | None = None) -> Path | None:
+def find_run_directory(
+    run_id: str, runs_root: Path | None = None, *, reject_damaged_record: bool = False,
+) -> Path | None:
     root = runs_root or (REPO_ROOT / "runs")
     try:
-        return records.find_run_directory(root, run_id)
+        return records.find_run_directory(root, run_id, reject_damaged_record=reject_damaged_record)
     except ValueError as error:
         raise SystemExit(str(error)) from error
 
@@ -1411,13 +1413,17 @@ def read_evaluation_event_lines(
 ) -> list[tuple[dict[str, object], str]]:
     """Read canonical evaluation events while retaining their original lines."""
 
-    return [
-        (event, raw_line)
-        for event, raw_line in records.iter_jsonl(
-            path, contains=(b"evaluation.completed",), on_damage=records.warn_damaged_run_file,
-        )
-        if event.get("source") == "evaluator" and event.get("kind") == "evaluation.completed"
-    ]
+    try:
+        return [
+            (event, raw_line)
+            for event, raw_line in records.iter_jsonl(
+                path, contains=(b"evaluation.completed",), on_damage=records.warn_damaged_run_file,
+                raise_io_errors=True,
+            )
+            if event.get("source") == "evaluator" and event.get("kind") == "evaluation.completed"
+        ]
+    except OSError as error:
+        raise SystemExit(f"could not read evaluation events: {path}: {error}") from error
 
 
 def format_evaluation_number(value: object) -> str:
@@ -1610,7 +1616,7 @@ def clean_environments(args: argparse.Namespace) -> int:
 def prune_run(args: argparse.Namespace) -> int:
     run_id = require_run_id(args.run_id, "run id")
     runs_root = REPO_ROOT / "runs"
-    run_dir = find_run_directory(run_id, runs_root)
+    run_dir = find_run_directory(run_id, runs_root, reject_damaged_record=True)
     if run_dir is None or run_dir.is_symlink():
         raise SystemExit(f"run not found: runs/{run_id}")
 

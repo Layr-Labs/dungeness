@@ -37,6 +37,34 @@ class RecordsBoundaryTests(unittest.TestCase):
                 records.find_run_directory(root, "prior", reject_damaged_record=True)
             self.assertEqual(str(caught.exception), f"run record could not be read: {legacy_record}")
 
+    def test_strict_lookup_rejects_damaged_namespaced_record_next_to_valid_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            valid = root / "team-a/prior"
+            records.write_json(valid / "record.json", {"data": {"run_id": "prior"}})
+            damaged = root / "team-b/prior/record.json"
+            damaged.parent.mkdir(parents=True)
+            damaged.write_text("[]")
+
+            self.assertEqual(records.find_run_directory(root, "prior"), valid)
+            with self.assertRaises(ValueError) as caught:
+                records.find_run_directory(root, "prior", reject_damaged_record=True)
+            self.assertEqual(str(caught.exception), f"run record could not be read: {damaged}")
+
+    def test_strict_lookup_reports_damaged_candidates_in_sorted_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "team-a/prior/record.json"
+            second = root / "team-z/prior/record.json"
+            for path in (second, first):
+                path.parent.mkdir(parents=True)
+                path.write_text("[]")
+
+            with patch.object(Path, "rglob", return_value=iter((second, first))):
+                with self.assertRaises(ValueError) as caught:
+                    records.find_run_directory(root, "prior", reject_damaged_record=True)
+            self.assertEqual(str(caught.exception), f"run record could not be read: {first}")
+
     def test_unexpected_enrichment_error_writes_terminal_record_and_propagates(self):
         cases = (
             ("completed", "usage", None, "failed", "The run could not be finalized."),
@@ -128,20 +156,38 @@ class RecordsBoundaryTests(unittest.TestCase):
                 self.assertEqual(records.read_json(path)["data"]["status"], "completed")
                 self.assertIn(str(summary), stderr.getvalue())
 
-    def test_execution_result_interpretation_error_preserves_terminal_status(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            path = root / "record.json"
-            records.write_json(path, {"data": {"run_id": "trial", "status": "running"}})
-            result_path = root / "harbor/trial/result.json"
-            records.write_json(result_path, {"stats": {}})
-            stderr = io.StringIO()
-            with redirect_stderr(stderr):
-                records.finalize_run_record(
-                    path, status="completed", execution_outcome=Mock(side_effect=ValueError("damaged result")),
-                )
-            self.assertEqual(records.read_json(path)["data"]["status"], "failed")
-            self.assertIn(str(result_path), stderr.getvalue())
+    def test_harbor_result_with_missing_or_invalid_stats_is_damaged(self):
+        from dungeness.execution.harbor import harbor_result_outcome
+
+        for payload in ({}, {"stats": "x"}):
+            with self.subTest(payload=payload), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "record.json"
+                records.write_json(path, {"data": {"run_id": "trial", "status": "running"}})
+                result_path = path.parent / "harbor/trial/result.json"
+                records.write_json(result_path, payload)
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    records.finalize_run_record(path, status="completed", execution_outcome=harbor_result_outcome)
+                data = records.read_json(path)["data"]
+                self.assertEqual(data["status"], "failed")
+                self.assertEqual(data["error"], "The execution result could not be read.")
+                self.assertNotIn("execution", data)
+                self.assertEqual(stderr.getvalue().splitlines(), [f">> warning: skipped damaged run data in {result_path}"])
+
+    def test_outcome_exceptions_propagate_after_failed_terminal_write(self):
+        for exception in (ValueError("unexpected outcome error"), KeyboardInterrupt()):
+            with self.subTest(exception=type(exception).__name__), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "record.json"
+                records.write_json(path, {"data": {"run_id": "trial", "status": "running"}})
+                records.write_json(path.parent / "harbor/trial/result.json", {"stats": {}})
+                with self.assertRaises(type(exception)) as caught:
+                    records.finalize_run_record(
+                        path, status="completed", execution_outcome=Mock(side_effect=exception),
+                    )
+                self.assertIs(caught.exception, exception)
+                data = records.read_json(path)["data"]
+                self.assertEqual(data["status"], "failed")
+                self.assertTrue(data["finished_at"])
 
     def test_damaged_event_line_does_not_hide_completed_evaluations_or_cancellation(self):
         with tempfile.TemporaryDirectory() as directory:
