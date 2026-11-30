@@ -25,7 +25,7 @@ from typing import Any
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-from dungeness import scaffolds
+from dungeness import records, scaffolds
 from dungeness.scaffolds import apply_scaffold_trusted_files, materialize_scaffold_candidate
 from dungeness.run_options import resolve_web_access, reject_evaluation_strategy
 from dungeness.execution.harbor import (
@@ -219,24 +219,10 @@ def run_directory(namespace: str, run_id: str) -> Path:
 
 
 def find_run_directory(run_id: str) -> Path | None:
-    legacy = RUNS_ROOT / run_id
-    matches = [legacy] if legacy.is_dir() else []
-    for record_path in RUNS_ROOT.rglob("record.json"):
-        try:
-            record = json.loads(record_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        data = record.get("data")
-        recorded_id = (
-            data.get("run_id")
-            if isinstance(data, dict) and isinstance(data.get("run_id"), str)
-            else record.get("id")
-        )
-        if recorded_id == run_id and record_path.parent not in matches:
-            matches.append(record_path.parent)
-    if len(matches) > 1:
-        raise ValueError(f"run id is ambiguous across namespaces: {run_id}")
-    return matches[0] if matches else None
+    try:
+        return records.find_run_directory(RUNS_ROOT, run_id, reject_damaged_record=True)
+    except ValueError as error:
+        raise ValueError(f"--resume-from: {error}") from error
 
 
 def validate_manifest_identity(
@@ -343,8 +329,10 @@ def build_run_record(
             else RUNS_ROOT / resume["run_id"] / "record.json"
         )
         prior_id = f"run:{resume['run_id']}"
-        if prior_record_path.is_file():
-            prior_record = json.loads(prior_record_path.read_text(encoding="utf-8"))
+        state, prior_record = records.read_json_object(prior_record_path)
+        if state == "damaged":
+            raise ValueError(f"--resume-from: run record could not be read: {prior_record_path}")
+        if prior_record is not None:
             prior_record_id = prior_record.get("id")
             prior_namespace = prior_record.get("namespace")
             if isinstance(prior_record_id, str) and prior_record_id.startswith("run:"):
@@ -1748,63 +1736,31 @@ def resolve_resume_source(
     usage_dir = prior_dir / "usage"
     canonical_queries: list[str] = []
     canonical_evaluation_events: list[dict[str, Any]] = []
-    canonical_path = usage_dir / "events.jsonl"
-    if canonical_path.is_file():
-        with canonical_path.open(encoding="utf-8") as handle:
-            for line in handle:
-                if (
-                    "web.accounting" not in line
-                    and "evaluation.completed" not in line
-                ):
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                data = event.get("data")
-                if not isinstance(data, dict):
-                    continue
-                if event.get("kind") == "web.accounting":
-                    query = data.get("query")
-                    if (
-                        isinstance(query, str)
-                        and query
-                        and query not in canonical_queries
-                    ):
-                        canonical_queries.append(query)
-                elif event.get("kind") == "evaluation.completed":
-                    canonical_evaluation_events.append(data)
+    for event, _ in records.iter_jsonl(usage_dir / "events.jsonl"):
+        data = event.get("data")
+        if not isinstance(data, dict):
+            continue
+        if event.get("kind") == "web.accounting":
+            query = data.get("query")
+            if isinstance(query, str) and query and query not in canonical_queries:
+                canonical_queries.append(query)
+        elif event.get("kind") == "evaluation.completed":
+            canonical_evaluation_events.append(data)
 
     best_score = None
-    summary_path = usage_dir / "summary.json"
-    if summary_path.is_file():
-        try:
-            summary = json.loads(summary_path.read_text())
-            evaluation = summary.get("evaluation")
-            if isinstance(evaluation, dict):
-                best_score = evaluation.get("best_score")
-        except (json.JSONDecodeError, OSError):
-            best_score = None
+    _, summary = records.read_json_object(usage_dir / "summary.json")
+    if summary is not None:
+        evaluation = summary.get("evaluation")
+        if isinstance(evaluation, dict):
+            best_score = evaluation.get("best_score")
     if best_score is None:
-        legacy_summary_path = usage_dir / "eval-summary.json"
-        if legacy_summary_path.is_file():
-            try:
-                best_score = json.loads(
-                    legacy_summary_path.read_text()
-                ).get("best_score")
-            except (json.JSONDecodeError, OSError):
-                best_score = None
+        _, legacy_summary = records.read_json_object(usage_dir / "eval-summary.json")
+        if legacy_summary is not None:
+            best_score = legacy_summary.get("best_score")
 
     queries = list(canonical_queries)
-    web_events = usage_dir / "web-events.jsonl"
-    if not queries and web_events.is_file():
-        for line in web_events.read_text(encoding="utf-8").splitlines():
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+    if not queries:
+        for event, _ in records.iter_jsonl(usage_dir / "web-events.jsonl"):
             query = event.get("query")
             if isinstance(query, str) and query and query not in queries:
                 queries.append(query)
@@ -1814,15 +1770,7 @@ def resolve_resume_source(
     score_history: list[float] = []
     evaluation_events = list(canonical_evaluation_events)
     if not evaluation_events:
-        events_path = usage_dir / "eval-events.jsonl"
-        if events_path.is_file():
-            for line in events_path.read_text(encoding="utf-8").splitlines():
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(event, dict):
-                    evaluation_events.append(event)
+        evaluation_events = [event for event, _ in records.iter_jsonl(usage_dir / "eval-events.jsonl")]
     if evaluation_events:
         best = None
         for event in evaluation_events:

@@ -28,28 +28,12 @@ from pathlib import Path
 import litellm
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "src"))
+from dungeness import records
 
 
 def find_run_directory(run_id: str) -> Path | None:
-    root = REPO / "runs"
-    legacy = root / run_id
-    matches = [legacy] if legacy.is_dir() else []
-    for record_path in root.rglob("record.json"):
-        try:
-            record = json.loads(record_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        data = record.get("data")
-        recorded_id = (
-            data.get("run_id")
-            if isinstance(data, dict) and isinstance(data.get("run_id"), str)
-            else record.get("id")
-        )
-        if recorded_id == run_id and record_path.parent not in matches:
-            matches.append(record_path.parent)
-    if len(matches) > 1:
-        raise ValueError(f"run id is ambiguous across namespaces: {run_id}")
-    return matches[0] if matches else None
+    return records.find_run_directory(REPO / "runs", run_id)
 
 
 def request_cost(event: dict) -> float | None:
@@ -90,34 +74,13 @@ def report(run_id: str) -> dict | None:
         if run_dir is not None
         else REPO / "runs" / run_id / "usage"
     )
-    canonical_path = usage_dir / "events.jsonl"
-    legacy_path = usage_dir / "model-events.jsonl"
-    if canonical_path.is_file():
-        events = []
-        with canonical_path.open(encoding="utf-8") as handle:
-            for line in handle:
-                if not line.strip():
-                    continue
-                if "model.accounting" not in line:
-                    continue
-                event = json.loads(line)
-                if event.get("kind") != "model.accounting":
-                    continue
-                data = event.get("data")
-                if isinstance(data, dict):
-                    events.append(data)
-        source_path = canonical_path
-    else:
-        events = []
-        source_path = legacy_path
-    if not events and legacy_path.is_file():
-        with legacy_path.open(encoding="utf-8") as handle:
-            events = [
-                json.loads(line)
-                for line in handle
-                if line.strip()
-            ]
-        source_path = legacy_path
+    events = []
+    for event, _ in records.iter_jsonl(usage_dir / "events.jsonl"):
+        data = event.get("data")
+        if event.get("kind") == "model.accounting" and isinstance(data, dict):
+            events.append(data)
+    if not events:
+        events = [event for event, _ in records.iter_jsonl(usage_dir / "model-events.jsonl")]
     if not events:
         print(f"{run_id}: no model accounting events")
         return None
@@ -159,7 +122,7 @@ def report(run_id: str) -> dict | None:
             "the provider usage dashboard."
         ),
     }
-    (source_path.parent / "cost.json").write_text(
+    (usage_dir / "cost.json").write_text(
         json.dumps(result, indent=2) + "\n"
     )
 

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import signal
 import subprocess
 import sys
@@ -95,6 +96,28 @@ class RuntimeVerificationTests(unittest.TestCase):
         self.assertEqual([fault["status"] for fault in self.evidence["faults"]], ["failed", "detected"])
         self.assertEqual(self.evidence["faults"][0]["error"], "Cannot parse route report: route assertion")
         self.assertNotIn("error", self.evidence["faults"][1])
+
+    def test_fragile_run_reader_fault_fails_at_terminal_status(self):
+        shutil.copytree(REPOSITORY / "src", self.root / "src")
+        (self.root / "services").mkdir()
+        (self.root / "services/gateway").symlink_to(REPOSITORY / "services/gateway", target_is_directory=True)
+        fixture = Path("script/verify/run_files.py")
+        (self.root / fixture.parent).mkdir(parents=True)
+        shutil.copy2(REPOSITORY / fixture, self.root / fixture)
+        record_command = self.loop["record_command"]
+
+        def run(evidence, name, argv, cwd, env):
+            self.assertEqual(argv[-1], str(fixture))
+            return record_command(evidence, name, [sys.executable, "-B", str(fixture)], cwd, env)
+
+        fault = "fragile-run-reader"
+        with patch.dict(self.loop, record_command=run, scratch=lambda *_: nullcontext(self.root)):
+            code, _ = self.loop["run_file_check"](self.root, self.evidence, "run-files", None)
+            self.assertEqual(code, 0, (self.logs / "run-files.log").read_text())
+            self.loop["proof"](self.evidence, None, None, None, fault=fault)
+
+        self.assertEqual(self.evidence["faults"][0]["status"], "detected")
+        self.assertIn(self.loop["FAULTS"][fault], (self.logs / f"{fault}.log").read_text())
 
     def test_malformed_route_report_fails_command_evidence(self):
         def command(_argv, _cwd, _env, output, _stderr):
@@ -488,6 +511,7 @@ class RuntimeVerificationTests(unittest.TestCase):
         sdk = Mock(side_effect=subprocess.TimeoutExpired(["google-sdk"], 1))
         with patch.dict(self.loop, LINUX_X86=False, checked=Mock(return_value=self.check_log()),
                         scratch=Mock(return_value=nullcontext(self.root)), route_check=Mock(return_value=(0, "")),
+                        run_file_check=Mock(return_value=(0, "")),
                         gateway_check=Mock(return_value=(1, "")), scored_run=Mock(return_value=(0, "")),
                         record_command=sdk):
             with self.assertRaisesRegex(AssertionError, "Gateway isolation failed.*google-sdk.*timed out"):

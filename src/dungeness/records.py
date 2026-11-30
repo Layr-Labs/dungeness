@@ -5,16 +5,17 @@ Historical evidence is read for compatibility; no services or containers start h
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
-from typing import Any
+from typing import Any, BinaryIO, Literal
 import uuid
 
 NAMESPACE_RE = re.compile(r"[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*")
@@ -34,13 +35,94 @@ def require_namespace(value: object, field: str = "namespace") -> str:
     return value
 
 
-def read_json(path: Path) -> dict[str, object] | None:
-    if not path.is_file():
+def _open_run_file(path: Path) -> BinaryIO:
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise OSError(f"expected a regular file: {path}")
+    return path.open("rb")
+
+
+def read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        with _open_run_file(path) as handle:
+            value = json.loads(handle.read().decode("utf-8"))
+    except FileNotFoundError:
         return None
-    value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         raise RuntimeError(f"expected a JSON object in {path}")
     return value
+
+
+def read_json_object(
+    path: Path,
+) -> tuple[Literal["valid", "missing", "damaged"], dict[str, Any] | None]:
+    try:
+        value = read_json(path)
+    except (OSError, ValueError, RuntimeError):
+        return "damaged", None
+    return ("missing", None) if value is None else ("valid", value)
+
+
+def iter_jsonl(
+    path: Path, *, on_damage: Callable[[Path], None] | None = None,
+) -> Iterator[tuple[dict[str, Any], str]]:
+    damaged = False
+    try:
+        with _open_run_file(path) as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                try:
+                    raw = line.decode("utf-8")
+                    value = json.loads(raw)
+                except (ValueError, RecursionError):
+                    damaged = True
+                    continue
+                if isinstance(value, dict):
+                    yield value, raw.rstrip("\r\n")
+                else:
+                    damaged = True
+    except FileNotFoundError:
+        return
+    except OSError:
+        damaged = True
+    if damaged and on_damage is not None:
+        on_damage(path)
+
+
+def find_run_directory(
+    root: Path, run_id: str, *, reject_damaged_record: bool = False,
+) -> Path | None:
+    legacy = root / run_id
+    matches: list[Path] = []
+    damaged_match = None
+    if legacy.is_dir():
+        legacy_record = legacy / "record.json"
+        state, _ = read_json_object(legacy_record)
+        if state == "damaged":
+            damaged_match = legacy_record
+        else:
+            matches.append(legacy)
+    for path in root.rglob("record.json"):
+        if path.parent == legacy:
+            continue
+        state, record = read_json_object(path)
+        if record is None:
+            if state == "damaged" and path.parent.name == run_id:
+                damaged_match = damaged_match or path
+            continue
+        data = record.get("data")
+        recorded_id = (
+            data["run_id"]
+            if isinstance(data, dict) and isinstance(data.get("run_id"), str)
+            else record.get("id")
+        )
+        if recorded_id == run_id:
+            matches.append(path.parent)
+    if len(matches) > 1:
+        raise ValueError(f"run id is ambiguous across namespaces: {run_id}")
+    if not matches and reject_damaged_record and damaged_match is not None:
+        raise ValueError(f"run record could not be read: {damaged_match}")
+    return matches[0] if matches else None
 
 
 def write_json(path: Path, value: dict[str, object]) -> None:
@@ -248,7 +330,33 @@ def finalize_run_record(
     record["published_at"] = finished_at
     data["finished_at"] = finished_at
 
-    usage_summary = read_json(run_dir / "usage" / "summary.json")
+    try:
+        _enrich_usage(data, run_dir / "usage")
+        status, error = _enrich_execution(
+            data, run_dir / "harbor" / run_id / "result.json", status, error, execution_outcome,
+        )
+    finally:
+        data["status"] = status
+        if error is not None:
+            data["error"] = error
+        write_json(record_path, record)
+
+
+def _warn_damaged_run_file(path: Path) -> None:
+    print(f">> warning: skipped damaged run data in {path}", file=sys.stderr)
+
+
+def _read_auxiliary_json(
+    path: Path,
+) -> tuple[Literal["valid", "missing", "damaged"], dict[str, Any] | None]:
+    state, value = read_json_object(path)
+    if state == "damaged":
+        _warn_damaged_run_file(path)
+    return state, value
+
+
+def _enrich_usage(data: dict[str, Any], usage_dir: Path) -> None:
+    _, usage_summary = _read_auxiliary_json(usage_dir / "summary.json")
     if usage_summary is not None and isinstance(usage_summary.get("usage"), dict):
         data["usage"] = usage_summary["usage"]
 
@@ -258,41 +366,17 @@ def finalize_run_record(
         dict,
     ):
         evaluation_summary.update(usage_summary["evaluation"])
-    events_path = run_dir / "usage" / "events.jsonl"
-    if events_path.is_file():
-        try:
-            # Decode each record independently: an interrupted UTF-8 write must
-            # not hide complete evaluations elsewhere in the append-only log.
-            event_file = events_path.open("rb")
-        except OSError:
-            event_file = None
-        if event_file is not None:
-            with event_file:
-                for line in event_file:
-                    if b"evaluation.completed" not in line:
-                        continue
-                    try:
-                        event = json.loads(line.decode("utf-8"))
-                    except (json.JSONDecodeError, UnicodeDecodeError):
-                        continue
-                    if (
-                        not isinstance(event, dict)
-                        or event.get("source") != "evaluator"
-                        or event.get("kind") != "evaluation.completed"
-                    ):
-                        continue
-                    event_data = event.get("data")
-                    if not isinstance(event_data, dict):
-                        continue
-                    for key in (
-                        "submissions_used",
-                        "submissions_limit",
-                        "best_score",
-                    ):
-                        if key in event_data:
-                            evaluation_summary[key] = event_data[key]
+    for event, _ in iter_jsonl(usage_dir / "events.jsonl", on_damage=_warn_damaged_run_file):
+        if event.get("source") != "evaluator" or event.get("kind") != "evaluation.completed":
+            continue
+        event_data = event.get("data")
+        if not isinstance(event_data, dict):
+            continue
+        for key in ("submissions_used", "submissions_limit", "best_score"):
+            if key in event_data:
+                evaluation_summary[key] = event_data[key]
     if not evaluation_summary:
-        legacy_evaluation = read_json(run_dir / "usage" / "eval-summary.json")
+        _, legacy_evaluation = _read_auxiliary_json(usage_dir / "eval-summary.json")
         if legacy_evaluation is not None:
             evaluation_summary.update(
                 {
@@ -314,9 +398,7 @@ def finalize_run_record(
             data["metrics"] = {metric["name"]: best_score}
 
     # Read-only compatibility for retained historical runs; no controller is launched.
-    research_state_summary = read_json(
-        run_dir / "usage" / "research-state-summary.json"
-    )
+    _, research_state_summary = _read_auxiliary_json(usage_dir / "research-state-summary.json")
     if research_state_summary is not None:
         data["research_state"] = {
             key: value
@@ -324,28 +406,31 @@ def finalize_run_record(
             if key != "run_id"
         }
 
-    harbor_result = read_json(run_dir / "harbor" / run_id / "result.json")
+
+def _enrich_execution(
+    data: dict[str, Any],
+    path: Path,
+    status: str,
+    error: str | None,
+    execution_outcome: Callable[[dict[str, object]], tuple[str | None, str | None]],
+) -> tuple[str, str | None]:
+    state, harbor_result = _read_auxiliary_json(path)
+    if harbor_result is not None and status == "completed":
+        try:
+            harbor_status, harbor_error = execution_outcome(harbor_result)
+        except Exception:
+            _warn_damaged_run_file(path)
+            state, harbor_result = "damaged", None
+        else:
+            if harbor_status is not None:
+                status, error = harbor_status, error or harbor_error
     if harbor_result is not None:
         data["execution"] = {
             key: harbor_result[key]
-            for key in (
-                "id",
-                "started_at",
-                "updated_at",
-                "finished_at",
-                "n_total_trials",
-                "stats",
-            )
+            for key in ("id", "started_at", "updated_at", "finished_at", "n_total_trials", "stats")
             if key in harbor_result
         }
-        if status == "completed":
-            harbor_status, harbor_error = execution_outcome(harbor_result)
-            if harbor_status is not None:
-                status = harbor_status
-                error = error or harbor_error
-
-    data["status"] = status
-    if error is not None:
-        data["error"] = error
-    write_json(record_path, record)
+    if state == "damaged" and status == "completed":
+        return "failed", "The execution result could not be read."
+    return status, error
 
