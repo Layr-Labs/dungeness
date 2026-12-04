@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from gateway_usage import MAX_SAVED_RESERVATIONS, MAX_SUMMARY_BYTES, BudgetExceeded, UsageLedger, private_file
+from gateway_usage import MAX_SAVED_RESERVATIONS, MAX_SUMMARY_BYTES, BudgetExceeded, UsageLedger
 
 RUN = "restart-test"
 ENV = {
@@ -149,6 +149,25 @@ class UsageLedgerRestartTests(unittest.TestCase):
             with self.subTest(request_id=request_id), self.assertRaises(ValueError):
                 ledger.admit_model(request_id)
         self.assertEqual(self.usage()["model_requests"], 1)
+
+    def test_failed_summary_write_counts_and_holds_nothing_so_a_retry_is_admitted(self):
+        with patch.dict(os.environ, {"DUNGENESS_MAX_PARALLEL_REQUESTS": "1"}):
+            ledger = self.ledger()
+            before = self.saved()
+            with patch.object(ledger, "_write_summary_locked", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    ledger.admit_model("first", tokens=40)
+                with self.assertRaises(OSError):
+                    ledger.reserve("searches")
+            self.assertEqual((ledger.model_inflight, ledger.model_token_inflight), ({}, {}))
+            self.assertEqual((ledger.counts["model_requests"], ledger.counts["searches"]), (0, 0))
+            self.assertEqual(self.saved(), before)
+
+            ledger.admit_model("first", tokens=40)  # The only slot and the same ID are free again.
+            ledger.reserve("searches")  # So is the only search.
+
+            self.assertEqual((self.usage()["model_requests"], self.usage()["searches"]), (1, 1))
+            self.assertEqual(self.saved()["reservations"], {"first": {"usd": 1.0, "tokens": 40}})
 
     def test_no_crash_point_leaves_the_summary_behind_the_journal(self):
         for label, cut in (("admitted", {}), ("debited", {"journal": False, "finish": False}),
@@ -333,21 +352,36 @@ class UsageLedgerRestartTests(unittest.TestCase):
         self.assertEqual([event["kind"] for event in self.events()], ["gateway.first", "gateway.second"])
         self.assertEqual(replaced.event_sequence, 2)
 
-    def test_journal_swapped_during_the_reload_is_refused_instead_of_repaired(self):
-        self.ledger().emit(source="gateway", kind="gateway.first")
-        cut = self.journal.read_bytes().removesuffix(b"\n")
-        self.journal.write_bytes(cut)
+    def test_journal_removed_or_swapped_during_the_reload_is_refused_and_left_alone(self):
+        def remove(_cut):
+            self.journal.unlink()
 
-        def swap(path, *, append=False):
-            if append:  # The repair is the reload's only append.
-                path.rename(self.outside / "read")
-                path.write_bytes(cut)
-            return private_file(path, append=append)
+        def swap(cut):
+            self.journal.rename(self.outside / "read")
+            self.journal.write_bytes(cut)
+            self.journal.chmod(0o640)
 
-        with patch("gateway_usage.private_file", swap), self.assertRaises(ValueError):
-            self.ledger()
+        real_open = os.open
+        for tamper in (remove, swap):
+            with self.subTest(tamper.__name__):
+                self.fresh_directory()
+                self.ledger().emit(source="gateway", kind="gateway.first")
+                cut = self.journal.read_bytes().removesuffix(b"\n")
+                self.journal.write_bytes(cut)
 
-        self.assertEqual((self.journal.read_bytes(), (self.outside / "read").read_bytes()), (cut, cut))
+                def open_after_tamper(path, flags, *args, **kwargs):
+                    if flags & os.O_APPEND:  # The repair is the reload's only append.
+                        tamper(cut)
+                    return real_open(path, flags, *args, **kwargs)
+
+                with patch("gateway_usage.os.open", open_after_tamper), self.assertRaises(ValueError):
+                    self.ledger()
+
+                if tamper is remove:
+                    self.assertFalse(self.journal.exists())  # The repair did not create it again.
+                else:
+                    self.assertEqual((self.journal.read_bytes(), (self.outside / "read").read_bytes()), (cut, cut))
+                    self.assertEqual(self.journal.stat().st_mode & 0o777, 0o640)  # Nor repair the other file's mode.
 
     def test_damaged_or_foreign_records_stop_the_gateway(self):
         ledger = self.ledger()

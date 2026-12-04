@@ -509,10 +509,21 @@ class UsageLedger:
                 # The last record lost its delimiter. Restore it under the lock held above,
                 # or the next append joins two records on one line and the next reload fails.
                 # This is the last step, so a log that is refused is left as it was.
-                with private_file(self.directory / "events.jsonl", append=True) as output:
-                    if not os.path.samestat(os.fstat(saved.fileno()), os.fstat(output.fileno())):
+                # Opened without O_CREAT and compared before the write, so a log removed or
+                # replaced while it was read is not created again, chmodded or written.
+                try:
+                    fd = os.open(self.directory / "events.jsonl",
+                                 os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_APPEND)
+                except FileNotFoundError:
+                    raise ValueError("events.jsonl was removed while it was read.") from None
+                try:
+                    info = os.fstat(fd)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                            or not os.path.samestat(os.fstat(saved.fileno()), info)):
                         raise ValueError("events.jsonl was replaced while it was read.")
-                    output.write("\n")
+                    os.write(fd, b"\n")
+                finally:
+                    os.close(fd)
         return journal
 
     def _usage_snapshot_locked(self) -> dict[str, Any]:
@@ -732,8 +743,12 @@ class UsageLedger:
                 if max(self.usd_spent, self.budget_usd_spent) >= self.usd_limit:
                     raise BudgetExceeded("model USD budget is exhausted", code="model_budget_exhausted")
             self.counts[name] += 1
-            if save:
-                self._write_summary_locked()
+            try:
+                if save:
+                    self._write_summary_locked()
+            except BaseException:
+                self.counts[name] -= 1  # An attempt that was never saved is not counted.
+                raise
 
     def available_model_usd(self):
         """Caller holds lock across request sizing and admission."""
@@ -792,8 +807,15 @@ class UsageLedger:
             self.reserve("model_requests", save=False)
             self.model_inflight[request_id] = reservation
             self.model_token_inflight[request_id] = tokens
-            # One write, so a replacement never finds the request counted without its hold.
-            self._write_summary_locked()
+            try:
+                # One write, so a replacement never finds the request counted without its hold.
+                self._write_summary_locked()
+            except BaseException:
+                # Nothing was saved, so nothing is admitted: a kept count or hold would never settle.
+                self.counts["model_requests"] -= 1
+                self.model_inflight.pop(request_id, None)
+                self.model_token_inflight.pop(request_id, None)
+                raise
 
     def finish_model(self, request_id: str, *, accounted: bool) -> None:
         with self.lock:

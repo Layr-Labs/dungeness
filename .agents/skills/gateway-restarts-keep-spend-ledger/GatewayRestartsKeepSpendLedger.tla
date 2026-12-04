@@ -25,8 +25,9 @@ EventsIncomplete ==
 CumulativeDebits == Cardinality({r \in Ids : requests[r] = "charged"})
 \* A missing budget cost is on record at the usage write. A missing receipt is on
 \* record once finish_model latches it or a replacement reads its journaled event.
-\* A hold that a replacement recovers belongs to a call cut before its receipt.
-\* A hold does not cap what the provider charged, so that cost is unknown.
+\* A hold that a replacement recovers belongs to a call cut before its usage receipt
+\* or before its release. A hold does not cap what the provider charged, so that cost
+\* is unknown.
 IncompleteIn(ids) ==
     \E r \in ids : \/ requests[r] = "no_budget"
                    \/ /\ requests[r] = "no_receipt"
