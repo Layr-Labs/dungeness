@@ -1,6 +1,7 @@
 from contextlib import suppress
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import signal
@@ -52,6 +53,23 @@ class CheckRunnerTests(unittest.TestCase):
             [sys.executable, str(self.script), *args], cwd=self.root, env=self.env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge else subprocess.PIPE,
             input=stdin, text=True, timeout=2 * STARTUP_TIMEOUT,
+        )
+
+    def start_signal_runner(self, jobs, *, sighup="SIG_DFL"):
+        launcher = dedent("""\
+            import os
+            import signal
+            import sys
+
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            if hasattr(signal, "SIGHUP"):
+                signal.signal(signal.SIGHUP, getattr(signal, sys.argv[1]))
+            os.execv(sys.executable, [sys.executable, *sys.argv[2:]])
+        """)
+        return subprocess.Popen(
+            [sys.executable, "-c", launcher, sighup, str(self.script), "--jobs", jobs],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
 
     def test_discovery_isolation_and_cross_suite_parallelism(self):
@@ -233,6 +251,51 @@ class CheckRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exit code"):
             read_report(report, 1)
 
+    @unittest.skipUnless(hasattr(signal, "SIGHUP"), "requires SIGHUP")
+    def test_inherited_ignored_sighup_preserves_output(self):
+        self.module(SUITES[0], "test_same.py", f"""
+            from pathlib import Path
+            import sys
+            import time
+            import unittest
+
+            class Example(unittest.TestCase):
+                def test_output(self):
+                    Path("ready").touch()
+                    deadline = time.monotonic() + {STARTUP_TIMEOUT}
+                    while not Path("release").exists():
+                        self.assertLess(time.monotonic(), deadline, "runner was never released")
+                        time.sleep(.01)
+                    print("fixture stdout")
+                    print("fixture stderr", file=sys.stderr)
+        """)
+        ready, release = self.root / "ready", self.root / "release"
+        outputs = []
+        for jobs in ("1", "2"):
+            with self.start_signal_runner(jobs, sighup="SIG_IGN") as runner:
+                try:
+                    deadline = time.monotonic() + STARTUP_TIMEOUT
+                    while not ready.exists():
+                        self.assertIsNone(runner.poll())
+                        self.assertLess(time.monotonic(), deadline, "worker never started")
+                        time.sleep(.01)
+                    runner.send_signal(signal.SIGHUP)
+                    release.touch()
+                    stdout, stderr = runner.communicate(timeout=STARTUP_TIMEOUT)
+                    self.assertEqual(runner.returncode, 0, stderr)
+                    self.assertIn("fixture stdout\n", stdout)
+                    self.assertIn("fixture stderr\n", stderr)
+                    stderr = re.sub(r"(?m)^(Ran \d+ tests? in )\d+\.\d+s$", r"\g<1>0s", stderr)
+                    outputs.append((stdout, stderr))
+                finally:
+                    if runner.poll() is None:
+                        release.touch()
+                        runner.kill()
+                        runner.wait()
+            ready.unlink()
+            release.unlink()
+        self.assertEqual(outputs[0], outputs[1])
+
     @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
     def test_signals_stop_workers_and_their_children(self):
         self.module(SUITES[0], "test_block.py", f"""
@@ -261,10 +324,7 @@ class CheckRunnerTests(unittest.TestCase):
         if hasattr(signal, "SIGHUP"):
             signals.append(signal.SIGHUP)
         for sig in signals:
-            with self.subTest(signal=sig), subprocess.Popen(
-                [sys.executable, str(self.script), "--jobs", "2"], cwd=self.root, env=self.env,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            ) as runner:
+            with self.subTest(signal=sig), self.start_signal_runner("2") as runner:
                 pids = []
                 try:
                     deadline = time.monotonic() + STARTUP_TIMEOUT
@@ -366,10 +426,7 @@ class CheckRunnerTests(unittest.TestCase):
             line,
         ])))
         marker = self.root / "worker-pid"
-        with subprocess.Popen(
-            [sys.executable, str(self.script), "--jobs", "2"], cwd=self.root, env=self.env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        ) as runner:
+        with self.start_signal_runner("2") as runner:
             try:
                 deadline = time.monotonic() + STARTUP_TIMEOUT
                 while not marker.exists():

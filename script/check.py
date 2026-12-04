@@ -270,7 +270,7 @@ async def run_parallel(jobs, environment):
     try:
         if os.name == "posix":
             for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)):
-                if sig is not None:
+                if sig is not None and signal.getsignal(sig) is not signal.SIG_IGN:
                     loop.add_signal_handler(sig, terminate, sig)
                     handled_signals.append(sig)
         return await parallel_checks(jobs, environment)
