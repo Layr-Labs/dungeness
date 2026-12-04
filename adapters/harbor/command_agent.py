@@ -27,12 +27,6 @@ class CommandAgent(BaseInstalledAgent):
     def name():
         return "dungeness-command"
 
-    def get_version_command(self):
-        return None
-
-    def parse_version(self, stdout):
-        return None
-
     def mark_startup(self, phase):
         with (self.logs_dir / "startup.jsonl").open("a") as output:
             output.write(json.dumps({"phase": phase, "at": datetime.now(timezone.utc).isoformat()}) + "\n")
@@ -71,7 +65,6 @@ class CommandAgent(BaseInstalledAgent):
                 command="set -o pipefail; python3 /tmp/dungeness-launch.py /tmp/dungeness-task.json",
                 cwd=task["workspace"],
             )
-            output = self.logs_dir / f"harness-output-{attempt}.txt"
             # Docker bind mounts already contain the continuously written log.
             # Other Harbor backends must copy it before container teardown.
             if not output.exists():
@@ -97,7 +90,3 @@ class CommandAgent(BaseInstalledAgent):
                 raise NonZeroAgentExitCodeError(
                     f"Command failed (exit {result.return_code}): harness; "
                     f"see harness-output-{attempt}.txt.")
-
-    def populate_context_post_run(self, context):
-        # Accounting comes only from the gateway.
-        pass

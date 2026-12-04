@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Export derived public policy; no login, secrets or network access."""
 import argparse
-import json
 from pathlib import Path
 import sys
 
