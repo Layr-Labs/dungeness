@@ -5,7 +5,7 @@ description: Check that gateway restarts keep spend limits and prior debits afte
 
 # Gateway restarts keep the spend ledger
 
-A replacement gateway for the same run keeps prior debits and the credits reserved for active requests. It also keeps the latch, the incomplete-accounting flag that blocks new requests, and sets it when it recovers a reservation. The call behind a recovered reservation was cut before its usage receipt, so its cost is unknown.
+A replacement gateway for the same run keeps prior debits and the credits reserved for active requests. It also keeps the latch, the incomplete-accounting flag that blocks new requests, and sets it when it recovers a reservation. The call behind a recovered reservation was cut before its usage receipt or before its release, so its cost is treated as unknown.
 
 A gateway that forgets this information can spend past the run's limit or reuse credits tied up in earlier calls. The ledger reloads its saved summary and event log on construction, and this check fails if that stops being true.
 
@@ -43,7 +43,7 @@ The SHA-256 pins cover every byte of both files. Any edit gives `DRIFT` and exit
 
 | Covered file | Reviewed SHA-256 |
 | --- | --- |
-| `gateway_usage.py` | `cc9b589a1c5bbe6779eeeb8933b27d37cb89fa21583bdb58b1cbf82ce92bf915` |
+| `gateway_usage.py` | `62bbd8f7ae95f1ea035f53395050b344728fad309d414247c00846676cb9af50` |
 | `gateway_runtime.py` | `b711c8b373ca000ae7d39e0d845ce15d5482c61930918ab16ce9fc886588d7bf` |
 
 The syntax-tree checks cover only the shapes below, ignoring comments and docstrings. They set the three code facts that TLC runs with.
@@ -59,13 +59,13 @@ The syntax-tree checks do not follow calls into other functions, and they do not
 | --- | --- |
 | `gateway_runtime.py:171–175`, `Gateway.__init__` | `Restart` constructs a `UsageLedger` with the run ID and usage directory from the environment. |
 | `gateway_usage.py:329–366`, `UsageLedger.__init__` | `ReloadsLedger=TRUE`. The constructor sets empty defaults, calls `_reload` on line 361, and only then writes the event token and `summary.json`. |
-| `gateway_usage.py:368–510`, `_reload`, `_load_summary`, `_load_events` | `RecoveredLedger`. `_load_summary` restores counts, exact spend, exact reservations, and the latch from `summary.json`. `_load_events` reads every line of `events.jsonl` under an exclusive lock, latches when an accounting event has no budget cost or no usage receipt, and restores a missing final newline on line 503. `_reload` latches on line 392 when a reservation was restored and takes the larger of the summary and event totals on lines 394–398. Damaged records or another run's records raise `ValueError`. |
-| `gateway_usage.py:512–557`, snapshot and summary methods | `Snapshot`. `_write_summary_locked` saves the request count, the unrounded spend under `exact_usd`, and each active reservation's USD and token hold under `reservations`, in the same atomic replace as the usage snapshot. |
+| `gateway_usage.py:368–516`, `_reload`, `_load_summary`, `_load_events` | `RecoveredLedger`. `_load_summary` restores counts, exact spend, exact reservations, and the latch from `summary.json`. `_load_events` reads every line of `events.jsonl` under an exclusive lock, latches when an accounting event has no budget cost or no usage receipt, and restores a missing final newline on line 508, after every record and total has passed. `_reload` latches on line 394 when a reservation was restored and takes the larger of the summary and event totals on lines 396–400. Damaged records or another run's records raise `ValueError`. |
+| `gateway_usage.py:518–563`, snapshot and summary methods | `Snapshot`. `_write_summary_locked` saves the request count, the unrounded spend under `exact_usd`, and each active reservation's USD and token hold under `reservations`, in the same atomic replace as the usage snapshot. |
 | `gateway_runtime.py:256–268`, `Gateway.admit_model` | Allowlisted traffic uses `UsageLedger.admit_model`. Bounded sizing and admission share its lock. |
-| `gateway_usage.py:713–790`, `reserve`, `available_model_usd`, `admit_model` | `Admit`. `AdmissionChecksIncomplete=TRUE` and `ReserveChecksIncomplete=TRUE` on lines 748 and 724. `reserve` enforces the run-wide request limit. Admission subtracts the greater of normalized and budget spend plus all active USD reservations, then saves the request count and the hold in one summary write. |
-| `gateway_usage.py:822–848` and `gateway_runtime.py:385–391` | `WriteUsage` calls `add_model_usage` to add a debit and replace the summary. Missing budget cost sets the latch at this step. |
-| `gateway_usage.py:60–75, 97–111, 627–668, 850–866` and `gateway_runtime.py:463–489` | `AppendAccounting` calls `record` to append `model.accounting` with `budget_usd` and `accounting_method` fields to `events.jsonl` after the summary write. The modeled path does not use `usage.json`. |
-| `gateway_usage.py:792–798` and `gateway_runtime.py:514` | `ReleaseReservation` calls `finish_model` to release the hold. A missing usage receipt sets the latch here. |
+| `gateway_usage.py:719–796`, `reserve`, `available_model_usd`, `admit_model` | `Admit`. `AdmissionChecksIncomplete=TRUE` and `ReserveChecksIncomplete=TRUE` on lines 754 and 730. `reserve` enforces the run-wide request limit. Admission subtracts the greater of normalized and budget spend plus all active USD reservations, then saves the request count and the hold in one summary write. |
+| `gateway_usage.py:828–854` and `gateway_runtime.py:385–391` | `WriteUsage` calls `add_model_usage` to add a debit and replace the summary. Missing budget cost sets the latch at this step. |
+| `gateway_usage.py:60–75, 97–111, 633–674, 856–872` and `gateway_runtime.py:463–489` | `AppendAccounting` calls `record` to append `model.accounting` with `budget_usd` and `accounting_method` fields to `events.jsonl` after the summary write. The modeled path does not use `usage.json`. |
+| `gateway_usage.py:798–804` and `gateway_runtime.py:514` | `ReleaseReservation` calls `finish_model` to release the hold. A missing usage receipt sets the latch here. |
 
 ## Cases the model checks
 
@@ -81,13 +81,13 @@ The model covers one run, a cap of two integer dollar units, a run-wide limit of
 
 Each transition is a completed ledger call, construction, or intentional idle. On a single gateway event loop, the finalizer does not yield between writing usage, appending accounting, and releasing the hold. Replacement may cut between those steps, but no other admission or settlement can interleave there. The old process stops and completed writes survive. An idle gateway can stutter only when it has no current work or replacements left and admissions are blocked; deadlock checking stays on.
 
-Recovery restores spend and the request count from the larger of the summary and the event total, because the summary already includes admissions and debits that have no event yet. It keeps saved reservations held, because the old process can no longer settle them, and it latches whenever it restores one. The call behind a restored reservation was cut before its usage receipt. A reservation is an admission allowance, not a cap on the provider's charge, so a call that held $1 can have cost $2 and the remaining credits cannot be trusted. Recovery also latches when the summary says incomplete or when a journaled accounting event has no budget cost or no receipt. A replacement that restores no reservation from an intact, complete record admits up to the remaining cap.
+Recovery restores spend and the request count from the larger of the summary and the event total, because the summary already includes admissions and debits that have no event yet. It keeps saved reservations held, because the old process can no longer settle them, and it latches whenever it restores one. The call behind a restored reservation was cut before its usage receipt or before its release, and the reload does not tell the two apart. A reservation is an admission allowance, not a cap on the provider's charge, so a call that held $1 can have cost $2 and the remaining credits cannot be trusted. Recovery also latches when the summary says incomplete or when a journaled accounting event has no budget cost or no receipt. A replacement that restores no reservation from an intact, complete record admits up to the remaining cap.
 
 The bounds exclude accounted zero-cost requests, positive debits with missing receipts, unequal normalized and budget charges, and charges above a reservation. Because no modeled charge exceeds its reservation, the model states the recovered-reservation latch as a rule and cannot derive it from an overspend. They also exclude legacy and exclusive admission, request ID reuse, token accounting, exceptions midway through settlement, power loss and partial writes, overlapping gateways, and releasing recovered holds. The model always has an intact summary. `services/gateway/tests/test_usage_ledger_restart.py` covers what the model leaves out of recovery:
 
 - A missing or stale summary, which keeps the journaled totals and latches.
 - A call that held $1, was cut before its receipt, and cost $2. The replacement keeps the hold and rejects every new request.
-- An event log whose last record lost its final newline. The reload restores it before the next append, so the second restart still loads.
+- An event log whose last record lost its final newline. The reload restores it before the next append, so the second restart still loads. A log that is refused, or replaced while it is read, is left as it was.
 - Spend that survives without rounding, such as $0.9999999996 against a $1 cap.
 - Search, fetch, and request limits, and token holds.
 - Symlinks, hard links, and pipes in place of either file, and oversized files or lines.

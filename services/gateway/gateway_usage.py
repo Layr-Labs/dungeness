@@ -387,8 +387,10 @@ class UsageLedger:
             or round(journal["budget_usd"], 9) > round(self.budget_usd_spent, 9)
         ):
             self.model_accounting_incomplete = True
-        # A recovered hold is an upstream call cut before its usage receipt. A hold is an
-        # admission allowance, not a billing cap, so what that call cost is unknown.
+        # A recovered hold is an upstream call cut before its usage receipt, or after its debit
+        # but before its release, and the reload does not tell the two apart. A hold is an
+        # admission allowance, not a billing cap, so that call's cost is treated as unknown.
+        # The saved state already latched for these holds. This guard does not rely on it.
         if self.model_inflight:
             self.model_accounting_incomplete = True
         for name in ("model_requests", "model_tokens"):
@@ -450,8 +452,8 @@ class UsageLedger:
             raise ValueError("Saved usage has an invalid model_accounting_state.")
         if state == "settled" and holds:
             raise ValueError("Saved usage is settled but still holds reservations.")
-        # Pending work whose exact holds were not saved cannot be sized: stop admission.
-        self.model_accounting_incomplete = state == "incomplete" or (state == "pending" and not holds)
+        # Pending means a call still held its reservation, which stops admission like incomplete: see _reload.
+        self.model_accounting_incomplete = state != "settled"
         return True
 
     def _load_events(self) -> dict[str, int | float]:
@@ -468,7 +470,8 @@ class UsageLedger:
             line = b""
             for number, line in enumerate(lines, 1):
                 label = f"events.jsonl line {number}"
-                if len(line) > MAX_EVENT_LINE_BYTES:
+                # The limit counts the record without its newline, so a repaired record still loads.
+                if len(line) > MAX_EVENT_LINE_BYTES and not line.endswith(b"\n"):
                     raise ValueError(f"{label} is too long.")
                 # A journaled request or score may carry NaN, so the line still loads
                 # and every number restored from it is checked on its own.
@@ -500,13 +503,16 @@ class UsageLedger:
                     self.billed_usd_known = False
                 else:
                     journal["billed_usd"] += saved_usd(data["billed_usd"], f"billed_usd on {label}")
+            for name in ("normalized_usd", "budget_usd", "billed_usd"):
+                saved_usd(journal[name], f"{name} total")  # Finite debits can still sum to infinity.
             if line and not line.endswith(b"\n"):
                 # The last record lost its delimiter. Restore it under the lock held above,
                 # or the next append joins two records on one line and the next reload fails.
+                # This is the last step, so a log that is refused is left as it was.
                 with private_file(self.directory / "events.jsonl", append=True) as output:
+                    if not os.path.samestat(os.fstat(saved.fileno()), os.fstat(output.fileno())):
+                        raise ValueError("events.jsonl was replaced while it was read.")
                     output.write("\n")
-        for name in ("normalized_usd", "budget_usd", "billed_usd"):
-            saved_usd(journal[name], f"{name} total")  # Finite debits can still sum to infinity.
         return journal
 
     def _usage_snapshot_locked(self) -> dict[str, Any]:

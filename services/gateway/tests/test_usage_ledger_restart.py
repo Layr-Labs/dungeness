@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from gateway_usage import MAX_SAVED_RESERVATIONS, MAX_SUMMARY_BYTES, BudgetExceeded, UsageLedger
+from gateway_usage import MAX_SAVED_RESERVATIONS, MAX_SUMMARY_BYTES, BudgetExceeded, UsageLedger, private_file
 
 RUN = "restart-test"
 ENV = {
@@ -318,14 +318,36 @@ class UsageLedgerRestartTests(unittest.TestCase):
 
     def test_journal_without_a_final_newline_is_repaired_before_the_next_append(self):
         self.ledger().emit(source="gateway", kind="gateway.first")
-        self.journal.write_bytes(self.journal.read_bytes().removesuffix(b"\n"))
-        self.assertFalse(self.journal.read_bytes().endswith(b"\n"))
+        cut = self.journal.read_bytes().removesuffix(b"\n")
+        self.journal.write_bytes(cut)
 
+        # The line limit counts the record without its newline, so a record of exactly
+        # that size still loads once it is repaired.
+        with patch("gateway_usage.MAX_EVENT_LINE_BYTES", len(cut)):
+            self.ledger()
+            self.assertEqual(self.journal.read_bytes(), cut + b"\n")
+            self.ledger()
         self.ledger().emit(source="gateway", kind="gateway.second")
         replaced = self.ledger()
 
         self.assertEqual([event["kind"] for event in self.events()], ["gateway.first", "gateway.second"])
         self.assertEqual(replaced.event_sequence, 2)
+
+    def test_journal_swapped_during_the_reload_is_refused_instead_of_repaired(self):
+        self.ledger().emit(source="gateway", kind="gateway.first")
+        cut = self.journal.read_bytes().removesuffix(b"\n")
+        self.journal.write_bytes(cut)
+
+        def swap(path, *, append=False):
+            if append:  # The repair is the reload's only append.
+                path.rename(self.outside / "read")
+                path.write_bytes(cut)
+            return private_file(path, append=append)
+
+        with patch("gateway_usage.private_file", swap), self.assertRaises(ValueError):
+            self.ledger()
+
+        self.assertEqual((self.journal.read_bytes(), (self.outside / "read").read_bytes()), (cut, cut))
 
     def test_damaged_or_foreign_records_stop_the_gateway(self):
         ledger = self.ledger()
@@ -350,6 +372,7 @@ class UsageLedgerRestartTests(unittest.TestCase):
             data = {key: value for key, value in {**event["data"], **fields}.items() if key not in drop}
             return journal + json.dumps({**event, "data": data}) + "\n"
 
+        overflow = with_event(normalized_usd=1e308) + with_event(normalized_usd=1e308)[len(journal):]
         damaged = {
             "summary is not JSON": (self.summary, summary[:-5]),
             "summary is not an object": (self.summary, "[]"),
@@ -388,8 +411,10 @@ class UsageLedgerRestartTests(unittest.TestCase):
             "event with a NaN debit": (self.journal, with_event(normalized_usd=float("nan"))),
             "event with an Infinity debit": (self.journal, with_event(budget_usd=float("inf"))),
             "event with a debit past float range": (self.journal, with_event(billed_usd=10**400)),
-            "events that sum past float range": (
-                self.journal, with_event(normalized_usd=1e308) + with_event(normalized_usd=1e308)[len(journal):]),
+            "events that sum past float range": (self.journal, overflow),
+            # Refused before the reload repairs the missing newline, so the file stays as it was.
+            "events that sum past float range, the last without its newline": (
+                self.journal, overflow.removesuffix("\n")),
             "event with an unknown accounting_method": (self.journal, with_event(accounting_method="invoice")),
             "event with a list accounting_method": (self.journal, with_event(accounting_method=[])),
             "event without accounting_method": (self.journal, with_event(drop=("accounting_method",))),
