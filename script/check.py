@@ -119,7 +119,7 @@ async def run_target(target, report_path, environment, slots):
             stdout.seek(0)
             stderr.seek(0)
             completed = subprocess.CompletedProcess(target, process.returncode, stdout.read(), stderr.read())
-            return completed, time.perf_counter() - started, started
+            return completed, started, time.perf_counter()
 
 
 def read_report(report_path, returncode):
@@ -215,9 +215,9 @@ async def parallel_checks(jobs, environment):
                     if isinstance(result, Exception):
                         print(f"Check worker for {target} could not run: {result}", file=sys.stderr)
                         continue
-                    worker, elapsed, started = result
+                    worker, started, finished = result
                     starts.append(started)
-                    finishes.append(started + elapsed)
+                    finishes.append(finished)
                     for stream, data in ((sys.stdout, worker.stdout), (sys.stderr, worker.stderr)):
                         stream.buffer.write(data)
                         stream.buffer.flush()
@@ -242,7 +242,15 @@ async def parallel_checks(jobs, environment):
                     print(f"Unfinished check targets: {', '.join(unfinished)}", file=sys.stderr, flush=True)
             for task in tasks.values():
                 task.cancel()
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            reap = asyncio.gather(*tasks.values(), return_exceptions=True)
+            cancelled = None
+            while not reap.done():
+                try:
+                    await asyncio.shield(reap)
+                except asyncio.CancelledError as error:
+                    cancelled = error
+            if cancelled is not None:
+                raise cancelled
     return 0
 
 
@@ -255,12 +263,13 @@ async def run_parallel(jobs, environment):
         nonlocal terminated_by
         if terminated_by is None:
             terminated_by = sig
-            task.cancel(sig)
+            if not task.cancelling():
+                task.cancel()
 
     handled_signals = []
     try:
         if os.name == "posix":
-            for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+            for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)):
                 if sig is not None:
                     loop.add_signal_handler(sig, terminate, sig)
                     handled_signals.append(sig)

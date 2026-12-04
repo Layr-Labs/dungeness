@@ -233,6 +233,7 @@ class CheckRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exit code"):
             read_report(report, 1)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
     def test_signals_stop_workers_and_their_children(self):
         self.module(SUITES[0], "test_block.py", f"""
             import os
@@ -309,7 +310,17 @@ class CheckRunnerTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
     def test_second_sigterm_during_cleanup_reaps_worker(self):
-        self.module(SUITES[0], "test_block.py", f"""
+        for first, during_cleanup in (
+            (signal.SIGTERM, (signal.SIGTERM,)),
+            (signal.SIGINT, (signal.SIGTERM,)),
+            (signal.SIGTERM, (signal.SIGINT,)),
+            (None, (signal.SIGINT, signal.SIGINT)),
+        ):
+            with self.subTest(first=first, during_cleanup=during_cleanup):
+                self.assert_signals_during_cleanup(first, during_cleanup)
+
+    def assert_signals_during_cleanup(self, first, during_cleanup):
+        self.module(SUITES[1], "test_block.py", f"""
             import os
             from pathlib import Path
             import time
@@ -318,17 +329,42 @@ class CheckRunnerTests(unittest.TestCase):
             Path("worker.tmp").rename("worker-pid")
             time.sleep({3 * STARTUP_TIMEOUT})
         """)
-        # Deliver the second signal from the cleanup path before the group is killed.
-        source = self.script.read_text()
+        if first is None:
+            self.module(SUITES[0], "test_same.py", f"""
+                from pathlib import Path
+                import time
+                import unittest
+
+                class Failure(unittest.TestCase):
+                    def test_fail_after_worker_starts(self):
+                        deadline = time.monotonic() + {STARTUP_TIMEOUT}
+                        while not Path("worker-pid").exists():
+                            self.assertLess(time.monotonic(), deadline, "worker never started")
+                            time.sleep(.01)
+                        self.fail("fixture failure")
+            """)
+        source = (REPO / "script/check.py").read_text()
         kill_group = "os.killpg(process.pid, signal.SIGKILL)"
-        self.assertIn(kill_group, source)
-        self.script.write_text(source.replace(
-            kill_group,
-            'if target.name == "test_block.py":\n'
-            "                                signal.raise_signal(signal.SIGTERM)\n"
-            "                                await asyncio.sleep(.05)\n"
-            f"                            {kill_group}",
-        ))
+        self.assertEqual(source.count(kill_group), 1)
+        line = next(line for line in source.splitlines() if line.strip() == kill_group)
+        indent = line[:len(line) - len(line.lstrip())]
+        registration = "loop.add_signal_handler(sig, terminate, sig)"
+        self.assertEqual(source.count(registration), 1)
+        source = source.replace(
+            registration,
+            "loop.add_signal_handler(sig, lambda sig=sig: (terminate(sig), signal_seen.set()))",
+        )
+        source = source.replace("import asyncio\n", "import asyncio\nsignal_seen = asyncio.Event()\n")
+        raise_signals = [
+            f"{indent}    signal.raise_signal(signal.{sig.name})" for sig in during_cleanup
+        ]
+        self.script.write_text(source.replace(line, "\n".join([
+            f'{indent}if target.name == "test_block.py":',
+            f"{indent}    signal_seen.clear()",
+            *raise_signals,
+            f"{indent}    await signal_seen.wait()",
+            line,
+        ])))
         marker = self.root / "worker-pid"
         with subprocess.Popen(
             [sys.executable, str(self.script), "--jobs", "2"], cwd=self.root, env=self.env,
@@ -341,9 +377,12 @@ class CheckRunnerTests(unittest.TestCase):
                     self.assertLess(time.monotonic(), deadline, "worker never started")
                     time.sleep(.01)
                 pgid = int(marker.read_text())
-                runner.send_signal(signal.SIGTERM)
+                if first is not None:
+                    runner.send_signal(first)
                 _, errors = runner.communicate(timeout=STARTUP_TIMEOUT)
-                self.assertEqual(runner.returncode, 128 + signal.SIGTERM, errors)
+                self.assertEqual(runner.returncode, 128 + (first or during_cleanup[0]), errors)
+                if first is None:
+                    self.assertIn("FAILED (failures=1)", errors)
                 self.assertNotIn("CancelledError", errors)
                 with self.assertRaises(ProcessLookupError):
                     os.killpg(pgid, 0)
@@ -354,6 +393,7 @@ class CheckRunnerTests(unittest.TestCase):
                 if marker.exists():
                     with suppress(ProcessLookupError):
                         os.killpg(int(marker.read_text()), signal.SIGKILL)
+                    marker.unlink()
 
     def test_jobs_one_uses_legacy_serial_discovery(self):
         self.module(SUITES[0], "test_b.py", PASS + """
