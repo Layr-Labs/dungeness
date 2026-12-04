@@ -25,10 +25,13 @@ EventsIncomplete ==
 CumulativeDebits == Cardinality({r \in Ids : requests[r] = "charged"})
 \* A missing budget cost is on record at the usage write. A missing receipt is on
 \* record once finish_model latches it or a replacement reads its journaled event.
+\* A hold that a replacement recovers belongs to a call cut before its receipt.
+\* A hold does not cap what the provider charged, so that cost is unknown.
 IncompleteIn(ids) ==
     \E r \in ids : \/ requests[r] = "no_budget"
                    \/ /\ requests[r] = "no_receipt"
                       /\ r \in released \cup (Old \cap Journaled)
+                   \/ r \in Old \ released
 
 \* requests is the run-wide model_requests count that MaxRequests limits.
 EmptyLedger == [spent |-> 0, requests |-> 0, reservations |-> {}, incomplete |-> FALSE]
@@ -42,13 +45,15 @@ Snapshot(l) ==
 
 Larger(a, b) == IF a >= b THEN a ELSE b
 \* UsageLedger._reload takes the larger of the summary and journal totals, keeps
-\* the saved holds, and latches from either record. The summary here is always
-\* intact, so it is never behind the journal (SummaryMatchesCumulativeEvents).
+\* the saved holds, and latches from either record or from any saved hold. The
+\* summary here is always intact, so it is never behind the journal
+\* (SummaryMatchesCumulativeEvents).
 RecoveredLedger ==
     [spent |-> Larger(summary.spent, EventDebits),
      requests |-> Larger(summary.requests, Len(events)),
      reservations |-> summary.savedReservations,
-     incomplete |-> summary.state = "incomplete" \/ EventsIncomplete]
+     incomplete |-> \/ summary.state = "incomplete" \/ EventsIncomplete
+                    \/ summary.savedReservations # {}]
 
 Init ==
     /\ requests = <<>> /\ released = {} /\ events = <<>>
@@ -128,7 +133,8 @@ ReleaseReservation ==
 
 \* Gateway.__init__ constructs a UsageLedger on the same directory, and
 \* UsageLedger.__init__ reloads before it rewrites the summary.
-\* Old work cannot finalize in the replacement. Recovered holds stay reserved.
+\* Old work cannot finalize in the replacement. Recovered holds stay reserved
+\* and stop admission.
 Restart ==
     /\ MaxRestarts = 1 /\ restartAt = -1
     /\ restartAt' = Len(requests)

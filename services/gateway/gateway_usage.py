@@ -75,7 +75,7 @@ def private_file(path: Path, *, append=False):
         raise
 
 
-def private_read(path: Path, *, max_bytes: int | None = None):
+def private_read(path: Path):
     """Open a saved file for reading without following links. None means it does not exist.
 
     A link, a pipe or a second hard link raises instead of reading as absent or blocking.
@@ -88,8 +88,6 @@ def private_read(path: Path, *, max_bytes: int | None = None):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError(f"{path.name} must be an ordinary, unlinked file.")
-        if max_bytes is not None and info.st_size > max_bytes:
-            raise ValueError(f"{path.name} is larger than {max_bytes} bytes.")
         return os.fdopen(fd, "rb")
     except BaseException:
         os.close(fd)
@@ -371,7 +369,8 @@ class UsageLedger:
         """Restore what an earlier gateway saved for this run, or refuse to start.
 
         Damaged or foreign records raise instead of resetting spend to zero.
-        Recovered reservations stay held: their old process can no longer settle them.
+        Recovered reservations stay held and stop admission: their old process can
+        no longer settle them.
         """
         summary_saved = self._load_summary()
         journal = self._load_events()
@@ -388,6 +387,10 @@ class UsageLedger:
             or round(journal["budget_usd"], 9) > round(self.budget_usd_spent, 9)
         ):
             self.model_accounting_incomplete = True
+        # A recovered hold is an upstream call cut before its usage receipt. A hold is an
+        # admission allowance, not a billing cap, so what that call cost is unknown.
+        if self.model_inflight:
+            self.model_accounting_incomplete = True
         for name in ("model_requests", "model_tokens"):
             self.counts[name] = max(self.counts[name], journal[name])
         self.usd_spent = max(self.usd_spent, journal["normalized_usd"])
@@ -396,11 +399,14 @@ class UsageLedger:
 
     def _load_summary(self) -> bool:
         """Restore counts, exact spend, holds and the latch from summary.json. False means none was saved."""
-        saved = private_read(self.directory / "summary.json", max_bytes=MAX_SUMMARY_BYTES)
+        saved = private_read(self.directory / "summary.json")
         if saved is None:
             return False
         with saved:
-            summary = saved_object(saved.read(MAX_SUMMARY_BYTES), "summary.json")
+            raw = saved.read(MAX_SUMMARY_BYTES + 1)
+        if len(raw) > MAX_SUMMARY_BYTES:
+            raise ValueError(f"summary.json is larger than {MAX_SUMMARY_BYTES} bytes.")
+        summary = saved_object(raw, "summary.json")
         usage, evaluation = summary.get("usage"), summary.get("evaluation")
         # Summaries from before this ledger reloaded have neither of these two.
         holds, exact = summary.get("reservations", {}), summary.get("exact_usd", {})
@@ -442,11 +448,13 @@ class UsageLedger:
         state = usage.get("model_accounting_state")
         if state not in ("settled", "pending", "incomplete"):
             raise ValueError("Saved usage has an invalid model_accounting_state.")
+        if state == "settled" and holds:
+            raise ValueError("Saved usage is settled but still holds reservations.")
         # Pending work whose exact holds were not saved cannot be sized: stop admission.
         self.model_accounting_incomplete = state == "incomplete" or (state == "pending" and not holds)
         return True
 
-    def _load_events(self) -> dict[str, float]:
+    def _load_events(self) -> dict[str, int | float]:
         """Replay events.jsonl and return the model totals that its accounting events record."""
         journal = {"model_requests": 0, "model_tokens": 0,
                    "normalized_usd": 0.0, "budget_usd": 0.0, "billed_usd": 0.0}
@@ -454,8 +462,10 @@ class UsageLedger:
         if saved is None:
             return journal
         with saved:
-            fcntl.flock(saved.fileno(), fcntl.LOCK_SH)  # Released when the file closes.
+            # Exclusive until the file closes, so no append lands before the repair below.
+            fcntl.flock(saved.fileno(), fcntl.LOCK_EX)
             lines = iter(lambda: saved.readline(MAX_EVENT_LINE_BYTES + 1), b"")
+            line = b""
             for number, line in enumerate(lines, 1):
                 label = f"events.jsonl line {number}"
                 if len(line) > MAX_EVENT_LINE_BYTES:
@@ -490,6 +500,11 @@ class UsageLedger:
                     self.billed_usd_known = False
                 else:
                     journal["billed_usd"] += saved_usd(data["billed_usd"], f"billed_usd on {label}")
+            if line and not line.endswith(b"\n"):
+                # The last record lost its delimiter. Restore it under the lock held above,
+                # or the next append joins two records on one line and the next reload fails.
+                with private_file(self.directory / "events.jsonl", append=True) as output:
+                    output.write("\n")
         for name in ("normalized_usd", "budget_usd", "billed_usd"):
             saved_usd(journal[name], f"{name} total")  # Finite debits can still sum to infinity.
         return journal

@@ -99,9 +99,10 @@ class UsageLedgerRestartTests(unittest.TestCase):
 
             self.assertFalse(replaced.model_accounting_incomplete)
             for name in limits:
-                with self.subTest(name), self.assertRaises(BudgetExceeded) as caught:
-                    replaced.reserve(name)
-                self.assertEqual(caught.exception.code, "request_budget_exhausted")
+                with self.subTest(name):
+                    with self.assertRaises(BudgetExceeded) as caught:
+                        replaced.reserve(name)
+                    self.assertEqual(caught.exception.code, "request_budget_exhausted")
             self.assert_rejects(replaced, "request_budget_exhausted")
             self.assertEqual([self.usage()[name] for name in limits], [1, 1, 1])
 
@@ -165,7 +166,10 @@ class UsageLedgerRestartTests(unittest.TestCase):
 
                 replaced = self.ledger()
 
-                self.assertFalse(replaced.model_accounting_incomplete)
+                # Only the hold of the cut request latches. The totals are never behind.
+                held = label != "released"
+                self.assertEqual(replaced.model_accounting_incomplete, held)
+                before["usage"]["model_accounting_state"] = "incomplete" if held else "settled"
                 self.assertEqual(self.saved(), before)
 
     def test_debit_written_before_its_event_survives_restart(self):
@@ -179,7 +183,8 @@ class UsageLedgerRestartTests(unittest.TestCase):
         replaced = self.ledger()
 
         self.assertEqual(self.usage()["budget_usd"], 2)
-        self.assert_rejects(replaced, "model_budget_exhausted")
+        self.assertEqual(replaced.available_model_usd(), -1)  # The $2 debit and the $1 hold it never released.
+        self.assert_rejects(replaced, "model_accounting_incomplete")
 
     def test_missing_or_stale_summary_keeps_journaled_spend_and_blocks_admission(self):
         def lose(_fresh, _held):
@@ -290,19 +295,37 @@ class UsageLedgerRestartTests(unittest.TestCase):
                 replaced = self.ledger()
 
                 self.assertEqual((replaced.model_inflight, replaced.model_token_inflight), (usd, tokens))
-                self.assertEqual(self.usage()["model_accounting_state"], "pending")
+                self.assertEqual(self.usage()["model_accounting_state"], "incomplete")
                 self.assertEqual(replaced.available_model_usd(), 2 - holds)
-                if holds == 1:
-                    self.assert_rejects(replaced, "model_reservation_exceeds_remaining_budget", usd=1.5)
-                    self.assert_rejects(replaced, "model_token_reservation_rejected", tokens=70, usd=0.5)
-                else:
-                    self.assert_rejects(replaced, "model_credits_reserved")
+                self.assert_rejects(replaced, "model_accounting_incomplete", usd=0.5)
 
-    def test_duplicate_of_a_recovered_reservation_is_rejected(self):
-        self.ledger().admit_model("active")
+    def test_call_cut_before_its_receipt_blocks_admission_after_restart(self):
+        ledger = self.ledger()
+        ledger.admit_model("cut")  # Holds $1 of the $2 limit.
+        charge = 2.0  # What the provider bills for it. The gateway stops before that receipt arrives.
+
+        replaced = self.ledger()
+
+        self.assertEqual(replaced.model_inflight, {"cut": 1.0})
+        # The hold alone would admit a second $1 call, for $3 against the $2 limit.
+        self.assertGreater(charge + replaced.available_model_usd(), replaced.usd_limit)
+        self.assertEqual(self.usage()["model_accounting_state"], "incomplete")
+        self.assert_rejects(replaced, "model_accounting_incomplete")
         with self.assertRaises(BudgetExceeded) as caught:
-            self.ledger().admit_model("active")
-        self.assertEqual(caught.exception.code, "duplicate_active_request")
+            replaced.reserve("model_requests")
+        self.assertEqual(caught.exception.code, "model_accounting_incomplete")
+        self.assert_rejects(self.ledger(), "model_accounting_incomplete")
+
+    def test_journal_without_a_final_newline_is_repaired_before_the_next_append(self):
+        self.ledger().emit(source="gateway", kind="gateway.first")
+        self.journal.write_bytes(self.journal.read_bytes().removesuffix(b"\n"))
+        self.assertFalse(self.journal.read_bytes().endswith(b"\n"))
+
+        self.ledger().emit(source="gateway", kind="gateway.second")
+        replaced = self.ledger()
+
+        self.assertEqual([event["kind"] for event in self.events()], ["gateway.first", "gateway.second"])
+        self.assertEqual(replaced.event_sequence, 2)
 
     def test_damaged_or_foreign_records_stop_the_gateway(self):
         ledger = self.ledger()
@@ -339,6 +362,7 @@ class UsageLedgerRestartTests(unittest.TestCase):
             "summary with spend past float range": (self.summary, with_usage(budget_usd=10**400)),
             "summary with a fractional count": (self.summary, with_usage(model_requests=1.5)),
             "summary with an unknown state": (self.summary, with_usage(model_accounting_state="fine")),
+            "summary settled with a reservation": (self.summary, with_usage(model_accounting_state="settled")),
             "summary with NaN outside the ledger fields": (self.summary, json.dumps({**document, "note": float("nan")})),
             "summary with a NaN best_score": (self.summary, with_part("evaluation", best_score=float("nan"))),
             "summary with an Infinity best_score": (self.summary, with_part("evaluation", best_score=float("-inf"))),

@@ -20,7 +20,7 @@ USAGE = "services/gateway/gateway_usage.py"
 RUNTIME = "services/gateway/gateway_runtime.py"
 # SHA-256 of each covered file as last read against the model.
 REVIEWED = {
-    USAGE: "d95c797e2d2379c056c278aee3989f95383d5699249b817378d2cbbcce971f1d",
+    USAGE: "cc9b589a1c5bbe6779eeeb8933b27d37cb89fa21583bdb58b1cbf82ce92bf915",
     RUNTIME: "b711c8b373ca000ae7d39e0d845ce15d5482c61930918ab16ce9fc886588d7bf",
 }
 TLA2TOOLS_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
@@ -63,6 +63,7 @@ USAGE_METHODS = (
     "record", "timeline", "emit", "_apply_event_state_locked",
 )
 RELOAD = "self._reload()"
+HOLD_LATCH = "if self.model_inflight:\n    self.model_accounting_incomplete = True"
 RESTORED = {
     "counts", "usd_spent", "budget_usd_spent", "billed_usd_spent", "billed_usd_known",
     "model_inflight", "model_token_inflight", "model_accounting_incomplete",
@@ -110,11 +111,10 @@ def reload_calls(ledger):
     return [node for node in definition(ledger, "__init__", "UsageLedger").body if ast.unparse(node) == RELOAD]
 
 
-def own_state(nodes, context=ast.expr_context):
-    """Names of the self attributes that the statements read or, with ast.Store, assign."""
+def own_state(nodes):
+    """Names of the self attributes that the statements read or assign."""
     return {item.attr for node in nodes for item in ast.walk(node)
-            if isinstance(item, ast.Attribute) and ast.unparse(item.value) == "self"
-            and isinstance(item.ctx, context)}
+            if isinstance(item, ast.Attribute) and ast.unparse(item.value) == "self"}
 
 
 def text_constants(node):
@@ -135,7 +135,7 @@ def read_facts(root):
                for node in runtime.body):
         raise OutOfSync("Gateway no longer imports UsageLedger from gateway_usage")
     gateway = definition(definition(runtime, "Gateway", "gateway_runtime"), "__init__", "Gateway")
-    if sum(isinstance(node, ast.Call) and ast.unparse(node.func) == "UsageLedger" for node in ast.walk(gateway)) != 1:
+    if calls(gateway, "UsageLedger") != 1:
         raise OutOfSync("Gateway.__init__ needs exactly one UsageLedger")
     ledger = definition(usage, "UsageLedger", "gateway_usage")
     methods = {name: definition(ledger, name, "UsageLedger") for name in USAGE_METHODS}
@@ -164,14 +164,18 @@ def read_facts(root):
         raise OutOfSync(f"UsageLedger.__init__ touches {sorted(touched)} after reloading")
     if any(calls(methods["_reload"], f"self.{loader}") != 1 for loader in LOADERS):
         raise OutOfSync(f"UsageLedger._reload must call each of {', '.join(LOADERS)} once")
+    reload_body = [ast.unparse(node) for node in methods["_reload"].body]
+    loaded = max(index for index, line in enumerate(reload_body) if "self._load_" in line)
+    if reload_body[loaded + 1:].count(HOLD_LATCH) != 1:
+        raise OutOfSync("UsageLedger._reload must stop admission after it loads a saved reservation")
     if missing := RESTORED - own_state([methods[name] for name in ("_reload", *LOADERS)]):
         raise OutOfSync(f"UsageLedger._reload and its loaders do not restore {sorted(missing)}")
     if (not {"summary.json", "reservations", "exact_usd"} <= text_constants(methods["_load_summary"])
             or "events.jsonl" not in text_constants(methods["_load_events"])):
         raise OutOfSync("the loaders must read the summary, its exact spend and reservations, and the event log")
-    save = methods["_write_summary_locked"]
-    if not {"reservations", "exact_usd"} <= text_constants(save) or not {
-            "model_inflight", "model_token_inflight", "usd_spent", "budget_usd_spent"} <= own_state([save]):
+    writer = methods["_write_summary_locked"]
+    if not {"reservations", "exact_usd"} <= text_constants(writer) or not {
+            "model_inflight", "model_token_inflight", "usd_spent", "budget_usd_spent"} <= own_state([writer]):
         raise OutOfSync("UsageLedger._write_summary_locked must save exact spend and both reservation maps")
 
     return {
@@ -271,6 +275,8 @@ REFUSED = {
     "a restored map cleared after the reload": (RELOAD, RELOAD + "; self.model_inflight.clear()"),
     "a restored count reset by subscript after the reload": (RELOAD, RELOAD + "; self.counts['model_requests'] = 0"),
     "a reload that skips the event log": ("self._load_events()", "{}"),
+    "a reload that admits beside a recovered reservation": (
+        "        if self.model_inflight:\n            self.model_accounting_incomplete = True\n", ""),
     "latch checks that no longer reject": ('raise BudgetExceeded("model accounting is incomplete"',
                                            'print("model accounting is incomplete"'),
     "an admission that saves the count before its hold": ('self.reserve("model_requests", save=False)',
@@ -410,7 +416,7 @@ def replay(parent, seeded=""):
     expect(events(ledger).read_bytes() == before, "unlogged debit was already journaled")
     replaced = new("summary-only")
     expect_spend(replaced, cap)
-    reject(replaced, "model_budget_exhausted")
+    reject(replaced, "model_accounting_incomplete")
     print(f"HOLDS restart between usage and event writes keeps the unjournaled debit at {cap}/{cap}")
 
     ledger = new("journaled")
@@ -461,13 +467,13 @@ def replay(parent, seeded=""):
         expect(replaced.model_inflight == ledger.model_inflight
                and replaced.model_token_inflight == ledger.model_token_inflight,
                "replacement lost the active reservations")
-        expect(snapshot(replaced)["model_accounting_state"] == "pending", "replacement summary lost pending")
         expect(replaced.available_model_usd() == cap - holds, "replacement freed the reserved credits")
-        for index in range(cap - holds):
-            replaced.admit_model(f"new-{index}")
-        reject(replaced, "model_concurrency_limit")
-        print(f"HOLDS {holds} in-flight reservation(s) held {holds}/{cap} credits. "
-              f"Replacement keeps {holds} and admits only the remaining {cap - holds}")
+        # A hold does not cap the provider. One cut call can have cost the whole limit.
+        expect(snapshot(replaced)["model_accounting_state"] == "incomplete",
+               "replacement trusted a call that was cut before its receipt")
+        reject(replaced, "model_accounting_incomplete")
+        print(f"HOLDS {holds} in-flight reservation(s) held {holds}/{cap} credits. Replacement keeps {holds} "
+              f"held and rejects with {cap - holds} unreserved, because the cut calls' cost is unknown")
 
     limit = BOUNDS["MaxRequests"]
     ledger = new("request-limit")
