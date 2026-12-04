@@ -33,74 +33,42 @@ import uvicorn
 # Re-export the historical gateway.py surface while implementation lives in
 # focused modules. Existing tests and downstream imports therefore keep working.
 from gateway_models import (
-    ANTHROPIC_ROUTES,
-    CHATGPT_ROUTES,
     MODEL_PROVIDERS,
-    OPENAI_ROUTES,
-    OPENROUTER_ROUTES,
-    capture_prompt,
-    decode_body,
-    decode_response_documents,
     extract_anthropic_usage,
-    extract_reasoning_summaries,
     extract_usage,
-    extract_visible_reasoning,
     extract_visible_reasoning_events,
     is_sse_body,
-    prompt_profile,
-    provider_auth_headers,
     usage_extractor,
 )
 from gateway_pricing import (
-    MODEL_PRICING,
-    PRICING_PATH,
-    PRICING_RATE_FIELDS,
-    input_token_buckets,
-    load_model_pricing,
     pricing_for_request,
     request_budget_tokens,
     request_pricing_rates,
     request_usd,
-    validate_pricing_rates,
 )
 from gateway_runtime import (
     BACKGROUND_TASKS,
-    CACHED_TOKEN_WEIGHT,
     Gateway,
 )
 from gateway_usage import (
-    EVENT_SCHEMA_VERSION,
-    EVENT_TOKEN_FILENAME,
     INTERNAL_EVENT_KINDS,
     MAX_INTERNAL_EVENT_BYTES,
     METRICS,
-    REQUEST_ID_RE,
     BudgetExceeded,
     Metrics,
     UsageLedger,
-    append_jsonl_locked,
     bounded_model_name,
-    bounded_text,
     log_event,
-    metric_labels,
     safe_request_id,
     set_active_ledger,
-    utc_now,
 )
 from gateway_web import (
-    ARXIV_ID_RE,
-    CONTENT_BEARING_RESULT_FIELDS,
-    DATELESS_CATEGORIES,
-    FULL_GIT_SHA_RE,
-    SEARCH_TYPES,
-    WAYBACK_SNAPSHOT_RE,
     approve_historical_result,
     historical_date_evidence,
     immutable_historical_url,
     make_search_payload,
     mutable_url_reason,
     parse_utc,
-    positive_int,
 )
 
 
@@ -426,19 +394,6 @@ def model_transport_failed(request):
                         headers={"x-should-retry": "true" if details["retryable"] else "false"})
 
 
-
-async def model_openai(request: Request) -> Response:
-    return await proxy_registered_model("openai", request)
-
-
-async def model_anthropic(request: Request) -> Response:
-    return await proxy_registered_model("anthropic", request)
-
-
-async def model_openrouter(request: Request) -> Response:
-    return await proxy_registered_model("openrouter", request)
-
-
 async def model_configured(request: Request) -> Response:
     route = request.path_params["provider"]
     provider = next((name for name, config in MODEL_PROVIDERS.items()
@@ -459,10 +414,6 @@ async def proxy_registered_model(provider: str, request: Request) -> Response:
         return model_request_rejected(request, error)
     except httpx.HTTPError as error:
         return model_transport_failed(request)
-
-
-async def model_chatgpt(request: Request) -> Response:
-    return await proxy_registered_model("openai-chatgpt", request)
 
 
 async def drain_background_tasks(timeout_seconds: float | None = None) -> None:

@@ -26,7 +26,6 @@ from gateway_models import (
     decode_response_documents,
     extract_reasoning_summaries,
     extract_visible_reasoning_events,
-    is_sse_body,
     prompt_profile,
     provider_auth_headers,
     usage_extractor,
@@ -41,7 +40,6 @@ from gateway_errors import GatewayPolicyError, recovery
 from gateway_security import SecretFilter, ResponseLimitExceeded, MAX_RESPONSE_BYTES, safe_provider_error
 import gateway_pricing
 from gateway_pricing import (
-    CACHED_TOKEN_WEIGHT,
     pricing_for_request,
     request_budget_tokens,
     request_pricing_rates,

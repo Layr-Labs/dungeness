@@ -51,9 +51,6 @@ ACCESS_SELECTION = json.loads(os.environ.get("DUNGENESS_ACCESS_SELECTION", "{}")
 MODEL_ACCESS = resolve_routes(DEFAULT_MODEL_ACCESS, ACCESS_SELECTION)
 
 # Historical import aliases; HTTP registration uses the full registry.
-OPENAI_ROUTES = MODEL_ACCESS.get("openai", {}).get("routes", set())
-ANTHROPIC_ROUTES = MODEL_ACCESS.get("anthropic", {}).get("routes", set())
-OPENROUTER_ROUTES = MODEL_ACCESS.get("openrouter", {}).get("routes", set())
 CHATGPT_ROUTES = MODEL_ACCESS.get("openai-chatgpt", {}).get("routes", set())
 
 
