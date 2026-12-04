@@ -110,9 +110,12 @@ async def run_target(target, report_path, environment, slots):
                 await process.wait()
             finally:
                 if process is not None and process.returncode is None:
-                    with suppress(ProcessLookupError):
+                    with suppress(ProcessLookupError, PermissionError):
                         if os.name == "posix":
-                            os.killpg(process.pid, signal.SIGKILL)
+                            try:
+                                os.killpg(process.pid, signal.SIGKILL)
+                            except PermissionError:
+                                process.kill()
                         else:
                             process.kill()
                     await process.wait()
@@ -239,7 +242,8 @@ async def parallel_checks(jobs, environment):
             if asyncio.current_task().cancelling():
                 unfinished = [str(target) for target, task in tasks.items() if not task.done()]
                 if unfinished:
-                    print(f"Unfinished check targets: {', '.join(unfinished)}", file=sys.stderr, flush=True)
+                    with suppress(OSError):
+                        print(f"Unfinished check targets: {', '.join(unfinished)}", file=sys.stderr, flush=True)
             for task in tasks.values():
                 task.cancel()
             reap = asyncio.gather(*tasks.values(), return_exceptions=True)

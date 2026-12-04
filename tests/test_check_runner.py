@@ -1,4 +1,6 @@
+import asyncio
 from contextlib import suppress
+import errno
 import os
 from pathlib import Path
 import re
@@ -11,7 +13,7 @@ import tempfile
 from textwrap import dedent
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -369,7 +371,41 @@ class CheckRunnerTests(unittest.TestCase):
                         marker.unlink(missing_ok=True)
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
-    def test_second_sigterm_during_cleanup_reaps_worker(self):
+    def test_killpg_permission_error_falls_back_and_reaps_worker(self):
+        run_target = runpy.run_path(str(self.script))["run_target"]
+        process = Mock(pid=123, returncode=None, wait=AsyncMock())
+
+        async def cancel_worker():
+            waiting = asyncio.Event()
+
+            async def wait():
+                if not waiting.is_set():
+                    waiting.set()
+                    await asyncio.Future()
+                process.returncode = -signal.SIGKILL
+                return process.returncode
+
+            process.wait.side_effect = wait
+            with (
+                patch("asyncio.create_subprocess_exec", return_value=process),
+                patch("os.killpg", side_effect=PermissionError(errno.EPERM, "Operation not permitted")) as killpg,
+            ):
+                task = asyncio.create_task(run_target(
+                    Path("tests/test_same.py"), self.root / "report.json", self.env, asyncio.Semaphore(1),
+                ))
+                await asyncio.wait_for(waiting.wait(), timeout=STARTUP_TIMEOUT)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            killpg.assert_called_once_with(process.pid, signal.SIGKILL)
+
+        asyncio.run(cancel_worker())
+        process.kill.assert_called_once_with()
+        self.assertEqual(process.wait.await_count, 2)
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+    def test_signals_during_cleanup_reap_worker(self):
         for first, during_cleanup in (
             (signal.SIGTERM, (signal.SIGTERM,)),
             (signal.SIGINT, (signal.SIGTERM,)),
