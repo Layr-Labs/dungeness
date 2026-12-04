@@ -1,5 +1,6 @@
 """Security boundary tests: rejected requests never reach a provider."""
 from contextlib import asynccontextmanager
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -95,19 +96,23 @@ async def harness(*, declared=True, web=False):
                     "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1, "totalTokenCount": 3}})
             return httpx.Response(200, json=response)
 
-        runtime = Gateway()
-        await runtime.client.aclose()
-        runtime.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
-        try:
-            with patch.object(gateway, "gateway", runtime):
-                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway.app),
-                                             base_url="http://gateway") as client:
-                    yield client, runtime, calls
-        finally:
-            await runtime.client.aclose()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as upstream_client:
+            with patch("gateway_runtime.httpx.AsyncClient", return_value=upstream_client):
+                runtime = Gateway()
+            try:
+                with patch.object(gateway, "gateway", runtime):
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway.app),
+                                                 base_url="http://gateway") as client:
+                        yield client, runtime, calls
+            finally:
+                if runtime.client is not upstream_client:
+                    await runtime.client.aclose()
 
 
 class RequestBoundaryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        asyncio.get_running_loop().set_debug(False)
+
     async def test_removed_routes_and_models_never_reach_upstream(self):
         async with harness(declared=False) as (client, runtime, calls):
             for provider, model in (
@@ -297,11 +302,12 @@ class RequestBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 async with harness(declared=declared, web=web) as (client, runtime, calls):
                     for provider, cfg in MODEL_PROVIDERS.items():
                         for operation in sorted(cfg["routes"] - {"models"}):
+                            url = client.base_url.join(route(provider, operation))
+                            payload = request_body(provider, operation)
                             for extra in injections:
                                 with self.subTest(provider=provider, operation=operation,
                                                   declared=declared, web=web, extra=extra):
-                                    reply = await client.post(route(provider, operation),
-                                        json={**request_body(provider, operation), **extra})
+                                    reply = await client.post(url, json={**payload, **extra})
                                     self.assertEqual(reply.status_code, 400, reply.text)
                     self.assertEqual(calls, [])
                     self.assertEqual(runtime.ledger.counts["model_requests"], 0)
