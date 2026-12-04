@@ -127,6 +127,44 @@ integrations, subject to their conditions and the
 restricts using the service or outputs to develop competing models or products;
 route availability is not a determination that every research use is permitted.
 
+### Claude on Amazon Bedrock
+
+Select the native Messages route; use the same Anthropic client and tool loop
+as for direct Claude access:
+
+```yaml
+model_access:
+  models:
+    - provider: amazon-bedrock-claude
+      upstream_id: anthropic/claude-opus-5.5
+      request_model: us.anthropic.claude-opus-5-5
+      api: anthropic-messages
+      name_format: request
+```
+
+The trusted launcher supplies `TESTBED_AWS_BEARER_TOKEN_BEDROCK` in its private
+env file. Use a Bedrock API key or a short-term token prepared on the host with
+AWS's `aws-bedrock-token-generator`; AWS login and refresh stay on the host.
+The harness receives its assigned gateway base URL and a placeholder API key,
+never AWS credentials. Short-term tokens must remain valid for the run.
+
+The gateway forwards native Messages to
+`https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1/messages`.
+Streaming, thinking signatures, local tool calls and usage accounting reuse the
+Anthropic path without protocol conversion. Converse and InvokeModel are not
+exposed. See [AWS's Messages API documentation](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-messages-api.html).
+
+The pinned comparison catalog includes Opus 5 and 5.5, Sonnet/Haiku 5.5 and
+Fable 5, 5.1 and 5.2. Native IDs may have the documented `global.`, `us.`, `eu.`,
+`jp.` or `au.` profile prefix; AWS decides which profiles your account can call.
+These are routing scopes, not different model versions. Comparison rates are
+independent of regional AWS billing. Unknown model versions still need a trusted
+price entry. See [Anthropic's model ID rules](https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions).
+
+This enables local execution. OpenRSI's server must separately advertise the
+corresponding evidence aliases before it accepts that run as evidence; adding a
+local route does not change remote funding or attested runtime approval.
+
 ## Discovering credential inputs
 
 Run from a trusted, pinned Dungeness checkout:
