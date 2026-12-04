@@ -146,12 +146,10 @@ def read_report(report_path, returncode):
     return report
 
 
-def print_suite_result(reports, elapsed):
+def print_suite_errors(reports):
     output = sys.stderr
     separator1 = unittest.TextTestResult.separator1
     separator2 = unittest.TextTestResult.separator2
-    if elapsed is not None:
-        print("".join(report["progress"] for report in reports), file=output)
     counts = {}
     for key, label in (("errors", "ERROR"), ("failures", "FAIL")):
         details = [item for report in reports for item in report[key]]
@@ -163,13 +161,20 @@ def print_suite_result(reports, elapsed):
         print(separator1, file=output)
         for test in unexpected:
             print(f"UNEXPECTED SUCCESS: {test}", file=output)
+    counts["unexpected_successes"] = len(unexpected)
+    return counts
 
-    if elapsed is None:
-        return 1
+
+def print_suite_result(reports, elapsed):
+    output = sys.stderr
+    separator2 = unittest.TextTestResult.separator2
+    print("".join(report["progress"] for report in reports), file=output)
+    counts = print_suite_errors(reports)
     run = sum(report["tests_run"] for report in reports)
     skipped = sum(report["skipped"] for report in reports)
     expected = sum(report["expected_failures"] for report in reports)
     failures, errors = counts["failures"], counts["errors"]
+    unexpected = counts["unexpected_successes"]
     status = 1 if failures or errors or unexpected else 0
     result = "FAILED" if status else "OK"
     if not status and not run and not skipped:
@@ -181,7 +186,7 @@ def print_suite_result(reports, elapsed):
     print(separator2, f"Ran {run} test{plural} in {elapsed:.3f}s", "", sep="\n", file=output)
     info = [f"{name}={count}" for name, count in (
         ("failures", failures), ("errors", errors), ("skipped", skipped),
-        ("expected failures", expected), ("unexpected successes", len(unexpected)),
+        ("expected failures", expected), ("unexpected successes", unexpected),
     ) if count]
     print(f"{result} ({', '.join(info)})" if info else result, file=output, flush=True)
     return status
@@ -224,7 +229,10 @@ async def parallel_checks(jobs, environment):
                     except (OSError, ValueError) as error:
                         print(f"Check worker for {target} exited with code {worker.returncode} "
                               f"with an invalid result: {error}", file=sys.stderr)
-                elapsed = max(finishes) - min(starts) if len(reports) == len(group) else None
+                if len(reports) != len(group):
+                    print_suite_errors(reports)
+                    return 1
+                elapsed = max(finishes) - min(starts)
                 if status := print_suite_result(reports, elapsed):
                     return status
         finally:
@@ -239,20 +247,31 @@ async def parallel_checks(jobs, environment):
 
 
 async def run_parallel(jobs, environment):
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    terminated_by = None
+
+    def terminate(sig):
+        nonlocal terminated_by
+        if terminated_by is None:
+            terminated_by = sig
+            task.cancel(sig)
+
     handled_signals = []
-    if os.name == "posix":
-        # shortcut: SIGKILL of the parent bypasses cleanup, so it needs external supervision.
-        handled_signals.append(signal.SIGTERM)
-        if hasattr(signal, "SIGHUP"):
-            handled_signals.append(signal.SIGHUP)
-        for sig in handled_signals:
-            asyncio.get_running_loop().add_signal_handler(sig, asyncio.current_task().cancel, sig)
     try:
+        if os.name == "posix":
+            for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+                if sig is not None:
+                    loop.add_signal_handler(sig, terminate, sig)
+                    handled_signals.append(sig)
         return await parallel_checks(jobs, environment)
-    except asyncio.CancelledError as error:
-        if len(error.args) == 1 and error.args[0] in handled_signals:
-            return 128 + error.args[0]
+    except asyncio.CancelledError:
+        if terminated_by is not None:
+            return 128 + terminated_by
         raise
+    finally:
+        for sig in handled_signals:
+            loop.remove_signal_handler(sig)
 
 
 def main() -> int:

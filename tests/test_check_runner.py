@@ -307,6 +307,54 @@ class CheckRunnerTests(unittest.TestCase):
                     for marker in markers:
                         marker.unlink(missing_ok=True)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+    def test_second_sigterm_during_cleanup_reaps_worker(self):
+        self.module(SUITES[0], "test_block.py", f"""
+            import os
+            from pathlib import Path
+            import time
+
+            Path("worker.tmp").write_text(str(os.getpid()))
+            Path("worker.tmp").rename("worker-pid")
+            time.sleep({3 * STARTUP_TIMEOUT})
+        """)
+        # Deliver the second signal from the cleanup path before the group is killed.
+        source = self.script.read_text()
+        kill_group = "os.killpg(process.pid, signal.SIGKILL)"
+        self.assertIn(kill_group, source)
+        self.script.write_text(source.replace(
+            kill_group,
+            'if target.name == "test_block.py":\n'
+            "                                signal.raise_signal(signal.SIGTERM)\n"
+            "                                await asyncio.sleep(.05)\n"
+            f"                            {kill_group}",
+        ))
+        marker = self.root / "worker-pid"
+        with subprocess.Popen(
+            [sys.executable, str(self.script), "--jobs", "2"], cwd=self.root, env=self.env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as runner:
+            try:
+                deadline = time.monotonic() + STARTUP_TIMEOUT
+                while not marker.exists():
+                    self.assertIsNone(runner.poll())
+                    self.assertLess(time.monotonic(), deadline, "worker never started")
+                    time.sleep(.01)
+                pgid = int(marker.read_text())
+                runner.send_signal(signal.SIGTERM)
+                _, errors = runner.communicate(timeout=STARTUP_TIMEOUT)
+                self.assertEqual(runner.returncode, 128 + signal.SIGTERM, errors)
+                self.assertNotIn("CancelledError", errors)
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(pgid, 0)
+            finally:
+                if runner.poll() is None:
+                    runner.kill()
+                    runner.wait()
+                if marker.exists():
+                    with suppress(ProcessLookupError):
+                        os.killpg(int(marker.read_text()), signal.SIGKILL)
+
     def test_jobs_one_uses_legacy_serial_discovery(self):
         self.module(SUITES[0], "test_b.py", PASS + """
     import os
