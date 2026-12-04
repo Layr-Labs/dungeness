@@ -95,15 +95,21 @@ async def run_target(target, report_path, environment, slots):
     async with slots:
         with TemporaryFile() as stdout, TemporaryFile() as stderr:
             started = time.perf_counter()
-            process = await asyncio.create_subprocess_exec(
+            launch = asyncio.create_task(asyncio.create_subprocess_exec(
                 sys.executable, str(ROOT / "script/check.py"), "--_worker", str(target), str(report_path),
-                cwd=ROOT, env=environment, stdout=stdout, stderr=stderr,
+                cwd=ROOT, env=environment, stdin=asyncio.subprocess.DEVNULL, stdout=stdout, stderr=stderr,
                 process_group=0 if os.name == "posix" else None,
-            )
+            ))
+            process = None
             try:
+                try:
+                    process = await asyncio.shield(launch)
+                except asyncio.CancelledError:
+                    process = await launch
+                    raise
                 await process.wait()
             finally:
-                if process.returncode is None:
+                if process is not None and process.returncode is None:
                     with suppress(ProcessLookupError):
                         if os.name == "posix":
                             os.killpg(process.pid, signal.SIGKILL)
@@ -144,7 +150,8 @@ def print_suite_result(reports, elapsed):
     output = sys.stderr
     separator1 = unittest.TextTestResult.separator1
     separator2 = unittest.TextTestResult.separator2
-    print("".join(report["progress"] for report in reports), file=output)
+    if elapsed is not None:
+        print("".join(report["progress"] for report in reports), file=output)
     counts = {}
     for key, label in (("errors", "ERROR"), ("failures", "FAIL")):
         details = [item for report in reports for item in report[key]]
@@ -157,6 +164,8 @@ def print_suite_result(reports, elapsed):
         for test in unexpected:
             print(f"UNEXPECTED SUCCESS: {test}", file=output)
 
+    if elapsed is None:
+        return 1
     run = sum(report["tests_run"] for report in reports)
     skipped = sum(report["skipped"] for report in reports)
     expected = sum(report["expected_failures"] for report in reports)
@@ -192,7 +201,9 @@ async def parallel_checks(jobs, environment):
         try:
             for suite, group in suites.items():
                 print(f"Checking {suite}", flush=True)
-                results = await asyncio.gather(*(tasks[target] for target in group), return_exceptions=True)
+                results = await asyncio.shield(
+                    asyncio.gather(*(tasks[target] for target in group), return_exceptions=True)
+                )
                 reports = []
                 starts, finishes = [], []
                 for target, result in zip(group, results):
@@ -213,11 +224,14 @@ async def parallel_checks(jobs, environment):
                     except (OSError, ValueError) as error:
                         print(f"Check worker for {target} exited with code {worker.returncode} "
                               f"with an invalid result: {error}", file=sys.stderr)
-                if len(reports) != len(group):
-                    return 1
-                if status := print_suite_result(reports, max(finishes) - min(starts)):
+                elapsed = max(finishes) - min(starts) if len(reports) == len(group) else None
+                if status := print_suite_result(reports, elapsed):
                     return status
         finally:
+            if asyncio.current_task().cancelling():
+                unfinished = [str(target) for target, task in tasks.items() if not task.done()]
+                if unfinished:
+                    print(f"Unfinished check targets: {', '.join(unfinished)}", file=sys.stderr, flush=True)
             for task in tasks.values():
                 task.cancel()
             await asyncio.gather(*tasks.values(), return_exceptions=True)
@@ -225,16 +239,19 @@ async def parallel_checks(jobs, environment):
 
 
 async def run_parallel(jobs, environment):
+    handled_signals = []
     if os.name == "posix":
-        # The verifier signals the runner's process group when a command times out.
-        asyncio.get_running_loop().add_signal_handler(
-            signal.SIGTERM, asyncio.current_task().cancel, "SIGTERM",
-        )
+        # shortcut: SIGKILL of the parent bypasses cleanup, so it needs external supervision.
+        handled_signals.append(signal.SIGTERM)
+        if hasattr(signal, "SIGHUP"):
+            handled_signals.append(signal.SIGHUP)
+        for sig in handled_signals:
+            asyncio.get_running_loop().add_signal_handler(sig, asyncio.current_task().cancel, sig)
     try:
         return await parallel_checks(jobs, environment)
     except asyncio.CancelledError as error:
-        if error.args == ("SIGTERM",):
-            return 128 + signal.SIGTERM
+        if len(error.args) == 1 and error.args[0] in handled_signals:
+            return 128 + error.args[0]
         raise
 
 

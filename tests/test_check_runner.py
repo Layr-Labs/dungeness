@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 REPO = Path(__file__).resolve().parents[1]
 SUITES = ("tests", "services/gateway/tests", "tools/transcripts")
+STARTUP_TIMEOUT = 15
 PASS = """
     import unittest
 
@@ -46,11 +47,11 @@ class CheckRunnerTests(unittest.TestCase):
     def module(self, suite, name, source):
         (self.root / suite / name).write_text(dedent(source))
 
-    def check(self, *args, merge=False):
+    def check(self, *args, merge=False, stdin=None):
         return subprocess.run(
             [sys.executable, str(self.script), *args], cwd=self.root, env=self.env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge else subprocess.PIPE,
-            text=True, timeout=15,
+            input=stdin, text=True, timeout=2 * STARTUP_TIMEOUT,
         )
 
     def test_discovery_isolation_and_cross_suite_parallelism(self):
@@ -69,7 +70,7 @@ class CheckRunnerTests(unittest.TestCase):
     assert os.environ.get("CHECK_TEST_OWNER") is None
     os.environ["CHECK_TEST_OWNER"] = str({index})
     Path("ready-{index}").write_text(str(os.getpid()))
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + {STARTUP_TIMEOUT}
     while len(list(Path.cwd().glob("ready-*"))) < {len(targets)}:
         if time.monotonic() >= deadline:
             raise RuntimeError("other modules did not start concurrently")
@@ -189,6 +190,33 @@ class CheckRunnerTests(unittest.TestCase):
                 self.assertRegex(result.stdout, rf"(?i)exit[^\n]*\b{code}\b")
                 self.assertNotIn("Ran 1 test", result.stdout.split("Checking services/gateway/tests")[0])
 
+    def test_worker_stdin_is_devnull(self):
+        self.module(SUITES[0], "test_stdin.py", PASS + """
+    try:
+        input()
+    except EOFError:
+        pass
+    else:
+        raise AssertionError("worker inherited the runner's stdin")
+""")
+        result = self.check("--jobs", "2", stdin="parent input\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_worker_crash_preserves_sibling_traceback(self):
+        self.module(SUITES[0], "test_crash.py", "import os\nos._exit(7)\n")
+        self.module(SUITES[0], "test_failure.py", """
+            import unittest
+
+            class Failure(unittest.TestCase):
+                def test_fail(self):
+                    self.fail("sibling assertion detail")
+        """)
+        result = self.check("--jobs", "2")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("test_crash.py exited with code 7", result.stderr)
+        self.assertRegex(result.stderr, r"(?s)FAIL: test_fail .*Traceback .*AssertionError: sibling assertion detail")
+        self.assertNotIn("Ran ", result.stderr)
+
     def test_worker_reports_reject_invalid_json_and_exit_status(self):
         read_report = runpy.run_path(str(REPO / "script/check.py"))["read_report"]
         report = self.root / "report.json"
@@ -206,44 +234,65 @@ class CheckRunnerTests(unittest.TestCase):
             read_report(report, 1)
 
     def test_signals_stop_workers_and_their_children(self):
-        self.module(SUITES[0], "test_block.py", """
+        self.module(SUITES[0], "test_block.py", f"""
             import os
             from pathlib import Path
             import subprocess
             import sys
             import time
 
-            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
-            Path("pids.tmp").write_text(f"{os.getpid()} {child.pid}")
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep({3 * STARTUP_TIMEOUT})"])
+            Path("pids.tmp").write_text(f"{{os.getpid()}} {{child.pid}}")
             Path("pids.tmp").rename("worker-pids")
-            time.sleep(10)
+            time.sleep({3 * STARTUP_TIMEOUT})
         """)
-        marker = self.root / "worker-pids"
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        self.module(SUITES[1], "test_same.py", f"""
+            import os
+            from pathlib import Path
+            import time
+
+            Path("gateway.tmp").write_text(str(os.getpid()))
+            Path("gateway.tmp").rename("gateway-pid")
+            time.sleep({3 * STARTUP_TIMEOUT})
+        """)
+        markers = [self.root / name for name in ("worker-pids", "gateway-pid")]
+        signals = [signal.SIGINT, signal.SIGTERM]
+        if hasattr(signal, "SIGHUP"):
+            signals.append(signal.SIGHUP)
+        for sig in signals:
             with self.subTest(signal=sig), subprocess.Popen(
                 [sys.executable, str(self.script), "--jobs", "2"], cwd=self.root, env=self.env,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             ) as runner:
                 pids = []
                 try:
-                    deadline = time.monotonic() + 5
-                    while not marker.exists():
+                    deadline = time.monotonic() + STARTUP_TIMEOUT
+                    while not all(marker.exists() for marker in markers):
                         self.assertIsNone(runner.poll())
                         self.assertLess(time.monotonic(), deadline, "worker never started")
                         time.sleep(.01)
-                    pids = list(map(int, marker.read_text().split()))
+                    pids = [int(pid) for marker in markers for pid in marker.read_text().split()]
                     runner.send_signal(sig)
-                    output, _ = runner.communicate(timeout=5)
-                    self.assertEqual(runner.returncode, 128 + sig, output)
+                    _, errors = runner.communicate(timeout=STARTUP_TIMEOUT)
+                    self.assertEqual(runner.returncode, 128 + sig, errors)
+                    self.assertIn(
+                        "Unfinished check targets: tests/test_block.py, "
+                        "services/gateway/tests/test_same.py, tools/transcripts/test_same.py",
+                        errors,
+                    )
                     while pids:
                         pid = pids[-1]
-                        deadline = time.monotonic() + 2
+                        deadline = time.monotonic() + STARTUP_TIMEOUT
                         while True:
+                            try:
+                                os.kill(pid, 0)
+                            except ProcessLookupError:
+                                break
                             status = subprocess.run(
                                 ["ps", "-p", str(pid), "-o", "stat="],
                                 capture_output=True, text=True, check=False,
-                            ).stdout.strip()
-                            if not status or status.startswith("Z"):
+                            )
+                            if status.returncode == 0 and status.stdout.strip().startswith("Z"):
                                 break
                             self.assertLess(time.monotonic(), deadline, f"process {pid} survived")
                             time.sleep(.01)
@@ -255,7 +304,8 @@ class CheckRunnerTests(unittest.TestCase):
                     for pid in pids:
                         with suppress(ProcessLookupError):
                             os.kill(pid, signal.SIGKILL)
-                    marker.unlink(missing_ok=True)
+                    for marker in markers:
+                        marker.unlink(missing_ok=True)
 
     def test_jobs_one_uses_legacy_serial_discovery(self):
         self.module(SUITES[0], "test_b.py", PASS + """
