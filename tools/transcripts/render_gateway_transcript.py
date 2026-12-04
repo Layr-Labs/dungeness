@@ -1453,38 +1453,21 @@ def load_run(run_dir: Path) -> RunData:
             legacy_kb_timestamps,
         ) = load_legacy_action_timestamps(run_dir)
 
+    events = canonical or {}
     return RunData(
         run_dir=run_dir,
         run_id=run_id,
         requests=requests,
         record=record,
-        evals=(
-            canonical["evals"] or read_jsonl(usage / "eval-events.jsonl")
-            if canonical is not None
-            else read_jsonl(usage / "eval-events.jsonl")
+        evals=events.get("evals") or read_jsonl(usage / "eval-events.jsonl"),
+        research_state=events.get("research_state") or read_jsonl(
+            usage / "research-state-events.jsonl"
         ),
-        research_state=(
-            canonical["research_state"]
-            or read_jsonl(usage / "research-state-events.jsonl")
-            if canonical is not None
-            else read_jsonl(usage / "research-state-events.jsonl")
+        gateway_events=events.get("gateway") or read_jsonl(usage / "gateway-events.jsonl"),
+        delivery_events=events.get("delivery") or read_jsonl(
+            usage / "research-state-delivery-events.jsonl"
         ),
-        gateway_events=(
-            canonical["gateway"] or read_jsonl(usage / "gateway-events.jsonl")
-            if canonical is not None
-            else read_jsonl(usage / "gateway-events.jsonl")
-        ),
-        delivery_events=(
-            canonical["delivery"]
-            or read_jsonl(usage / "research-state-delivery-events.jsonl")
-            if canonical is not None
-            else read_jsonl(usage / "research-state-delivery-events.jsonl")
-        ),
-        kb_events=(
-            canonical["kb"] or read_jsonl(usage / "knowledge-base-events.jsonl")
-            if canonical is not None
-            else read_jsonl(usage / "knowledge-base-events.jsonl")
-        ),
+        kb_events=events.get("kb") or read_jsonl(usage / "knowledge-base-events.jsonl"),
         legacy_eval_timestamps=legacy_eval_timestamps,
         legacy_kb_timestamps=legacy_kb_timestamps,
         metric_direction=direction,
@@ -2188,7 +2171,6 @@ main{min-width:0}
 .resp-block .seqkind{font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:var(--ink)}
 .resp-block.rb-thinking{background:#faf5ff;border-color:#e9d5ff}
 .resp-block.rb-text{background:#fff7ed;border-color:#fed7aa}
-.resp-block.rb-tool-use,.resp-block.rb-tool-result{background:#f8fafc;border-color:#cbd5e1}
 .resp-block .reasoning,.resp-block .text{margin:0}
 .marker{display:flex;gap:10px;align-items:baseline;margin:6px 0 6px 12px;padding:6px 12px;border-radius:8px;font-size:13px;border-left:4px solid #94a3b8;background:#fff;scroll-margin-top:58px}
 .marker .t{color:var(--muted);font-variant-numeric:tabular-nums;min-width:66px}
