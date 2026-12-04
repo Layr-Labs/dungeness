@@ -7,6 +7,7 @@ CONSTANTS Cap, MaxRequests, MaxParallel, MaxRestarts,
 ASSUME MaxRestarts \in 0..1
 
 \* See SKILL.md for source locations. Only accounting events are kept here.
+\* Comments name ledger methods, not line numbers, so they outlive edits.
 VARIABLES requests, released, events, restartAt, ledger, summary, admittedAfterIncomplete
 
 vars == <<requests, released, events, restartAt, ledger, summary, admittedAfterIncomplete>>
@@ -29,18 +30,23 @@ IncompleteIn(ids) ==
                    \/ /\ requests[r] = "no_receipt"
                       /\ r \in released \cup (Old \cap Journaled)
 
-EmptyLedger == [spent |-> 0, reservations |-> {}, incomplete |-> FALSE]
-\* gateway_usage.py:426-444 saves the exact holds beside the usage snapshot.
+\* requests is the run-wide model_requests count that MaxRequests limits.
+EmptyLedger == [spent |-> 0, requests |-> 0, reservations |-> {}, incomplete |-> FALSE]
+\* UsageLedger._write_summary_locked saves the request count and the exact holds
+\* beside the spend, in one atomic replace.
 Snapshot(l) ==
-    [spent |-> l.spent,
-     savedReservations |-> IF ReloadsLedger THEN l.reservations ELSE {},
+    [spent |-> l.spent, requests |-> l.requests,
+     savedReservations |-> l.reservations,
      state |-> IF l.incomplete THEN "incomplete"
                ELSE IF l.reservations # {} THEN "pending" ELSE "settled"]
 
-\* gateway_usage.py:327-408 takes the larger of the summary and journal totals,
-\* keeps the saved holds, and latches from either record.
+Larger(a, b) == IF a >= b THEN a ELSE b
+\* UsageLedger._reload takes the larger of the summary and journal totals, keeps
+\* the saved holds, and latches from either record. The summary here is always
+\* intact, so it is never behind the journal (SummaryMatchesCumulativeEvents).
 RecoveredLedger ==
-    [spent |-> IF summary.spent >= EventDebits THEN summary.spent ELSE EventDebits,
+    [spent |-> Larger(summary.spent, EventDebits),
+     requests |-> Larger(summary.requests, Len(events)),
      reservations |-> summary.savedReservations,
      incomplete |-> summary.state = "incomplete" \/ EventsIncomplete]
 
@@ -61,28 +67,32 @@ TypeOK ==
     /\ restartAt \in {-1} \cup (0..Len(requests))
     /\ Cardinality(Old) <= MaxRequests
     /\ Cardinality(Current) <= MaxRequests
-    /\ ledger \in [spent : 0..Len(requests), reservations : SUBSET Ids, incomplete : BOOLEAN]
-    /\ summary \in [spent : 0..Len(requests), savedReservations : SUBSET Ids,
+    /\ ledger \in [spent : 0..Len(requests), requests : 0..Len(requests),
+                   reservations : SUBSET Ids, incomplete : BOOLEAN]
+    /\ summary \in [spent : 0..Len(requests), requests : 0..Len(requests),
+                    savedReservations : SUBSET Ids,
                     state : {"incomplete", "pending", "settled"}]
     /\ admittedAfterIncomplete \in BOOLEAN
 
-\* gateway_usage.py:633-683 holds the lock across availability, reserve and the
-\* reservation write. Each modeled admission reserves one dollar unit.
+\* UsageLedger.admit_model holds the lock across availability, the request count
+\* and the hold, and saves them in one summary write. Each modeled admission
+\* reserves one dollar unit.
 Admit ==
     /\ Settling = {}
-    /\ Cardinality(Current) < MaxRequests
+    /\ ledger.requests < MaxRequests
     /\ (~(AdmissionChecksIncomplete \/ ReserveChecksIncomplete) \/ ~ledger.incomplete)
     /\ Cardinality(ledger.reservations) < MaxParallel
     /\ ledger.spent + Cardinality(ledger.reservations) < Cap
     /\ requests' = Append(requests, "active")
-    /\ ledger' = [ledger EXCEPT !.reservations = @ \cup {Len(requests')}]
+    /\ ledger' = [ledger EXCEPT !.requests = @ + 1,
+                                 !.reservations = @ \cup {Len(requests')}]
     /\ summary' = Snapshot(ledger')
     /\ admittedAfterIncomplete' = (admittedAfterIncomplete \/ IncompleteIn(Ids))
     /\ UNCHANGED <<released, events, restartAt>>
 
-\* gateway_runtime.py:386,463,514 writes the summary before appending model.accounting
-\* and before finish_model releases the reservation. There is no await between
-\* those writes, so only replacement can interrupt the sequence.
+\* The finalizer in Gateway.proxy_model writes the summary before appending
+\* model.accounting and before finish_model releases the reservation. There is no
+\* await between those writes, so only replacement can interrupt the sequence.
 CanFinalize(r) == r \in Current \cap Outstanding
 
 WriteUsage ==
@@ -116,8 +126,8 @@ ReleaseReservation ==
         /\ summary' = Snapshot(ledger')
         /\ UNCHANGED <<requests, events, restartAt, admittedAfterIncomplete>>
 
-\* gateway_runtime.py:171-175 constructs a UsageLedger on the same directory.
-\* gateway_usage.py:320-325 reloads before it rewrites the summary.
+\* Gateway.__init__ constructs a UsageLedger on the same directory, and
+\* UsageLedger.__init__ reloads before it rewrites the summary.
 \* Old work cannot finalize in the replacement. Recovered holds stay reserved.
 Restart ==
     /\ MaxRestarts = 1 /\ restartAt = -1
@@ -130,7 +140,7 @@ Restart ==
 Idle ==
     /\ MaxRestarts = 0 \/ restartAt >= 0
     /\ Current \cap Outstanding = {}
-    /\ \/ Cardinality(Current) = MaxRequests
+    /\ \/ ledger.requests >= MaxRequests
        \/ (AdmissionChecksIncomplete \/ ReserveChecksIncomplete) /\ ledger.incomplete
        \/ Cardinality(ledger.reservations) >= MaxParallel
        \/ ledger.spent + Cardinality(ledger.reservations) >= Cap
@@ -145,6 +155,7 @@ SummaryMatchesCumulativeEvents == summary.spent >= EventDebits
 InFlightReservationsSurviveRestart == Outstanding = ledger.reservations
 RecoveredAccountingMatchesRun ==
     /\ ledger.spent = CumulativeDebits
+    /\ ledger.requests = Len(requests)
     /\ ledger.incomplete = IncompleteIn(Ids)
 
 \* Check each negated witness separately. A violation proves reachability.
@@ -160,4 +171,10 @@ ReachNoRestartWithReservation == Old \cap Outstanding = {}
 ReachNoRestartWithIncomplete == ~IncompleteIn(Old)
 ReachNoRestartWithJournaledMissingReceipt ==
     ~\E r \in (Old \cap Journaled) \ released : requests[r] = "no_receipt"
+\* For the request-limit configuration: after a replacement, the reloaded request
+\* count is the only thing that blocks the next admission.
+ReachNoRestartAtRequestLimit ==
+    ~(/\ Old # {} /\ ledger.requests = MaxRequests /\ ~ledger.incomplete
+      /\ Cardinality(ledger.reservations) < MaxParallel
+      /\ ledger.spent + Cardinality(ledger.reservations) < Cap)
 =============================================================================

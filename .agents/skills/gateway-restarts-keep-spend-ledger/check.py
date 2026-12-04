@@ -20,7 +20,7 @@ USAGE = "services/gateway/gateway_usage.py"
 RUNTIME = "services/gateway/gateway_runtime.py"
 # SHA-256 of each covered file as last read against the model.
 REVIEWED = {
-    USAGE: "01241d6d5c0c0b06c2ddeb7c028068f43c8e1ee9e04076cb3b9bd762a0e49953",
+    USAGE: "d95c797e2d2379c056c278aee3989f95383d5699249b817378d2cbbcce971f1d",
     RUNTIME: "b711c8b373ca000ae7d39e0d845ce15d5482c61930918ab16ce9fc886588d7bf",
 }
 TLA2TOOLS_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
@@ -48,9 +48,17 @@ REACH_AFTER_RESTART = (
     "ReachNoRestartWithIncomplete",
     "ReachNoRestartWithJournaledMissingReceipt",
 )
-CONFIGS = ("scoped", "restart")
+# Each configuration's constants beyond BOUNDS, and the guard states it must reach.
+CONFIGS = {
+    "scoped": ({"MaxRestarts": 0}, REACH),
+    "restart": ({"MaxRestarts": 1}, REACH + REACH_AFTER_RESTART),
+    # One request is the whole limit here, so only the reloaded count can block a second.
+    "request-limit": ({"MaxRestarts": 1, "MaxRequests": 1}, ("ReachNoRestartAtRequestLimit",)),
+}
+LOADERS = ("_load_summary", "_load_events")
+LATCH_METHODS = ("admit_model", "reserve")
 USAGE_METHODS = (
-    "__init__", "_reload", "_usage_snapshot_locked", "_write_summary_locked", "flush_summary",
+    "__init__", "_reload", *LOADERS, "_usage_snapshot_locked", "_write_summary_locked", "flush_summary",
     "available_model_usd", "admit_model", "reserve", "add_model_usage", "finish_model",
     "record", "timeline", "emit", "_apply_event_state_locked",
 )
@@ -75,14 +83,25 @@ def definition(parent, name, scope):
     return matches[0]
 
 
+def rejects_incomplete(guard):
+    """Whether the whole body of the guard is the incomplete-accounting rejection."""
+    raised = guard.body[0].exc if len(guard.body) == 1 and isinstance(guard.body[0], ast.Raise) else None
+    return (not guard.orelse and isinstance(raised, ast.Call) and ast.unparse(raised.func) == "BudgetExceeded"
+            and any(keyword.arg == "code" and isinstance(keyword.value, ast.Constant)
+                    and keyword.value.value == "model_accounting_incomplete" for keyword in raised.keywords))
+
+
 def latch_guards(ledger):
+    """The statement in each admission path that rejects new work once accounting is incomplete."""
     guards = {}
-    for method in ("admit_model", "reserve"):
+    for method in LATCH_METHODS:
         node = definition(ledger, method, "UsageLedger")
         matches = [item for item in ast.walk(node) if isinstance(item, ast.If)
                    and ast.unparse(item.test) == "self.model_accounting_incomplete"]
         if len(matches) > 1:
             raise OutOfSync(f"UsageLedger.{method} has multiple incomplete checks")
+        if matches and not rejects_incomplete(matches[0]):
+            raise OutOfSync(f"UsageLedger.{method} checks incomplete accounting without rejecting the request")
         guards[method] = matches[0] if matches else None
     return guards
 
@@ -102,6 +121,11 @@ def text_constants(node):
     return {item.value for item in ast.walk(node) if isinstance(item, ast.Constant) and isinstance(item.value, str)}
 
 
+def calls(node, name):
+    """How many times the method calls the named function."""
+    return sum(isinstance(item, ast.Call) and ast.unparse(item.func) == name for item in ast.walk(node))
+
+
 def read_facts(root):
     """Recognize how the ledger saves, reloads and enforces its state, or report OUT OF SYNC."""
     usage, runtime = (ast.parse((root / name).read_text()) for name in (USAGE, RUNTIME))
@@ -116,26 +140,39 @@ def read_facts(root):
     ledger = definition(usage, "UsageLedger", "gateway_usage")
     methods = {name: definition(ledger, name, "UsageLedger") for name in USAGE_METHODS}
 
-    guards = latch_guards(ledger)
-    admission_checks_incomplete = guards["admit_model"] is not None
-    reserve_checks_incomplete = guards["reserve"] is not None
+    admission_checks_incomplete, reserve_checks_incomplete = (
+        guard is not None for guard in latch_guards(ledger).values())
     if admission_checks_incomplete != reserve_checks_incomplete:
         raise OutOfSync("the admit_model and reserve latch checks must both be present or both be removed")
+    admit, save = methods["admit_model"], "self._write_summary_locked()"
+    counted = [ast.unparse(node) for node in ast.walk(admit)
+               if isinstance(node, ast.Call) and ast.unparse(node.func) == "self.reserve"]
+    unsaved = [node for node in ast.walk(methods["reserve"])
+               if isinstance(node, ast.If) and ast.unparse(node.test) == "save"
+               and [ast.unparse(item) for item in node.body] == [save] and not node.orelse]
+    if not (counted == ["self.reserve('model_requests', save=False)"] and len(unsaved) == 1
+            and calls(methods["reserve"], save[:-2]) == calls(admit, save[:-2]) == 1):
+        raise OutOfSync("admit_model must count through reserve(save=False) "
+                        "and save the count and its hold in one summary write")
 
     start = methods["__init__"].body
     reloads = reload_calls(ledger)
     if len(reloads) > 1 or ast.unparse(start[-1]) != "self.flush_summary()":
         raise OutOfSync("UsageLedger.__init__ must reload at most once and publish the summary last")
-    if reloads and (reset := own_state(start[start.index(reloads[0]) + 1:], ast.Store) & RESTORED):
-        raise OutOfSync(f"UsageLedger.__init__ resets {sorted(reset)} after reloading")
-    if missing := RESTORED - own_state([methods["_reload"]]):
-        raise OutOfSync(f"UsageLedger._reload does not restore {sorted(missing)}")
-    if not {"summary.json", "events.jsonl", "reservations"} <= text_constants(methods["_reload"]):
-        raise OutOfSync("UsageLedger._reload must read the summary, its reservations and the event log")
+    # Any use counts, not only assignment: .clear(), a subscript store or del also resets.
+    if reloads and (touched := own_state(start[start.index(reloads[0]) + 1:]) & RESTORED):
+        raise OutOfSync(f"UsageLedger.__init__ touches {sorted(touched)} after reloading")
+    if any(calls(methods["_reload"], f"self.{loader}") != 1 for loader in LOADERS):
+        raise OutOfSync(f"UsageLedger._reload must call each of {', '.join(LOADERS)} once")
+    if missing := RESTORED - own_state([methods[name] for name in ("_reload", *LOADERS)]):
+        raise OutOfSync(f"UsageLedger._reload and its loaders do not restore {sorted(missing)}")
+    if (not {"summary.json", "reservations", "exact_usd"} <= text_constants(methods["_load_summary"])
+            or "events.jsonl" not in text_constants(methods["_load_events"])):
+        raise OutOfSync("the loaders must read the summary, its exact spend and reservations, and the event log")
     save = methods["_write_summary_locked"]
-    if "reservations" not in text_constants(save) or not {
-            "model_inflight", "model_token_inflight"} <= own_state([save]):
-        raise OutOfSync("UsageLedger._write_summary_locked must save both reservation maps")
+    if not {"reservations", "exact_usd"} <= text_constants(save) or not {
+            "model_inflight", "model_token_inflight", "usd_spent", "budget_usd_spent"} <= own_state([save]):
+        raise OutOfSync("UsageLedger._write_summary_locked must save exact spend and both reservation maps")
 
     return {
         "AdmissionChecksIncomplete": admission_checks_incomplete,
@@ -203,9 +240,9 @@ def run_config(name, facts, java, jar, work, label=None):
     """Return the rules TLC breaks. Passing configurations must also reach every guarded state."""
     label = label or name
     print(f"\n[{label}]", flush=True)
-    restarts = name == "restart"
-    constants = {**BOUNDS, **facts, "MaxRestarts": int(restarts)}
-    if restarts and not facts["ReloadsLedger"]:
+    constants, guards = CONFIGS[name]
+    constants = {**BOUNDS, **facts, **constants}
+    if constants["MaxRestarts"] and not facts["ReloadsLedger"]:
         # A ledger that forgets breaks every rule. Run each alone for its shortest trace.
         return {result for rule in RULES
                 if (result := tlc(java, jar, work, f"{label}-{rule}", constants, (rule,)))}
@@ -213,7 +250,6 @@ def run_config(name, facts, java, jar, work, label=None):
     broken = tlc(java, jar, work, f"{label}-all", constants, RULES)
     if broken:
         return {broken}
-    guards = REACH + (REACH_AFTER_RESTART if restarts else ())
     for guard in guards:
         if tlc(java, jar, work, f"{label}-{guard}", constants, (guard,)) != guard:
             raise RuntimeError(f"VACUOUS: {label} never reaches the state ruled out by {guard}")
@@ -230,13 +266,44 @@ BREAKS = {
 }
 
 
-def seed_break(scratch, select):
-    """Copy the ledger sources to scratch and delete the selected statements there."""
+# Edits to the ledger source that the source checks must refuse as OUT OF SYNC.
+REFUSED = {
+    "a restored map cleared after the reload": (RELOAD, RELOAD + "; self.model_inflight.clear()"),
+    "a restored count reset by subscript after the reload": (RELOAD, RELOAD + "; self.counts['model_requests'] = 0"),
+    "a reload that skips the event log": ("self._load_events()", "{}"),
+    "latch checks that no longer reject": ('raise BudgetExceeded("model accounting is incomplete"',
+                                           'print("model accounting is incomplete"'),
+    "an admission that saves the count before its hold": ('self.reserve("model_requests", save=False)',
+                                                          'self.reserve("model_requests")'),
+}
+
+
+def copy_sources(scratch):
+    """Copy the ledger sources to scratch and return the copied ledger file."""
     for name in (USAGE, RUNTIME, "services/gateway/gateway_errors.py"):
         target = scratch / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, target)
-    path = scratch / USAGE
+    return scratch / USAGE
+
+
+def refuses(old, new):
+    """Return the OUT OF SYNC message for the ledger source with one edit, or None if it is accepted."""
+    with tempfile.TemporaryDirectory(prefix="gateway-ledger-refused-") as scratch:
+        path = copy_sources(Path(scratch))
+        source = path.read_text()
+        if old not in source:
+            raise OutOfSync(f"the refused edit has nothing to change: {old}")
+        path.write_text(source.replace(old, new))
+        try:
+            read_facts(Path(scratch))
+        except OutOfSync as error:
+            return str(error)
+
+
+def seed_break(scratch, select):
+    """Copy the ledger sources to scratch and delete the selected statements there."""
+    path = copy_sources(scratch)
     source = path.read_text()
     statements = select(definition(ast.parse(source), "UsageLedger", "gateway_usage"))
     if not statements or None in statements:
@@ -356,6 +423,19 @@ def replay(parent, seeded=""):
            "summary fell below the journal before finish_model")
     print("HOLDS replacement summary keeps the 1 debit that an event records before release")
 
+    ledger = new("unreleased-missing-receipt")
+    ledger.admit_model("missing")
+    write_usage(ledger, 0)
+    journal(ledger, "missing", 0, receipt=False)
+    expect(snapshot(ledger)["model_accounting_state"] == "pending", "summary latched before finish_model")
+    replaced = new("unreleased-missing-receipt")
+    expect(replaced.model_accounting_incomplete, "replacement ignored the journaled missing receipt")
+    expect(replaced.model_inflight == ledger.model_inflight, "replacement lost the unreleased reservation")
+    expect(snapshot(replaced)["model_accounting_state"] == "incomplete", "replacement summary is not incomplete")
+    reject(replaced, "model_accounting_incomplete")
+    print("HOLDS restart after journaling a missing receipt and before release. "
+          "Replacement sets incomplete=True from the event and rejects")
+
     for label, debit in (("missing receipt", 0), ("missing budget debit", None)):
         ledger = new(label)
         ledger.admit_model("missing")
@@ -389,6 +469,18 @@ def replay(parent, seeded=""):
         print(f"HOLDS {holds} in-flight reservation(s) held {holds}/{cap} credits. "
               f"Replacement keeps {holds} and admits only the remaining {cap - holds}")
 
+    limit = BOUNDS["MaxRequests"]
+    ledger = new("request-limit")
+    for index in range(limit):
+        ledger.admit_model(f"free-{index}")
+        settle(ledger, f"free-{index}", 0)
+    reject(ledger, "request_budget_exhausted")
+    replaced = new("request-limit")
+    expect(snapshot(replaced)["model_requests"] == limit, "replacement reset the request count")
+    expect_spend(replaced, 0)
+    reject(replaced, "request_budget_exhausted")
+    print(f"HOLDS request limit at {limit}/{limit} with 0/{cap} spent. Replacement keeps the count and rejects")
+
 
 def repro(root, seeded=""):
     env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(HERE), str(root / "services/gateway"))),
@@ -419,7 +511,8 @@ def main():
     mode.add_argument("--facts", action="store_true", help="check what the gateway ledger does without running TLC")
     mode.add_argument("--repro", action="store_true", help="replay the restart cases with the real gateway ledger")
     mode.add_argument("--only", choices=CONFIGS, help="run one TLC configuration")
-    mode.add_argument("--prove", action="store_true", help="check the current code and catch both deliberate breaks")
+    mode.add_argument("--prove", action="store_true",
+                      help="check the current code, catch both deliberate breaks and refuse the unreviewed edits")
     parser.add_argument("--allow-drift", action="store_true", help="run on covered code that is not yet reviewed")
     parser.add_argument("--out", type=Path, help="keep TLC configs and logs here (otherwise deleted)")
     args = parser.parse_args()
@@ -471,7 +564,14 @@ def main():
                 if run_config(config, seeded, java, jar, work, f"{config}-without-{name}") != expected:
                     print(f"PROVE FAILED: the check missed the ledger without the {name}.", file=sys.stderr)
                     return 1
-        print("PROVE PASSED: every rule holds on the current code and the check catches both deliberate breaks.")
+            print()
+            for name, edit in REFUSED.items():
+                if not (message := refuses(*edit)):
+                    print(f"PROVE FAILED: the source checks accepted {name}.", file=sys.stderr)
+                    return 1
+                print(f"REFUSED {name}: {message}")
+        print("PROVE PASSED: every rule holds on the current code, the check catches both deliberate breaks, "
+              f"and the source checks refuse all {len(REFUSED)} edits.")
         return 0
     except (OutOfSync, SyntaxError) as error:
         print(f"OUT OF SYNC: {error}", file=sys.stderr)
