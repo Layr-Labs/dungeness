@@ -27,11 +27,15 @@ Run `python3 script/verify-runtime.py --doctor` to print the image, Docker and C
 
 # Drive
 
-1. Run `make verify`. Read the results for the core and Harbor tests, route discovery, Docker gateway isolation, scored Harbor run, pinned Google SDK, and Linux run isolation.
+1. Run `make verify`. Read the results for the core and Harbor tests, route discovery, run file recovery, Docker gateway isolation, scored Harbor run, pinned Google SDK, and Linux run isolation.
 2. Run `make verify PROVE=1`. The loop requires a clean pass before it creates a separate copy for each fault. A command failure must show the expected assertion.
 3. Use `python3 script/verify-runtime.py --leg scored-run` or `--leg gateway-isolation` to diagnose a single leg. Use `--leg faults` for all fault assertions or `--fault NAME` for one. These commands do not establish a full pass.
 
 The scored run writes a candidate from the local Anthropic Messages response. The stock adapter retries one settled 429. The gateway rejects the next request after the synthetic charge exhausts the run budget. The offline verifier records score 42 for the expected candidate. The evidence records both gateway and provider counts.
+
+The run file check copies an offline fixture, truncates the execution result and usage summary, appends a torn event, and adds a stray record. Finalization must record failure and publish the intact evaluator score. Resume must recover the candidate and score history. The `fragile-run-reader` fault restores the strict execution result read and must fail with `VERIFY: finalization raised on damaged run files`. This check starts no containers.
+
+The same check interrupts finalization while reading the execution outcome and verifies that the interruption propagates after a failed status is saved. The `unguarded-finalization` fault skips that write and must fail at the interrupted run's terminal status assertion.
 
 # Evidence
 

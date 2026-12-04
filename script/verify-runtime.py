@@ -685,6 +685,13 @@ def replace(root, relative, before, after):
     path.write_text(source.replace(before, after))
 
 
+def run_file_check(root, evidence, name, env):
+    return record_command(evidence, name, [
+        "uv", "run", "--locked", "--offline", "--isolated", "--python", "3.12",
+        "python", "-B", "script/verify/run_files.py",
+    ], root, env)
+
+
 def seed(root, name):
     if name == "missing-route":
         path = root / "services/gateway/model-access.json"
@@ -733,6 +740,15 @@ def seed(root, name):
                 '        "com.docker.network.bridge.gateway_mode_ipv6": "isolated",\n'
                 '    }}',
                 '    return {"driver": "bridge", "internal": True}')
+    elif name == "fragile-run-reader":
+        replace(root, "src/dungeness/records.py",
+                '    try:\n        _enrich_usage(data, run_dir / "usage")',
+                '    read_json(run_dir / "harbor" / run_id / "result.json")\n'
+                '    try:\n        _enrich_usage(data, run_dir / "usage")')
+    elif name == "unguarded-finalization":
+        replace(root, "src/dungeness/records.py",
+                '        raise\n    finally:\n        data["status"] = status',
+                '        raise\n    else:\n        data["status"] = status')
     else:
         raise ValueError(name)
 
@@ -747,6 +763,8 @@ FAULTS = {
     "replay-after-cut": "AssertionError: VERIFY: replay after ambiguous dispatch reached inference",
     "wrong-policy-digest": "VERIFY: public policy digest does not match the registry",
     "failed-run-boundary": "AssertionError: Unexpected reachability: host",
+    "fragile-run-reader": "AssertionError: VERIFY: finalization raised on damaged run files",
+    "unguarded-finalization": "AssertionError: VERIFY: interrupted finalization left the run without a terminal status",
 }
 
 
@@ -769,6 +787,8 @@ def proof(evidence, base, stock, env, *, fault=None):
                 elif name in {"lost-retry-flag", "credential-in-harness", "credential-in-artifact",
                               "repeated-budget-rejection"}:
                     code, log = scored_run(root, base, stock, case, name, env)
+                elif name in {"fragile-run-reader", "unguarded-finalization"}:
+                    code, log = run_file_check(root, case, name, env)
                 else:
                     code, log = gateway_check(root, base, case, name, env,
                                               linux=name == "failed-run-boundary")
@@ -812,6 +832,8 @@ def baseline(evidence, base, stock, env):
     evidence["counts"]["unittest_skipped"] = sum(skipped for _, skipped in test_counts)
     code, _ = route_check(ROOT, evidence, "routes", env)
     require(code == 0, "Route discovery failed. See the routes log.")
+    code, _ = run_file_check(ROOT, evidence, "run-files", env)
+    require(code == 0, "Run file recovery failed. See the run-files log.")
     failures = []
     for leg in ("gateway-isolation", "run-isolation") if LINUX_X86 else ("gateway-isolation",):
         try:
