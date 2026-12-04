@@ -137,6 +137,52 @@ class UsageLedgerRestartTests(unittest.TestCase):
         self.assertFalse(replaced.model_accounting_incomplete)
         self.assertEqual((replaced.usd_spent, replaced.budget_usd_spent), (0.1234564, 0.1234564))
 
+    def test_summary_with_a_non_finite_best_score_keeps_its_spend_and_reloads_without_a_score(self):
+        ledger = self.ledger()
+        ledger.admit_model("first")
+        self.settle(ledger, "first")
+        legacy = self.saved()  # An earlier gateway saved neither exact spend nor reservations.
+        del legacy["exact_usd"], legacy["reservations"]
+        usage, evaluation = legacy["usage"], legacy["evaluation"]
+        nan, infinity = float("nan"), float("inf")
+
+        for score in (infinity, -infinity, nan, 10**400):
+            with self.subTest(score=score):
+                self.summary.write_text(json.dumps({**legacy, "evaluation": {**evaluation, "best_score": score}}))
+
+                replaced = self.ledger()
+
+                self.assertEqual((replaced.usd_spent, replaced.budget_usd_spent, replaced.counts["model_requests"]),
+                                 (1.0, 1.0, 1))
+                self.assertFalse(replaced.model_accounting_incomplete)
+                self.assertIsNone(replaced.evaluation["best_score"])
+                saved = json.loads(self.summary.read_text(), parse_constant=self.fail)
+                self.assertEqual((saved["usage"]["budget_usd"], saved["evaluation"]["best_score"]), (1.0, None))
+
+        # The same values anywhere else still stop the gateway, with or without that score.
+        stray = {
+            "spend": {"usage": {**usage, "normalized_usd": infinity}},
+            "a count": {"usage": {**usage, "model_requests": nan}},
+            "exact spend": {"exact_usd": {"budget_usd": infinity}},
+            "a reservation": {"reservations": {"active": {"usd": nan, "tokens": 0}}},
+            "a submission count": {"evaluation": {**evaluation, "submissions_used": infinity}},
+            "a submission limit": {"evaluation": {**evaluation, "submissions_limit": -infinity}},
+            "an unused evaluation field": {"evaluation": {**evaluation, "note": nan}},
+            "an unused usage field": {"usage": {**usage, "note": {"nested": [-infinity]}}},
+            "a best_score outside evaluation": {"usage": {**usage, "best_score": infinity}},
+            "an unused top-level field": {"note": 1e999},
+        }
+        for label, parts in stray.items():
+            for score in (None, infinity):
+                with self.subTest(label, score=score):
+                    document = {**legacy, **parts}
+                    document["evaluation"] = {**document["evaluation"], "best_score": score}
+                    self.summary.write_text(json.dumps(document))
+                    before = self.summary.read_text()
+                    with self.assertRaises(ValueError):
+                        self.ledger()
+                    self.assertEqual(self.summary.read_text(), before)
+
     def test_admission_saves_the_request_and_its_hold_in_one_write(self):
         ledger = self.ledger()
         with patch.object(ledger, "_write_summary_locked", wraps=ledger._write_summary_locked) as write:
@@ -274,6 +320,20 @@ class UsageLedgerRestartTests(unittest.TestCase):
         replaced = self.ledger()
 
         self.assertEqual(replaced.model_inflight, ledger.model_inflight)
+        self.assertEqual(self.usage()["model_accounting_state"], "incomplete")
+        self.assert_rejects(replaced, "model_accounting_incomplete")
+
+    def test_journaled_missing_receipt_alone_blocks_admission_after_restart(self):
+        ledger = self.ledger()
+        ledger.admit_model("lost")
+        self.settle(ledger, "lost", 0.0, finish=False, receipt=False)
+        ledger.finish_model("lost", accounted=True)  # A release that did not latch the missing receipt.
+        # The summary is intact, settled and not behind the journal, so only the event can block.
+        self.assertEqual((self.usage()["model_accounting_state"], self.saved()["reservations"]), ("settled", {}))
+        self.assertEqual(self.events()[-1]["data"]["accounting_method"], "unavailable")
+
+        replaced = self.ledger()
+
         self.assertEqual(self.usage()["model_accounting_state"], "incomplete")
         self.assert_rejects(replaced, "model_accounting_incomplete")
 
@@ -421,9 +481,7 @@ class UsageLedgerRestartTests(unittest.TestCase):
             "summary with an unknown state": (self.summary, with_usage(model_accounting_state="fine")),
             "summary settled with a reservation": (self.summary, with_usage(model_accounting_state="settled")),
             "summary with NaN outside the ledger fields": (self.summary, json.dumps({**document, "note": float("nan")})),
-            "summary with a NaN best_score": (self.summary, with_part("evaluation", best_score=float("nan"))),
-            "summary with an Infinity best_score": (self.summary, with_part("evaluation", best_score=float("-inf"))),
-            "summary with a best_score past float range": (self.summary, with_part("evaluation", best_score=10**400)),
+            "summary with a list for its best_score": (self.summary, with_part("evaluation", best_score=[float("nan")])),
             "summary with a text best_score": (self.summary, with_part("evaluation", best_score="0.5")),
             "summary with exact spend below its usage": (self.summary, with_part("exact_usd", budget_usd=0)),
             "summary with NaN exact spend": (self.summary, with_part("exact_usd", normalized_usd=float("nan"))),
@@ -565,6 +623,21 @@ class UsageLedgerRestartTests(unittest.TestCase):
                 self.assertEqual(replaced.emit(source="gateway", kind="gateway.test")["sequence"], sequence + 1)
                 sequences = [event["sequence"] for event in self.events() if event["sequence"] is not None]
                 self.assertEqual(sequences, list(range(1, sequence + 2)))
+
+    def test_duplicate_score_event_does_not_roll_back_the_best_score(self):
+        ledger = self.ledger()
+        for used in (1, 2):
+            ledger.ingest({"source": "evaluator", "kind": "evaluation.completed", "event_id": f"score-{used}",
+                           "data": {"submissions_used": used, "best_score": used}})
+        # A sidecar appends its event itself when the collector does not answer, even one that was saved.
+        with self.journal.open("a") as output:
+            output.write(json.dumps({**self.events()[0], "sequence": None}) + "\n")
+
+        replaced = self.ledger()
+
+        self.assertEqual((replaced.evaluation["best_score"], self.saved()["evaluation"]["best_score"]), (2, 2))
+        self.assertEqual(replaced.event_sequence, 2)
+        self.assertEqual(replaced.emit(source="gateway", kind="gateway.test")["sequence"], 3)
 
 
 if __name__ == "__main__":

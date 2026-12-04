@@ -274,19 +274,26 @@ class Metrics:
 METRICS = Metrics()
 
 
-def _not_json(constant: str):
-    raise ValueError(f"{constant} is not JSON.")
-
-
-def saved_object(text: str | bytes, label: str, *, constants: bool = False) -> dict[str, Any]:
-    """Parse one saved JSON object. NaN and Infinity are refused unless constants is set."""
+def saved_object(text: str | bytes, label: str) -> dict[str, Any]:
+    """Parse one saved JSON object. NaN and Infinity load as floats, for the caller to refuse."""
     try:
-        document = json.loads(text, parse_constant=float if constants else _not_json)
+        document = json.loads(text, parse_constant=float)
     except (ValueError, RecursionError) as error:
         raise ValueError(f"{label} is not valid JSON.") from error
     if not isinstance(document, dict):
         raise ValueError(f"{label} is not a JSON object.")
     return document
+
+
+def refuse_non_finite(document: Any, label: str) -> None:
+    """Raise if a number anywhere in the parsed JSON is NaN or infinite."""
+    pending = [document]
+    while pending:  # A loop, so nesting that parsed cannot exhaust the stack here.
+        value = pending.pop()
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"{label} has a number that is not finite.")
+        if isinstance(value, (dict, list)):
+            pending.extend(value.values() if isinstance(value, dict) else value)
 
 
 def finite_number(value: Any) -> float | None:
@@ -415,6 +422,10 @@ class UsageLedger:
         if summary.get("run_id") != self.run_id or not all(
                 isinstance(part, dict) for part in (usage, evaluation, holds, exact)):
             raise ValueError("summary.json is damaged or belongs to another run.")
+        # A gateway from before this reload could save a best_score of NaN or Infinity beside
+        # real spend. Only that field may hold one, and it reloads as no score.
+        best_score = evaluation.pop("best_score", None)
+        refuse_non_finite(summary, "summary.json")
         for name in self.counts:
             self.counts[name] = saved_count(usage.get(name), name)
 
@@ -435,10 +446,9 @@ class UsageLedger:
         if evaluation.get("submissions_limit") is not None:
             self.evaluation["submissions_limit"] = saved_count(
                 evaluation["submissions_limit"], "submissions_limit")
-        best_score = evaluation.get("best_score")
-        if best_score is not None and (best_score := finite_number(best_score)) is None:
+        if type(best_score) not in (int, float, type(None)):
             raise ValueError("Saved usage has an invalid best_score.")
-        self.evaluation["best_score"] = best_score
+        self.evaluation["best_score"] = finite_number(best_score)
         if len(holds) > max(self.max_parallel_requests, MAX_SAVED_RESERVATIONS):
             raise ValueError("Saved usage has too many reservations.")
         for request_id, hold in holds.items():
@@ -475,7 +485,7 @@ class UsageLedger:
                     raise ValueError(f"{label} is too long.")
                 # A journaled request or score may carry NaN, so the line still loads
                 # and every number restored from it is checked on its own.
-                event = saved_object(line, label, constants=True)
+                event = saved_object(line, label)
                 source, kind, data = event.get("source"), event.get("kind"), event.get("data")
                 if (event.get("run_id") != self.run_id or not isinstance(source, str)
                         or not isinstance(kind, str) or not isinstance(data, dict)):
@@ -483,9 +493,14 @@ class UsageLedger:
                 if event.get("sequence") is not None:
                     self.event_sequence = max(
                         self.event_sequence, saved_count(event["sequence"], f"sequence on {label}"))
-                if event.get("event_id") is not None:
-                    self.external_event_ids.add((source, str(event["event_id"])))
-                self._apply_event_state_locked(source, kind, data)
+                # ingest drops an event ID it has seen, so a copy that a sidecar appended itself
+                # is not applied again: an older copy would put back an older best_score.
+                event_id = event.get("event_id")
+                seen = (source, str(event_id))
+                if not event_id or seen not in self.external_event_ids:
+                    if event_id:
+                        self.external_event_ids.add(seen)
+                    self._apply_event_state_locked(source, kind, data)
                 if (source, kind) != ("gateway", "model.accounting"):
                     continue
                 method = data.get("accounting_method")
