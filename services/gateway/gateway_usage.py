@@ -443,9 +443,13 @@ class UsageLedger:
                                  else saved_usd(exact.get("billed_usd", 0), "exact billed_usd"))
         self.evaluation["submissions_used"] = saved_count(
             evaluation.get("submissions_used"), "submissions_used")
-        if evaluation.get("submissions_limit") is not None:
-            self.evaluation["submissions_limit"] = saved_count(
-                evaluation["submissions_limit"], "submissions_limit")
+        limit = evaluation.get("submissions_limit")
+        if type(limit) not in (int, type(None)):
+            raise ValueError("Saved usage has an invalid submissions_limit.")
+        # A gateway from before this reload could save a negative limit beside real spend.
+        # Ingestion now ignores one, so it reloads as no limit.
+        if limit is not None and limit >= 0:
+            self.evaluation["submissions_limit"] = limit
         if type(best_score) not in (int, float, type(None)):
             raise ValueError("Saved usage has an invalid best_score.")
         self.evaluation["best_score"] = finite_number(best_score)
@@ -496,9 +500,9 @@ class UsageLedger:
                 # ingest drops an event ID it has seen, so a copy that a sidecar appended itself
                 # is not applied again: an older copy would put back an older best_score.
                 event_id = event.get("event_id")
-                seen = (source, str(event_id))
-                if not event_id or seen not in self.external_event_ids:
-                    if event_id:
+                seen = (source, str(event_id)) if event_id else None  # The key that ingest builds.
+                if seen not in self.external_event_ids:
+                    if seen:
                         self.external_event_ids.add(seen)
                     self._apply_event_state_locked(source, kind, data)
                 if (source, kind) != ("gateway", "model.accounting"):

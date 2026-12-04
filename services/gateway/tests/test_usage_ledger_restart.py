@@ -183,6 +183,36 @@ class UsageLedgerRestartTests(unittest.TestCase):
                         self.ledger()
                     self.assertEqual(self.summary.read_text(), before)
 
+    def test_summary_with_a_negative_submissions_limit_keeps_its_spend_and_reloads_without_a_limit(self):
+        ledger = self.ledger()
+        ledger.admit_model("first")
+        self.settle(ledger, "first")
+        # An earlier gateway saved the evaluator's limit as it came, even a negative one.
+        ledger.ingest({"source": "evaluator", "kind": "evaluation.completed",
+                       "data": {"submissions_used": 1, "submissions_limit": -1, "best_score": 0.5}})
+        legacy = self.saved()
+        del legacy["exact_usd"], legacy["reservations"]
+        evaluation = legacy["evaluation"]
+        self.summary.write_text(json.dumps(
+            {**legacy, "evaluation": {**evaluation, "submissions_limit": -1, "best_score": float("nan")}}))
+
+        replaced = self.ledger()
+
+        self.assertEqual((replaced.usd_spent, replaced.budget_usd_spent, replaced.counts["model_requests"]),
+                         (1.0, 1.0, 1))
+        self.assertFalse(replaced.model_accounting_incomplete)
+        # The event log puts back the finite score that the summary lost, and no limit.
+        restored = {"submissions_used": 1, "submissions_limit": None, "best_score": 0.5}
+        self.assertEqual((replaced.evaluation, self.saved()["evaluation"]), (restored, restored))
+
+        for limit in (True, "1", 1.5):
+            with self.subTest(limit=limit):
+                self.summary.write_text(json.dumps({**legacy, "evaluation": {**evaluation, "submissions_limit": limit}}))
+                before = self.summary.read_text()
+                with self.assertRaises(ValueError):
+                    self.ledger()
+                self.assertEqual(self.summary.read_text(), before)
+
     def test_admission_saves_the_request_and_its_hold_in_one_write(self):
         ledger = self.ledger()
         with patch.object(ledger, "_write_summary_locked", wraps=ledger._write_summary_locked) as write:
