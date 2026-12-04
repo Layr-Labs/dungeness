@@ -10,8 +10,7 @@ import os
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gateway_auth import authentication_headers
-from model_access import (MODEL_ACCESS, OPENAI_ROUTES, ANTHROPIC_ROUTES,
-                          OPENROUTER_ROUTES, CHATGPT_ROUTES, configured_provider)
+from model_access import MODEL_ACCESS, CHATGPT_ROUTES, configured_provider
 from typing import Any
 import zlib
 
@@ -417,15 +416,6 @@ def extract_visible_reasoning_events(value: Any) -> list[dict[str, str]]:
     if reasoning_deltas:
         add("response.reasoning.delta", "".join(reasoning_deltas))
     return found
-
-
-def extract_visible_reasoning(value: Any) -> list[str]:
-    """Compatibility wrapper returning only provider-visible reasoning text."""
-
-    return [
-        event["text"]
-        for event in extract_visible_reasoning_events(value)
-    ]
 
 
 def extract_anthropic_usage(body: bytes, content_type: str) -> dict[str, int]:

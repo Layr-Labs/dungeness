@@ -14,14 +14,6 @@ ARXIV_ID_RE = re.compile(
     r"^/(?:abs|html|pdf)/(\d{2})(\d{2})\.\d+(?:v\d+)?(?:\.pdf)?$"
 )
 WAYBACK_SNAPSHOT_RE = re.compile(r"^/web/(\d{14})(?:id_)?/")
-CONTENT_BEARING_RESULT_FIELDS = {
-    "context",
-    "entities",
-    "extras",
-    "highlights",
-    "summary",
-    "text",
-}
 
 # Exa documents that these specialized categories do not honor
 # crawl/publication date filters.

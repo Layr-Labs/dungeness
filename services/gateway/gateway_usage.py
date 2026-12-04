@@ -185,12 +185,6 @@ def bounded_model_name(value: Any) -> str:
     return value[:256]
 
 
-def bounded_text(value: Any, limit: int = 1024) -> str:
-    """Bound a free-text field (search query / fetch URL) for an audit record."""
-
-    return value[:limit] if isinstance(value, str) else ""
-
-
 def metric_labels(labels: dict[str, str]) -> str:
     if not labels:
         return ""
@@ -638,23 +632,6 @@ class UsageLedger:
         }
         if stream not in kinds:
             raise ValueError(f"unsupported canonical accounting stream: {stream}")
-        payload = dict(event)
-        request_id = payload.pop("request_id", None)
-        event_id = payload.pop("event_id", None)
-        self.emit(
-            source="gateway",
-            kind=kinds[stream],
-            data=payload,
-            request_id=str(request_id) if request_id else None,
-            event_id=str(event_id) if event_id else None,
-        )
-
-    def append(self, stream: str, event: dict[str, Any]) -> None:
-        kinds = {
-            "web-rejections": "web.rejection",
-        }
-        if stream not in kinds:
-            raise ValueError(f"unsupported canonical event stream: {stream}")
         payload = dict(event)
         request_id = payload.pop("request_id", None)
         event_id = payload.pop("event_id", None)
