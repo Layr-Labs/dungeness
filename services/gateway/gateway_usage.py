@@ -249,6 +249,28 @@ class Metrics:
 METRICS = Metrics()
 
 
+def saved_object(text: str, label: str) -> dict[str, Any]:
+    try:
+        document = json.loads(text)
+    except ValueError as error:
+        raise ValueError(f"{label} is not valid JSON.") from error
+    if not isinstance(document, dict):
+        raise ValueError(f"{label} is not a JSON object.")
+    return document
+
+
+def saved_count(value: Any, label: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"Saved usage has an invalid {label}.")
+    return value
+
+
+def saved_usd(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < float("inf"):
+        raise ValueError(f"Saved usage has an invalid {label}.")
+    return float(value)
+
+
 class BudgetExceeded(RuntimeError):
     def __init__(self, message, *, code="model_budget_rejected", **details):
         super().__init__(message)
@@ -257,7 +279,11 @@ class BudgetExceeded(RuntimeError):
 
 
 class UsageLedger:
-    """Process-local, thread-safe budget counters backed by append-only events."""
+    """Thread-safe budget counters that outlive a gateway restart.
+
+    Spend, limits already used, active reservations and the incomplete-accounting
+    latch are saved in summary.json and events.jsonl and reloaded on construction.
+    """
 
     def __init__(self, run_id: str, directory: Path):
         self.run_id = run_id
@@ -291,11 +317,95 @@ class UsageLedger:
             "best_score": None,
         }
         self.external_event_ids: set[tuple[str, str]] = set()
+        self._reload()
         self.event_token = secrets.token_urlsafe(32)
         token_path = self.directory / EVENT_TOKEN_FILENAME
         with private_file(token_path) as output:
             output.write(self.event_token + "\n")
         self.flush_summary()
+
+    def _reload(self) -> None:
+        """Restore what an earlier gateway saved for this run, or refuse to start.
+
+        Damaged or foreign records raise instead of resetting spend to zero.
+        Recovered reservations stay held: their old process can no longer settle them.
+        """
+        summary_path = self.directory / "summary.json"
+        if summary_path.exists():
+            summary = saved_object(summary_path.read_text(encoding="utf-8"), "summary.json")
+            usage, evaluation = summary.get("usage"), summary.get("evaluation")
+            holds = summary.get("reservations", {})
+            if (summary.get("run_id") != self.run_id or not isinstance(usage, dict)
+                    or not isinstance(evaluation, dict) or not isinstance(holds, dict)):
+                raise ValueError("summary.json is damaged or belongs to another run.")
+            for name in self.counts:
+                self.counts[name] = saved_count(usage.get(name), name)
+            self.usd_spent = saved_usd(usage.get("normalized_usd"), "normalized_usd")
+            self.budget_usd_spent = saved_usd(usage.get("budget_usd"), "budget_usd")
+            self.billed_usd_known = usage.get("billed_usd") is not None
+            if self.billed_usd_known:
+                self.billed_usd_spent = saved_usd(usage["billed_usd"], "billed_usd")
+            self.evaluation["submissions_used"] = saved_count(
+                evaluation.get("submissions_used"), "submissions_used")
+            if evaluation.get("submissions_limit") is not None:
+                self.evaluation["submissions_limit"] = saved_count(
+                    evaluation["submissions_limit"], "submissions_limit")
+            best_score = evaluation.get("best_score")
+            if best_score is not None:
+                if isinstance(best_score, bool) or not isinstance(best_score, (int, float)):
+                    raise ValueError("Saved usage has an invalid best_score.")
+                self.evaluation["best_score"] = float(best_score)
+            for request_id, hold in holds.items():
+                if not isinstance(hold, dict):
+                    raise ValueError("Saved usage has an invalid reservation.")
+                self.model_inflight[request_id] = saved_usd(hold.get("usd"), "reservation")
+                self.model_token_inflight[request_id] = saved_count(hold.get("tokens"), "token reservation")
+            state = usage.get("model_accounting_state")
+            if state not in {"settled", "pending", "incomplete"}:
+                raise ValueError("Saved usage has an invalid model_accounting_state.")
+            # Pending work whose exact holds were not saved cannot be sized: stop admission.
+            self.model_accounting_incomplete = state == "incomplete" or (state == "pending" and not holds)
+
+        events_path = self.directory / "events.jsonl"
+        if not events_path.exists():
+            return
+        requests = tokens = 0
+        usd = budget = billed = 0.0
+        with events_path.open(encoding="utf-8") as lines:
+            fcntl.flock(lines.fileno(), fcntl.LOCK_SH)  # Released when the file closes.
+            for number, line in enumerate(lines, 1):
+                label = f"events.jsonl line {number}"
+                event = saved_object(line, label)
+                source, kind, data = event.get("source"), event.get("kind"), event.get("data")
+                if (event.get("run_id") != self.run_id or not isinstance(source, str)
+                        or not isinstance(kind, str) or not isinstance(data, dict)):
+                    raise ValueError(f"{label} is damaged or belongs to another run.")
+                if event.get("sequence") is not None:
+                    self.event_sequence = max(self.event_sequence, saved_count(event["sequence"], "sequence"))
+                if event.get("event_id") is not None:
+                    self.external_event_ids.add((source, str(event["event_id"])))
+                self._apply_event_state_locked(source, kind, data)
+                if (source, kind) != ("gateway", "model.accounting"):
+                    continue
+                requests += 1
+                tokens += saved_count(data.get("billed_tokens", 0), "billed_tokens")
+                usd += saved_usd(data.get("normalized_usd", 0), "normalized_usd")
+                # The old process may have stopped before finish_model latched this.
+                if data.get("budget_usd") is None or data.get("accounting_method") == "unavailable":
+                    self.model_accounting_incomplete = True
+                if data.get("budget_usd") is not None:
+                    budget += saved_usd(data["budget_usd"], "budget_usd")
+                if data.get("billed_usd") is None:
+                    self.billed_usd_known = False
+                else:
+                    billed += saved_usd(data["billed_usd"], "billed_usd")
+        # The summary is written before its event, and an event can outlive a
+        # stale or missing summary, so the larger total is the one that happened.
+        self.counts["model_requests"] = max(self.counts["model_requests"], requests)
+        self.counts["model_tokens"] = max(self.counts["model_tokens"], tokens)
+        self.usd_spent = max(self.usd_spent, usd)
+        self.budget_usd_spent = max(self.budget_usd_spent, budget)
+        self.billed_usd_spent = max(self.billed_usd_spent, billed)
 
     def _usage_snapshot_locked(self) -> dict[str, Any]:
         return {
@@ -322,6 +432,11 @@ class UsageLedger:
                     "run_id": self.run_id,
                     "usage": self._usage_snapshot_locked(),
                     "evaluation": dict(self.evaluation),
+                    # Exact holds, so a replacement gateway keeps them reserved.
+                    "reservations": {
+                        request_id: {"usd": usd, "tokens": self.model_token_inflight[request_id]}
+                        for request_id, usd in self.model_inflight.items()
+                    },
                 },
                 indent=2,
             )
