@@ -11,8 +11,8 @@ import httpx
 import test_gateway
 import gateway
 from gateway_auth import authentication_headers, credential_value
-from gateway_models import MODEL_PROVIDERS, provider_auth_headers, configured_provider_config
-from configured_fixture import FIXTURES
+from gateway_models import MODEL_PROVIDERS, provider_auth_headers
+from configured_fixture import FIXTURES, configured_provider_config
 from gateway_runtime import Gateway
 
 

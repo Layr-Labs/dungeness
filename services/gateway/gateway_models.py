@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gateway_auth import authentication_headers
-from model_access import MODEL_ACCESS, CHATGPT_ROUTES, configured_provider
+from model_access import MODEL_ACCESS, CHATGPT_ROUTES
 from typing import Any
 import zlib
 
@@ -524,10 +524,6 @@ def provider_auth_headers(provider: str, *, private_values=None) -> dict[str, st
     if cfg is None:
         raise ValueError("Unknown authentication provider.")
     return authentication_headers(cfg["authentication"], private_values=private_values)
-
-
-def configured_provider_config(name, profile):
-    return gateway_provider_config(configured_provider(name, profile))
 
 
 def usage_extractor(cfg: dict[str, Any], operation: str):

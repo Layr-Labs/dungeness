@@ -37,12 +37,13 @@ class CommandHarnessTests(unittest.TestCase):
     def test_command_child_receives_real_deadline(self):
         with tempfile.TemporaryDirectory() as tmp:
             task = Path(tmp)/'task.json'
-            task.write_text(json.dumps({'workspace': tmp, 'remaining_seconds': 45,
+            log = Path(tmp)/'output.txt'
+            task.write_text(json.dumps({'workspace': tmp, 'remaining_seconds': 45, 'output_log': str(log),
                 'execution': {'entrypoint': [sys.executable, '-c',
                 "import os,time; remaining=float(os.environ['DUNGENESS_AGENT_DEADLINE_EPOCH'])-time.time(); assert 40<remaining<=45; assert os.environ['DUNGENESS_AGENT_TIMEOUT_SEC']=='45'"]}}))
             result = subprocess.run([sys.executable, str(ROOT/'adapters/harbor/command_runner.py'), str(task)],
                                     capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.returncode, 0, result.stderr or log.read_text())
 
     def test_provider_discovery_does_not_import_execution_only_dependencies(self):
         code = ("import runpy,sys; sys.modules['dotenv']=None; "
@@ -344,7 +345,7 @@ class CommandHarnessTests(unittest.TestCase):
                 "f'candidate-{i}',str(i)]) for i in range(2)]"
                 "\nfor worker in workers: assert worker.wait()==0\n")
             task = root / "task.json"
-            task.write_text(json.dumps({"workspace": temp, "execution": {
+            task.write_text(json.dumps({"workspace": temp, "output_log": str(root / "output.txt"), "execution": {
                 "entrypoint": [sys.executable, str(script)]}}))
             subprocess.run([sys.executable, str(ROOT / "adapters/harbor/command_runner.py"), str(task)],
                            check=True, timeout=10)
@@ -390,21 +391,22 @@ class CommandHarnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             script = root / "harness.py"
-            # The background process inherits stdout. Without process-group
-            # cleanup, communicate() cannot see EOF and hits the timeout.
+            # A background process holding stdout open would stall capture until the test times out.
             script.write_text("import subprocess,sys\n"
                               "subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'])\n")
             task = root / "task.json"
+            log = root / "output.txt"
             execution = {"entrypoint": [sys.executable, str(script)],
                          "resume_entrypoint": [sys.executable, "-c", "print('resumed')"]}
-            task.write_text(json.dumps({"workspace": temp, "execution": execution}))
+            payload = {"workspace": temp, "execution": execution, "output_log": str(log)}
+            task.write_text(json.dumps(payload))
             subprocess.run([sys.executable, str(ROOT / "adapters/harbor/command_runner.py"), str(task)],
                            check=True, capture_output=True, timeout=5)
-            task.write_text(json.dumps({"workspace": temp, "execution": execution, "resume": True}))
-            result = subprocess.run(
+            task.write_text(json.dumps({**payload, "resume": True}))
+            subprocess.run(
                 [sys.executable, str(ROOT / "adapters/harbor/command_runner.py"), str(task)],
                 check=True, capture_output=True, text=True, timeout=5)
-            self.assertEqual(result.stdout.strip(), "resumed")
+            self.assertEqual(log.read_text().strip(), "resumed")
 
     def test_gateway_reads_chatgpt_auth_from_trusted_file(self):
         with tempfile.TemporaryDirectory() as temp:
