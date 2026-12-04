@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import html
 import importlib.machinery
 import importlib.util
 import json
@@ -51,6 +50,7 @@ def _load_renderer():
 
 
 renderer = _load_renderer()
+esc = renderer.esc
 
 RUNNING_STATUSES = {"running", "in_progress", "started", "pending", "queued"}
 DERIVED_TERMINAL_STATUSES = {"budget exhausted", "cybersecurity blocked"}
@@ -66,10 +66,6 @@ def now_utc() -> datetime:
 
 def iso(dt: datetime | None) -> str | None:
     return dt.isoformat(timespec="seconds") if dt else None
-
-
-def esc(value: Any) -> str:
-    return html.escape("" if value is None else str(value), quote=True)
 
 
 # ---------------------------------------------------------------------------
@@ -88,7 +84,6 @@ class RunState:
     rendered_at: datetime | None = None
     render_ms: float | None = None
     last_activity: datetime | None = None
-    renders: int = 0
 
     def raw_status(self) -> str | None:
         status = self.summary.get("raw_status")
@@ -226,9 +221,6 @@ def discover_runs(
     return found
 
 
-RenderFn = Callable[[Path], tuple[str, dict[str, Any]]]
-
-
 class TranscriptRegistry:
     def __init__(
         self,
@@ -236,17 +228,13 @@ class TranscriptRegistry:
         runs_root: Path | str | Iterable[Path | str] | None,
         interval: float = 5.0,
         write: bool = False,
-        render_fn: RenderFn | None = None,
         stale_after: float = DEFAULT_STALE_AFTER_SECONDS,
     ) -> None:
         self.explicit = [Path(p) for p in explicit]
         self.runs_roots = normalize_runs_roots(runs_root)
-        # Preserve the old attribute for callers that inspect a single root.
-        self.runs_root = self.runs_roots[0] if len(self.runs_roots) == 1 else None
         self.interval = max(0.05, float(interval))
         self.stale_after = max(1.0, float(stale_after))
         self.write = write
-        self.render_fn: RenderFn = render_fn or renderer.render_run_with_summary
         self.runs: dict[str, RunState] = {}
         self.lock = threading.RLock()
         self._stop = threading.Event()
@@ -255,12 +243,9 @@ class TranscriptRegistry:
 
     # -- polling ----------------------------------------------------------
 
-    def poll_once(self) -> list[str]:
-        """Rescan run directories and re-render any whose version key changed.
-
-        Returns the run ids that were re-rendered."""
+    def poll_once(self) -> None:
+        """Rescan run directories and re-render any whose version key changed."""
         discovered = discover_runs(self.runs_roots, self.explicit)
-        rendered: list[str] = []
         with self.lock:
             for run_id in list(self.runs):
                 if run_id not in discovered:
@@ -281,8 +266,6 @@ class TranscriptRegistry:
                 if state.version == key:
                     continue
             self._render(run_id, run_dir, key)
-            rendered.append(run_id)
-        return rendered
 
     def _render(self, run_id: str, run_dir: Path, key: str) -> None:
         started = time.perf_counter()
@@ -290,7 +273,7 @@ class TranscriptRegistry:
         summary: dict[str, Any] = {}
         error: str | None = None
         try:
-            html_text, summary = self.render_fn(run_dir)
+            html_text, summary = renderer.render_run_with_summary(run_dir)
         except Exception:  # noqa: BLE001 - render failures must never crash the server
             error = traceback.format_exc()
         elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -301,7 +284,6 @@ class TranscriptRegistry:
             state.version = key
             state.rendered_at = now_utc()
             state.render_ms = elapsed_ms
-            state.renders += 1
             if error is None:
                 state.html = html_text
                 state.summary = summary
