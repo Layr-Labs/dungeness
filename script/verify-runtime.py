@@ -26,10 +26,11 @@ from dungeness.execution import environments
 FIXTURE = ROOT / "script/verify"
 OUTPUT = ROOT / ".verify"
 ROUTES = {
+    "amazon-bedrock-claude", "amazon-bedrock-runtime",
     "anthropic", "claude-subscription", "google", "google-vertex",
-    "openai", "openai-chatgpt", "openrouter", "xai",
+    "openai", "openai-chatgpt", "openrouter", "typesafe", "xai",
 }
-EXPECTED_POLICY_SHA256 = "70fe147b1b6385c3b17f5521588396a4a1bb5ba62f4172384613be540f3e175e"
+EXPECTED_POLICY_SHA256 = "2afb9b57da0a5afa7266d118f8e53b6eb6e16096acff44212c766e421a43f1f6"
 STOCK_COMMIT = "ac5b68b4268f94fd10d011e923526086d8973ef4"
 STOCK_SHA256 = "f42b48c62bda371bed37af04f90e7846e85e2f628e9885c163557debd9d647e0"
 CANARY = "dungeness-verify-synthetic-provider-key"
