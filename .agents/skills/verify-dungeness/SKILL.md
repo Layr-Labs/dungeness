@@ -53,7 +53,7 @@ The loop removes its scratch copies and Docker resources after each run. Evidenc
 - The loop starts the CLI with `python dungeness` in the locked environment. This bypasses the CLI shebang.
 - The scored fixture removes the full-benchmark evaluation stanza. The evaluation sidecar stays off.
 - The gateway image uses preloaded dependencies. The loop does not run the production image's `pip install`.
-- Only non-streaming Anthropic Messages requests run through the CLI and Harbor. The other routes run against an HTTP mock.
-- Update `EXPECTED_POLICY_SHA256` in `script/verify-runtime.py` when the route registry changes deliberately.
+- The scored CLI and Harbor run sends only non-streaming Anthropic Messages requests to the HTTP mock. The Docker gateway isolation check uses an HTTP mock for the eight non-Bedrock routes. Route discovery checks all registered routes, including `amazon-bedrock-claude` and `amazon-bedrock-runtime`. Gateway unit tests mock the upstream for each Bedrock route.
+- After an intentional registry change, update `ROUTES` and `EXPECTED_POLICY_SHA256` in `script/verify-runtime.py`. Get the route IDs and digest from `dungeness providers --details`.
 - GitHub Actions skips the runtime verification job until `RUNTIME_VERIFY_CACHE_KEY` is set and fails the restore if the cache is missing. GitHub evicts caches that go unused for seven days. A maintainer must recreate an evicted cache from the default branch.
 - On macOS, `PROVE=1` stops before seeding faults while gateway isolation fails. Use `--leg faults` to diagnose the seeded assertions.
