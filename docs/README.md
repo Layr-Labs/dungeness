@@ -17,7 +17,7 @@ the agent loop; the runtime owns execution, model mediation and evidence.
 
 | Area | Documents |
 | --- | --- |
-| Model access | [Terms](model-access.md), [authentication](gateway-authentication.md), [local account access](local-subscriptions.md). |
+| Model access | [Terms](model-access.md), [authentication](gateway-authentication.md), [local account access](local-subscriptions.md), [AWS Bedrock setup and availability](integrating-model-access.md#local-aws-bedrock-setup). |
 | Requests and failures | [Request policy](gateway-request-policy.md), [harness recovery](command-harness.md#required-request-error-handling), [transport diagnostics](model-failures.md). |
 | Model selection | [Selecting models](integrating-model-access.md#selecting-models) and the [bundled reference schedule](../services/gateway/pricing.yaml). |
 | Problems and evaluation | [Assigned resources](problem-service.md), [scaffolds](scaffolds.md), [evaluation events](evaluation-events.md). |

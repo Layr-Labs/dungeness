@@ -1,6 +1,36 @@
 {
   "schema_version": 1,
   "access_routes": {
+    "amazon-bedrock-claude": {
+      "authentication_method": "api-key",
+      "upstream_default": "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1",
+      "upstream_env": "BEDROCK_CLAUDE_UPSTREAM_BASE_URL",
+      "routes": [
+        "messages",
+        "messages/count_tokens"
+      ],
+      "auth": "gateway_secret",
+      "billed": true,
+      "passthrough": [
+        "anthropic-beta",
+        "anthropic-version"
+      ],
+      "usage_parser": "anthropic",
+      "authentication": {
+        "sources": [
+          {
+            "headers": {
+              "x-api-key": {
+                "env": "AWS_BEARER_TOKEN_BEDROCK"
+              },
+              "anthropic-version": {
+                "literal": "2023-06-01"
+              }
+            }
+          }
+        ]
+      }
+    },
     "xai": {
       "authentication_method": "bearer",
       "upstream_default": "https://api.x.ai/v1",

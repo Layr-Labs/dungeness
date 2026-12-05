@@ -105,8 +105,9 @@ def pre_generation_rejection(
 ) -> str | None:
     """Recognize complete no-generation errors, not arbitrary missing receipts.
 
-    Anthropic's Messages envelope is shared by API and subscription auth. Other
-    routes (especially OpenRouter billing) need their own evidence; HTTP status
+    Anthropic's Messages envelope is shared by API, subscription and the native
+    Bedrock Messages route. Other routes (especially OpenRouter billing) need
+    their own evidence; HTTP status
     alone never proves that generation or a charge did not occur.
     """
     mime = content_type.partition(";")[0].strip().lower()
@@ -122,7 +123,7 @@ def pre_generation_rejection(
     # Retain the existing explicit input-validation rejection contract.
     if http_status == 400 and set(document) == {"error"} and error.get("type") == "invalid_request_error":
         return "provider_invalid_request"
-    if provider not in ("anthropic", "claude-subscription"):
+    if provider not in ("anthropic", "claude-subscription", "amazon-bedrock-claude"):
         return None
     if (set(document) - {"type", "error", "request_id"}
             or document.get("type", "error") != "error"

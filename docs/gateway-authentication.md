@@ -20,6 +20,7 @@ Existing IDs and public interfaces remain unchanged.
 | OpenAI API — API key | `openai` | OpenAI API key |
 | ChatGPT Codex — account access | `openai-chatgpt` | Temporary ChatGPT access token and account ID |
 | Anthropic API — API key | `anthropic` | Anthropic API key |
+| Claude on Bedrock — native Messages | `amazon-bedrock-claude` | Bedrock API key or host-generated short-term token |
 | Claude — account access | `claude-subscription` | Claude access token plus an explicit future expiry |
 | OpenRouter API — API key | `openrouter` | OpenRouter API key; models from multiple vendors |
 | Gemini API — API key | `google` | Gemini API key |
@@ -31,6 +32,8 @@ still determine which models and balances are available.
 See [Google route setup](integrating-model-access.md#installed-google-routes)
 for the private input names and supported models.
 See [Grok API setup](integrating-model-access.md#grok-api-access) for `xai`.
+See [Claude on Bedrock](integrating-model-access.md#local-aws-bedrock-setup)
+for the native Messages route and private credential input.
 
 ChatGPT subscription access remains supported through `openai-chatgpt`.
 Operators add compatible routes to the trusted
