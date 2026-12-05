@@ -26,6 +26,11 @@ def validate_generation(provider, operation, payload, pricing, *, maximum=65536,
 
 
 def bounded_request(payload, operation, pricing, *, maximum=65536, available_usd=None):
+    if operation == 'systemone':
+        # System One has no enforceable output-token limit. Reuse exclusive
+        # admission against the remaining budget; settle actual provider usage.
+        # Never insert unsupported max_tokens fields or claim a hard cash cap.
+        return dict(payload), None, None
     if operation not in GENERATION:
         raise ValueError('This operation has no bounded generation contract; use explicit text generation.')
     if type(maximum) is not int or not 1 <= maximum <= 1048576:

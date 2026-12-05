@@ -541,7 +541,7 @@ class UsageLedger:
             token_limit = self.limits["model_tokens"]
             if exclusive:
                 if self.model_inflight:
-                    raise BudgetExceeded("opaque-history request must wait for active calls to settle", code="model_exclusive_request_waiting", retryable=True, action="wait_for_active_requests")
+                    raise BudgetExceeded("exclusive request must wait for active calls to settle", code="model_exclusive_request_waiting", retryable=True, action="wait_for_active_requests")
                 tokens = max(0, token_limit - self.counts["model_tokens"]) if token_limit is not None else 0
                 usd = available
             if token_limit is not None and self.counts["model_tokens"] + sum(self.model_token_inflight.values()) + tokens > token_limit:

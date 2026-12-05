@@ -1,6 +1,26 @@
 {
   "schema_version": 1,
   "access_routes": {
+    "typesafe": {
+      "authentication_method": "bearer",
+      "upstream_default": "https://api.typesafe.ai/v1",
+      "upstream_env": "TYPESAFE_UPSTREAM_BASE_URL",
+      "routes": ["systemone"],
+      "auth": "gateway_secret",
+      "billed": true,
+      "passthrough": [],
+      "usage_parser": "typesafe",
+      "authentication": {
+        "sources": [{
+          "headers": {
+            "authorization": {"env": "TYPESAFE_API_KEY", "prefix": "Bearer "}
+          }
+        }]
+      },
+      "models": {
+        "jev-1.14.0": {"upstream": "jev-1.14.0", "catalog": "typesafe/jev-1.14.0"}
+      }
+    },
     "amazon-bedrock-runtime": {
       "authentication_method": "bearer",
       "upstream_default": "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",

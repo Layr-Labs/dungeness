@@ -1,5 +1,11 @@
 # Gateway request policy
 
+TypeSafe `systemone` uses the native text/JSON
+[Jev contract](integrating-model-access.md#jev-with-chatgpt-subscription-access).
+It accepts structured questions, not chat history, and uses exclusive admission
+because its API has no output-token limit. The generation controls below apply
+to the corresponding chat/generation APIs.
+
 ## Offline checks and output limits
 
 When `model_access.bounded_requests` is enabled, its default maximum is **65,536

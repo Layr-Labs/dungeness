@@ -378,7 +378,7 @@ class Gateway:
                 request_usd(usage, request_pricing)
                 if request_pricing is not None
                 else 0,
-                6,
+                9 if cfg["usage_parser"] == "typesafe" else 6,
             )
             pricing_tier = (
                 request_pricing_rates(usage, request_pricing)[1]
