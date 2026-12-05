@@ -157,7 +157,7 @@ ThreadingHTTPServer(('0.0.0.0',8081),Handler).serve_forever()
                 *hardening, '--mount', f'type=bind,src={mock},dst=/mock.py,readonly',
                 image, 'python', '/mock.py', stdout=subprocess.DEVNULL)
             env = {'TESTBED_RUN_ID': 'synthetic-isolation', 'TESTBED_USAGE_DIR':'/var/lib/testbed/usage',
-                   'MAX_SEARCHES':'0','MAX_FETCHES':'0','MAX_MODEL_REQUESTS':'10',
+                   'MAX_SEARCHES':'0','MAX_FETCHES':'0','MAX_MODEL_REQUESTS':str(len(MODELS) + 2),
                    'MAX_MODEL_TOKENS':'10000','MAX_MODEL_USD':'1',
                    'DUNGENESS_TASK_SHA256':hashlib.sha256(json.dumps(task,sort_keys=True,separators=(',',':')).encode()).hexdigest(),
                    'DUNGENESS_REQUIRE_MODEL_ALLOWLIST':'1',
