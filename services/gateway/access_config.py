@@ -91,7 +91,7 @@ def validate_access_routes(entries):
                  and not set(config) - required - {"gateway_route", "models", "model_header", "transport", "project_header", "authentication_method", "error_contract"})
         if "authentication_method" in config:
             _require(_matches(r"[a-z][a-z0-9-]{0,47}", config["authentication_method"]))
-        _require(config.get("error_contract", "legacy") in ("legacy", "anthropic", "openai"))
+        _require(config.get("error_contract", "legacy") in ("legacy", "anthropic", "openai", "typesafe"))
         url = config["upstream_default"]
         _require(_text(url) and bool(url) and " " not in url and "\\" not in url)
         parsed = urlsplit(url)

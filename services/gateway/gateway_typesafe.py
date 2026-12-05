@@ -3,6 +3,28 @@ import json
 import math
 
 
+def pre_generation_rejection(document, status):
+    """Recognize TypeSafe's documented rate/admission overload rejections.
+
+    https://docs.typesafe.ai/api/errors defines 429 and 529 as retryable
+    admission failures. Accept message envelopes supported by its Python SDK,
+    without matching human wording. Never reinterpret a partial result or an
+    invalid usage receipt as a zero-cost rejection.
+    """
+    if status not in (429, 529) or not isinstance(document, dict):
+        return None
+    if len(document) != 1:
+        return None
+    key, detail = next(iter(document.items()))
+    if key not in ("error", "message", "detail"):
+        return None
+    if isinstance(detail, dict) and set(detail) == {"message"}:
+        detail = detail["message"]
+    if not isinstance(detail, str) or not detail.strip():
+        return None
+    return "provider_rate_limited" if status == 429 else "provider_unavailable"
+
+
 def _require(condition):
     if not condition:
         raise ValueError("Invalid text-only System One request; use state and Choice, Score or Noul questions.")

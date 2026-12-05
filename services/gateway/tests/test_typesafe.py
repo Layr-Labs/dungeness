@@ -11,7 +11,7 @@ from unittest.mock import patch
 import httpx
 import test_gateway
 import gateway
-from gateway_runtime import Gateway
+from gateway_runtime import Gateway, MODEL_PROVIDERS, pre_generation_rejection
 from gateway_typesafe import extract_usage
 from gateway_request_policy import validate_model_request
 
@@ -140,8 +140,12 @@ class TypeSafeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_receipt_or_unknown_provider_error_stops_both_routes(self):
         for response in (httpx.Response(200, json={"model": MODEL, "answers": {}}),
-                         httpx.Response(429, json={"detail": "unknown billing contract"}),
-                         httpx.Response(529, json={"detail": "overloaded"})):
+                         httpx.Response(500, json={"message": "failed"}),
+                         httpx.Response(529, json={"unknown": "overloaded"}),
+                         httpx.Response(429, json={"message": "limited", "usage": None}),
+                         httpx.Response(429, json={"message": "limited", "answers": {}}),
+                         httpx.Response(429, content=b'{"message":', headers={"content-type": "application/json"}),
+                         httpx.Response(529, text="overloaded")):
             async def respond(_request):
                 return response
             async with mixed_gateway(respond) as (client, runtime, calls, _):
@@ -150,6 +154,66 @@ class TypeSafeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(runtime.ledger.model_inflight)
                 self.assertEqual((await client.post(CHAT_PATH, json=CHAT_BODY)).status_code, 429)
                 self.assertEqual(len(calls), 1)  # No hidden retry.
+
+    async def test_rate_limit_and_overload_release_reservation_and_preserve_charges(self):
+        for status in (429, 529):
+            for envelope in ({"message": "private upstream detail"},
+                             {"error": "private upstream detail"},
+                             {"detail": {"message": "private upstream detail"}}):
+                attempts = 0
+                async def respond(request):
+                    nonlocal attempts
+                    attempts += 1
+                    if attempts == 2:
+                        return httpx.Response(status, json=envelope, headers={"retry-after": "12"})
+                    return httpx.Response(200, json=RESULT if request.url.host == "api.typesafe.ai" else CHAT_RESULT)
+                with self.subTest(status=status, envelope=envelope):
+                    async with mixed_gateway(respond) as (client, runtime, calls, root):
+                        self.assertEqual((await client.post(PATH, json=BODY)).status_code, 200)
+                        spent = runtime.ledger.budget_usd_spent
+                        reply = await client.post(PATH, json=BODY)
+                        self.assertEqual(reply.status_code, status)
+                        error = reply.json()["error"]
+                        self.assertEqual(error["run_action"], "continue")
+                        self.assertTrue(error["retryable"])
+                        self.assertTrue(error["accounting_complete"])
+                        self.assertTrue(error["upstream_request_sent"])
+                        self.assertEqual(reply.headers["x-should-retry"], "true")
+                        self.assertEqual(reply.headers["retry-after"], "12")
+                        self.assertNotIn("private upstream detail", reply.text)
+                        self.assertEqual(len(calls), 2)  # Harness owns any retry.
+                        self.assertEqual(runtime.ledger.budget_usd_spent, spent)
+                        self.assertFalse(runtime.ledger.model_inflight)
+                        self.assertFalse(runtime.ledger.model_accounting_incomplete)
+                        events = test_gateway.canonical_events(root, "model.accounting")
+                        self.assertEqual(events[-1]["normalized_usd"], 0)
+                        for path, body in ((CHAT_PATH, CHAT_BODY), (PATH, BODY)):
+                            self.assertEqual((await client.post(path, json=body)).status_code, 200)
+                        self.assertEqual(len(calls), 4)
+                        self.assertGreater(runtime.ledger.budget_usd_spent, spent)
+
+    async def test_error_with_usage_still_charges_tokens(self):
+        async def respond(_request):
+            return httpx.Response(429, json={"message": "limited", "usage": RESULT["usage"]})
+        async with mixed_gateway(respond) as (client, runtime, calls, _):
+            reply = await client.post(PATH, json=BODY)
+            self.assertTrue(reply.json()["error"]["accounting_complete"])
+            self.assertAlmostEqual(runtime.ledger.budget_usd_spent, 120 * 0.042 / 1e6)
+            self.assertEqual(len(calls), 1)
+
+    async def test_interrupted_error_is_not_a_zero_cost_rejection(self):
+        class Interrupted(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'{"message":"rate limited"}'
+                raise httpx.ReadError("synthetic interruption")
+        async def respond(_request):
+            return httpx.Response(429, stream=Interrupted(), headers={"content-type": "application/json"})
+        async with mixed_gateway(respond) as (client, runtime, calls, _):
+            reply = await client.post(PATH, json=BODY)
+            self.assertEqual(reply.json()["diagnostic"]["run_action"], "stop")
+            self.assertTrue(runtime.ledger.model_accounting_incomplete)
+            self.assertEqual((await client.post(CHAT_PATH, json=CHAT_BODY)).status_code, 429)
+            self.assertEqual(len(calls), 1)
 
     async def test_sub_microdollar_usage_is_not_rounded_to_free(self):
         async def respond(_request):
@@ -182,6 +246,17 @@ class TypeSafeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class TypeSafeValidationTests(unittest.TestCase):
+    def test_error_contract_is_explicit_not_inferred_from_route_or_parser(self):
+        body = b'{"message":"rate limited"}'
+        for status in (429, 529):
+            with patch.dict(MODEL_PROVIDERS, {"renamed": {"error_contract": "typesafe"},
+                                             "typesafe": {"usage_parser": "typesafe"}}):
+                self.assertIsNotNone(pre_generation_rejection(body, "application/json", status, "renamed"))
+                self.assertIsNone(pre_generation_rejection(body, "application/json", status, "typesafe"))
+        for body in (b'{}', b'null', b'[]', b'{"message":null}', b'{"message":""}',
+                     b'{"message":"limited","output":[]}', b'{"error":{"message":"limited","usage":{}}}'):
+            self.assertIsNone(pre_generation_rejection(body, "application/json", 429, "typesafe"))
+
     def test_data_is_opaque_but_numbers_and_nesting_are_bounded(self):
         validate_model_request("typesafe", "systemone", BODY)
         nested = "data"

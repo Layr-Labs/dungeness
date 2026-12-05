@@ -72,7 +72,7 @@ def safe_provider_error(status, request_id, *, accounting_complete=False,
     if usage_limit_reached:
         code = "provider_usage_limit_reached"
     recovery_code = code if accounting_complete else "provider_accounting_incomplete"
-    details = {**recovery(recovery_code, retryable=not usage_limit_reached and status in (408, 429, 500, 502, 503, 504),
+    details = {**recovery(recovery_code, retryable=not usage_limit_reached and status in (408, 429, 500, 502, 503, 504, 529),
                          action=("check_accounting" if not accounting_complete else
                                  "check_provider_limits" if usage_limit_reached else None)),
                "recovery_code": recovery_code,

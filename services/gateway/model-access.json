@@ -10,6 +10,7 @@
       "billed": true,
       "passthrough": [],
       "usage_parser": "typesafe",
+      "error_contract": "typesafe",
       "authentication": {
         "sources": [{
           "headers": {

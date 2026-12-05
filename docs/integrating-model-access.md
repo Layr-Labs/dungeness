@@ -153,10 +153,16 @@ until the receipt settles. Other calls wait/retry during that request; no
 unsupported `max_tokens` field is inserted. As with other exclusive requests,
 this is an admission rule, not an upstream cash cap.
 
-Missing/malformed usage stops further calls on both routes. TypeSafe documents
-HTTP error statuses but no stable error-body/billing receipt contract; those
-responses currently stop the run as incomplete accounting rather than being
-assumed free or silently retried. Offline tests exercise native requests,
+The explicit TypeSafe error contract recognizes complete JSON rate-limit (429)
+and overload (529) rejections with a supported `message`, `error`, or `detail`
+message envelope. These settle at zero usage and return `run_action: continue`,
+`retryable: true`, and a bounded numeric `Retry-After` when provided. The harness
+must retry with backoff within its deadline; the gateway never retries for it.
+This follows TypeSafe's [documented rejection statuses](https://docs.typesafe.ai/api/errors).
+Already reported usage is always charged. Successful responses without usage,
+malformed receipts, interrupted responses and unrecognized errors still stop
+further calls on both routes as incomplete accounting.
+Offline tests exercise native requests,
 credential separation, mixed-route accounting, rejection and budget contention.
 Live TypeSafe/ChatGPT account access and consuming platforms' pinned runtime
 upgrades require separate qualification.
