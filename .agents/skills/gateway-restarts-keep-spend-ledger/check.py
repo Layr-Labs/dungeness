@@ -21,7 +21,7 @@ RUNTIME = "services/gateway/gateway_runtime.py"
 # SHA-256 of each covered file as last read against the model.
 REVIEWED = {
     USAGE: "45d52015821d3da3d162a1c078d2b7362a5b82198364deb0092d14edeabce6d5",
-    RUNTIME: "b711c8b373ca000ae7d39e0d845ce15d5482c61930918ab16ce9fc886588d7bf",
+    RUNTIME: "f2ee158aa10cada87b4972f3eb2013411d870ac2733ea8fac089724b6b66b8eb",
 }
 TLA2TOOLS_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 REPLAY_ASSERTION_FAILED = 10

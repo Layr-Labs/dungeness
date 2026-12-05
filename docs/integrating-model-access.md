@@ -127,6 +127,100 @@ integrations, subject to their conditions and the
 restricts using the service or outputs to develop competing models or products;
 route availability is not a determination that every research use is permitted.
 
+### Local AWS Bedrock setup
+
+AWS tools manage account login, permissions and token renewal on your machine.
+Dungeness consumes explicitly supplied access; it does not discover AWS accounts,
+choose a profile, log in, refresh tokens or change IAM permissions. A solver agent
+should ask which account/profile, region and model to use before preparing access.
+
+Both built-in routes use fixed US East (N. Virginia) endpoints:
+
+| Route | Protocol | Endpoint |
+| --- | --- | --- |
+| `amazon-bedrock-claude` | Anthropic Messages | `https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1` |
+| `amazon-bedrock-runtime` | OpenAI Responses | `https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1` |
+
+First inspect your installed runtime, without reading credentials or making
+model calls:
+
+```sh
+./dungeness providers --details
+```
+
+If your runtime has no matching Bedrock route and priced model, stop setup and
+report that missing runtime support. Do not change an Anthropic/OpenAI URL to
+Bedrock, give AWS credentials to the harness, or fall back to another paid route.
+Use a runtime containing the route rather than editing an older installation's
+registry. The route, reference prices and error recovery need to be updated
+together.
+
+For a runtime that provides the required route:
+
+1. Choose an existing AWS profile explicitly. `aws configure list-profiles`
+   lists local profile names without returning credentials. For IAM Identity
+   Center access, sign in on the host with `aws sso login --profile YOUR_PROFILE`.
+   Follow [AWS's setup guide](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sso.html)
+   if the profile is not configured. Authentication is not proof of model access.
+2. Confirm the route's fixed region, API and exact model ID against your AWS
+   access. For Claude, AWS documents a native
+   [Anthropic Messages API](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-messages-api.html)
+   and its API-key/short-term-token options. Converse and InvokeModel have
+   different wire contracts; a working AWS SDK example does not establish
+   compatibility with a Messages gateway route.
+3. Prepare a Bedrock API key or short-term bearer token on the host using your
+   approved AWS tooling (AWS documents `aws-bedrock-token-generator` for temporary
+   tokens). Supply it as `TESTBED_AWS_BEARER_TOKEN_BEDROCK` in the launcher's private
+   env file. Do not copy the whole AWS credential directory or
+   refresh tokens into a container, run record or source bundle. Select a run
+   duration within the token's validity; Dungeness does not renew it during a run.
+4. Prepare the harness with the selected route/model and an explicit local
+   budget. Its client uses the assigned gateway URL and `testbed` placeholder.
+   A live connection test or local run may incur AWS charges: obtain the user's
+   agreement before either. Setup does not launch or submit a run automatically.
+
+For example, select Opus 5.5 through the US inference profile:
+
+```yaml
+model_access:
+  models:
+    - provider: amazon-bedrock-claude
+      upstream_id: anthropic/claude-opus-5.5
+      request_model: us.anthropic.claude-opus-5-5
+      api: anthropic-messages
+      name_format: request
+```
+
+For Astra, replace that model entry with:
+
+```yaml
+provider: amazon-bedrock-runtime
+upstream_id: openai/gpt-6-astra
+request_model: us.openai.gpt-6-astra
+api: openai-responses
+name_format: request
+```
+
+Use a Responses client with `store: false` and explicit conversation history.
+This route exposes only Responses inference, not provider-hosted tools,
+background execution, stored-response retrieval or `/models` discovery. See
+[AWS's Responses API](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-responses-api.html).
+
+Supported model/profile spellings and comparison rates are in the installed
+[pricing schedule](../services/gateway/pricing.yaml). Listed spellings do not
+guarantee availability in your AWS account or region. Comparison credits are not
+AWS invoice prices. The harness uses the matching Messages or Responses client
+with its assigned gateway URL, not an AWS client signing InvokeModel/Converse requests.
+
+For failures, distinguish missing runtime support, AWS authentication/permission
+errors, model/region availability and gateway errors. Retain the safe error code
+and request ID; follow [gateway recovery](command-harness.md#required-request-error-handling).
+Do not request credentials or login-file contents in a diagnostic report.
+
+Local execution and OpenRSI remote evidence eligibility are separate. An installed
+local route does not approve an equivalent remote model or authorize funding.
+Consult the selected platform's current policy before promising remote submission.
+
 ## Discovering credential inputs
 
 Run from a trusted, pinned Dungeness checkout:
@@ -219,6 +313,18 @@ The gateway appends an allowed API operation to this fixed URL and rejects
 conflicting environment overrides. A harness cannot choose the upstream endpoint.
 
 ## Adding an access route
+
+The optional `error_contract` selects `anthropic`, `openai`, or `legacy` (the
+default) independently of the route name and `usage_parser`. It opts a trusted
+route into a tested rejection format; it is not inferred from a model name or
+successful response. Existing configurations without this field retain legacy
+behavior. No request or harness can choose the contract.
+
+Recognized complete JSON rejections can settle zero usage and allow caller
+recovery. Unknown fields, ambiguous errors, incomplete streams and successful
+responses without usage are not assumed free. A 429 alone does not authorize a
+retry; obey the returned recovery fields. This setting does not override
+provider-specific invoice accounting, including OpenRouter charge lookups.
 
 Routes belong in the trusted registry, not the run specification.
 `authentication_method` is the route's public label (`bearer` or `api-key`).

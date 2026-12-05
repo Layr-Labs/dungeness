@@ -44,7 +44,7 @@ The SHA-256 pins cover every byte of both files. Any edit gives `DRIFT` and exit
 | Covered file | Reviewed SHA-256 |
 | --- | --- |
 | `gateway_usage.py` | `45d52015821d3da3d162a1c078d2b7362a5b82198364deb0092d14edeabce6d5` |
-| `gateway_runtime.py` | `b711c8b373ca000ae7d39e0d845ce15d5482c61930918ab16ce9fc886588d7bf` |
+| `gateway_runtime.py` | `f2ee158aa10cada87b4972f3eb2013411d870ac2733ea8fac089724b6b66b8eb` |
 
 The syntax-tree checks cover only the shapes below, ignoring comments and docstrings. They set the three code facts that TLC runs with.
 
@@ -57,15 +57,15 @@ The syntax-tree checks do not follow calls into other functions, and they do not
 
 | File and source | Model action or observed fact |
 | --- | --- |
-| `gateway_runtime.py:171–175`, `Gateway.__init__` | `Restart` constructs a `UsageLedger` with the run ID and usage directory from the environment. |
+| `gateway_runtime.py:188–192`, `Gateway.__init__` | `Restart` constructs a `UsageLedger` with the run ID and usage directory from the environment. |
 | `gateway_usage.py:336–373`, `UsageLedger.__init__` | `ReloadsLedger=TRUE`. The constructor sets empty defaults, calls `_reload` on line 368, and only then writes the event token and `summary.json`. |
 | `gateway_usage.py:375–546`, `_reload`, `_load_summary`, `_load_events` | `RecoveredLedger`. `_load_summary` restores counts, exact spend, exact reservations, and the latch from `summary.json`. It refuses `NaN` and `Infinity` everywhere in the summary except `evaluation.best_score`, which reloads as no score, and it reloads a negative `evaluation.submissions_limit` as no limit. `_load_events` reads every line of `events.jsonl` under an exclusive lock, applies each event ID's evaluation state once, latches when an accounting event has no budget cost or no usage receipt, and restores a missing final newline on line 527, after every record and total has passed and only on the file it read. `_reload` latches on line 401 when a reservation was restored and takes the larger of the summary and event totals on lines 403–407. Damaged records or another run's records raise `ValueError`. |
 | `gateway_usage.py:548–593`, snapshot and summary methods | `Snapshot`. `_write_summary_locked` saves the request count, the unrounded spend under `exact_usd`, and each active reservation's USD and token hold under `reservations`, in the same atomic replace as the usage snapshot. |
-| `gateway_runtime.py:256–268`, `Gateway.admit_model` | Allowlisted traffic uses `UsageLedger.admit_model`. Bounded sizing and admission share its lock. |
+| `gateway_runtime.py:273–285`, `Gateway.admit_model` | Allowlisted traffic uses `UsageLedger.admit_model`. Bounded sizing and admission share its lock. |
 | `gateway_usage.py:749–837`, `reserve`, `available_model_usd`, `admit_model` | `Admit`. `AdmissionChecksIncomplete=TRUE` and `ReserveChecksIncomplete=TRUE` on lines 788 and 760. `reserve` enforces the run-wide request limit. Admission subtracts the greater of normalized and budget spend plus all active USD reservations, then saves the request count and the hold in one summary write. If that write fails, it drops both. |
-| `gateway_usage.py:869–895` and `gateway_runtime.py:385–391` | `WriteUsage` calls `add_model_usage` to add a debit and replace the summary. Missing budget cost sets the latch at this step. |
-| `gateway_usage.py:60–75, 97–111, 663–704, 897–913` and `gateway_runtime.py:463–489` | `AppendAccounting` calls `record` to append `model.accounting` with `budget_usd` and `accounting_method` fields to `events.jsonl` after the summary write. The modeled path does not use `usage.json`. |
-| `gateway_usage.py:839–845` and `gateway_runtime.py:514` | `ReleaseReservation` calls `finish_model` to release the hold. A missing usage receipt sets the latch here. |
+| `gateway_usage.py:869–895` and `gateway_runtime.py:402–408` | `WriteUsage` calls `add_model_usage` to add a debit and replace the summary. Missing budget cost sets the latch at this step. |
+| `gateway_usage.py:60–75, 97–111, 663–704, 897–913` and `gateway_runtime.py:480–506` | `AppendAccounting` calls `record` to append `model.accounting` with `budget_usd` and `accounting_method` fields to `events.jsonl` after the summary write. The modeled path does not use `usage.json`. |
+| `gateway_usage.py:839–845` and `gateway_runtime.py:531` | `ReleaseReservation` calls `finish_model` to release the hold. A missing usage receipt sets the latch here. |
 
 ## Cases the model checks
 
