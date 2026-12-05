@@ -19,6 +19,7 @@ from gateway_request_policy import validate_model_request
 
 
 MODELS = {
+    "typesafe": "jev-1.14.0",
     "amazon-bedrock-runtime": "us.openai.gpt-6-astra",
     "amazon-bedrock-claude": "us.anthropic.claude-opus-5-5",
     "xai": "grok-4.7",
@@ -42,6 +43,9 @@ def route(provider, operation):
 
 
 def request_body(provider, operation):
+    if operation == "systemone":
+        return {"model": MODELS[provider], "state": "solve locally",
+                "questions": {"q": {"type": "noul", "instructions": "Is this promising?"}}}
     if operation in {"generateContent", "streamGenerateContent"}:
         return {"contents": [{"role": "user", "parts": [{"text": "solve locally"}]}]}
     payload = {"model": MODELS[provider]}
@@ -73,6 +77,7 @@ async def harness(*, declared=True, web=False):
         "GEMINI_API_KEY": "unused-google-key",
         "AWS_BEARER_TOKEN_BEDROCK": "unused-bedrock-token",
         "XAI_API_KEY": "unused-xai-key",
+        "TYPESAFE_API_KEY": "unused-typesafe-key",
         "VERTEX_ACCESS_TOKEN": "unused-google-token",
         "VERTEX_ACCESS_TOKEN_EXPIRES_AT": "2099-01-01T00:00:00Z",
         "VERTEX_PROJECT_ID": "synthetic-project",

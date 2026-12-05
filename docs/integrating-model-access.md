@@ -87,6 +87,86 @@ Reference prices measure comparison cost, not subscription billing or account
 entitlement. Adding a model requires qualifying the caller's catalog and packaged
 runtime together; a selector change alone is insufficient.
 
+### Jev with ChatGPT subscription access
+
+A local command harness can use Jev for structured decisions and a ChatGPT model
+for coding in the same run. Declare both routes:
+
+```yaml
+model_access:
+  models:
+    - provider: openai-chatgpt
+      upstream_id: openai/gpt-6-astra
+      request_model: gpt-6-astra
+      api: openai-responses
+      name_format: request
+    - provider: typesafe
+      upstream_id: typesafe/jev-1.14.0
+      request_model: jev-1.14.0
+      api: typesafe-systemone
+      name_format: request
+  bounded_requests: true
+  max_parallel_requests: 4
+```
+
+The trusted launcher supplies `DUNGENESS_CODEX_AUTH_FILE` for ChatGPT and
+`TESTBED_TYPESAFE_API_KEY` through its private env file for Jev. They remain in
+the gateway. A ChatGPT subscription does not cover TypeSafe charges; both routes
+share the run's normalized comparison budget, and ChatGPT usage is not reported
+as a cash API bill.
+
+The harness owns the choice of model. Stock coding agents do not automatically
+use Jev when a second model is declared. Read the assigned models from
+`DUNGENESS_TASK` and send Jev requests to its `base_url + "/systemone"`:
+
+```python
+import json, os, urllib.request
+
+task = json.load(open(os.environ["DUNGENESS_TASK"]))
+jev = next(model for model in task["models"] if model["api"] == "typesafe-systemone")
+body = {"model": jev["request_model"], "state": "Candidate result: 42",
+        "questions": {"promising": {"type": "noul",
+                                    "instructions": "Does the candidate match forty-two?"}}}
+request = urllib.request.Request(
+    jev["base_url"] + "/systemone", data=json.dumps(body).encode(),
+    headers={"Content-Type": "application/json", "Authorization": "Bearer testbed"})
+with urllib.request.urlopen(request, timeout=60) as response:
+    answers = json.load(response)["answers"]
+```
+
+Use the other task entry's Responses URL for coding calls. Production harnesses
+must also implement the [gateway recovery contract](command-harness.md#required-request-error-handling).
+Jev's answer is research feedback, not the problem's trusted evaluator result.
+
+This route forwards native text/JSON `state` and Choice, Score and Noul
+questions. It pins `jev-1.14.0`; mutable aliases, images/Box, experimental long
+context, streaming and hosted tools are unavailable. The ordinary gateway
+8 MiB request and response/deadline limits still apply.
+
+TypeSafe reports billable input tokens and free output tokens. The reference
+price is $0.042 per million input tokens, checked 2026-12-04 against
+[pricing](https://typesafe.ai/pricing) and the
+[System One API](https://docs.typesafe.ai/api/system-one).
+Output tokens remain in usage records. Because this API has no output-token
+limit, bounded admission reserves the remaining run allowance exclusively
+until the receipt settles. Other calls wait/retry during that request; no
+unsupported `max_tokens` field is inserted. As with other exclusive requests,
+this is an admission rule, not an upstream cash cap.
+
+The explicit TypeSafe error contract recognizes complete JSON rate-limit (429)
+and overload (529) rejections with a supported `message`, `error`, or `detail`
+message envelope. These settle at zero usage and return `run_action: continue`,
+`retryable: true`, and a bounded numeric `Retry-After` when provided. The harness
+must retry with backoff within its deadline; the gateway never retries for it.
+This follows TypeSafe's [documented rejection statuses](https://docs.typesafe.ai/api/errors).
+Already reported usage is always charged. Successful responses without usage,
+malformed receipts, interrupted responses and unrecognized errors still stop
+further calls on both routes as incomplete accounting.
+Offline tests exercise native requests,
+credential separation, mixed-route accounting, rejection and budget contention.
+Live TypeSafe/ChatGPT account access and consuming platforms' pinned runtime
+upgrades require separate qualification.
+
 ### Grok API access
 
 Select the official xAI API route and Grok 4.7:

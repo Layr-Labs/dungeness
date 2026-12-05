@@ -110,19 +110,23 @@ def pre_generation_rejection(
     HTTP status alone never proves that generation or a charge did not occur.
     """
     mime = content_type.partition(";")[0].strip().lower()
-    if http_status not in (400, 429) or mime != "application/json":
+    contract = MODEL_PROVIDERS.get(provider, {}).get("error_contract", "legacy")
+    statuses = (429, 529) if contract == "typesafe" else (400, 429)
+    if http_status not in statuses or mime != "application/json":
         return None
     try:
         document = json.loads(body)
     except (ValueError, UnicodeError):
         return None
+    if contract == "typesafe":
+        from gateway_typesafe import pre_generation_rejection as typesafe_rejection
+        return typesafe_rejection(document, http_status)
     if not isinstance(document, dict) or not isinstance(document.get("error"), dict):
         return None
     error = document["error"]
     # Retain the existing explicit input-validation rejection contract.
     if http_status == 400 and set(document) == {"error"} and error.get("type") == "invalid_request_error":
         return "provider_invalid_request"
-    contract = MODEL_PROVIDERS.get(provider, {}).get("error_contract", "legacy")
     if contract == "openai":
         if (set(document) != {"error"}
                 or set(error) - {"type", "message", "param", "code"}
@@ -378,7 +382,7 @@ class Gateway:
                 request_usd(usage, request_pricing)
                 if request_pricing is not None
                 else 0,
-                6,
+                9 if cfg["usage_parser"] == "typesafe" else 6,
             )
             pricing_tier = (
                 request_pricing_rates(usage, request_pricing)[1]

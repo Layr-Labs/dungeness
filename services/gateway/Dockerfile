@@ -12,6 +12,7 @@ COPY gateway.py /app/gateway.py
 COPY gateway_errors.py /app/gateway_errors.py
 COPY gateway_models.py /app/gateway_models.py
 COPY gateway_google.py /app/gateway_google.py
+COPY gateway_typesafe.py /app/gateway_typesafe.py
 COPY model_access.py /app/model_access.py
 COPY access_config.py access_selection.py *.json /app/
 COPY gateway_auth.py /app/gateway_auth.py

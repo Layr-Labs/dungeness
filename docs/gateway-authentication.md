@@ -27,12 +27,15 @@ Existing IDs and public interfaces remain unchanged.
 | Gemini API — API key | `google` | Gemini API key |
 | Vertex AI — Cloud OAuth | `google-vertex` | Cloud access token, actual expiry and project ID |
 | xAI API — API key | `xai` | xAI API key |
+| TypeSafe Jev — API key | `typesafe` | TypeSafe API key |
 
 These names describe access mechanisms. Account entitlement and upstream billing
 still determine which models and balances are available.
 See [Google route setup](integrating-model-access.md#installed-google-routes)
 for the private input names and supported models.
 See [Grok API setup](integrating-model-access.md#grok-api-access) for `xai`.
+See [Jev with ChatGPT](integrating-model-access.md#jev-with-chatgpt-subscription-access)
+for the mixed-model configuration and TypeSafe private input.
 See [Bedrock setup](integrating-model-access.md#local-aws-bedrock-setup)
 for the native Messages/Responses routes and private credential input.
 

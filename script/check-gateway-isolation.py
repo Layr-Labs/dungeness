@@ -22,13 +22,14 @@ ID_TOKEN = 'synthetic-isolation-id-token-0123456789'
 ACCOUNT = 'synthetic-isolation-account-id-0123456789'
 SECRETS = {name: 'synthetic-' + name.lower() + '-0123456789' for name in (
     'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'XAI_API_KEY',
-    'CLAUDE_ACCESS_TOKEN', 'GEMINI_API_KEY', 'VERTEX_ACCESS_TOKEN',
+    'CLAUDE_ACCESS_TOKEN', 'GEMINI_API_KEY', 'VERTEX_ACCESS_TOKEN', 'TYPESAFE_API_KEY',
 )}
 MODELS = {
     'openai-chatgpt': 'gpt-6-astra', 'openai': 'gpt-6-astra',
     'anthropic': 'claude-opus-5', 'claude-subscription': 'claude-opus-5',
     'openrouter': 'openai/gpt-5.6-sol', 'xai': 'grok-4.7',
     'google': 'gemini-4-carbon', 'google-vertex': 'gemini-4-carbon',
+    'typesafe': 'jev-1.14.0',
 }
 ROUTE_AUTH = {
     'openai-chatgpt': ('authorization', 'Bearer ', SECRET),
@@ -39,6 +40,7 @@ ROUTE_AUTH = {
     'xai': ('authorization', 'Bearer ', SECRETS['XAI_API_KEY']),
     'google': ('x-goog-api-key', '', SECRETS['GEMINI_API_KEY']),
     'google-vertex': ('authorization', 'Bearer ', SECRETS['VERTEX_ACCESS_TOKEN']),
+    'typesafe': ('authorization', 'Bearer ', SECRETS['TYPESAFE_API_KEY']),
 }
 
 
@@ -113,7 +115,12 @@ class Handler(BaseHTTPRequestHandler):
    self.end_headers(); self.wfile.write(content)
    return
   echo=SECRET+' '+ID_TOKEN+' '+ACCOUNT if access==SECRET else access
-  if access == SECRETS['OPENROUTER_API_KEY']:
+  if access == SECRETS['TYPESAFE_API_KEY']:
+   assert self.path.endswith('/systemone')
+   assert set(request)=={'model','state','questions'}
+   reply={'model':request['model'],'answers':{'q':{'type':'noul','noul':0.99}},
+          'usage':{'input_tokens':120,'output_tokens':12},'diagnostic':echo}
+  elif access == SECRETS['OPENROUTER_API_KEY']:
    reply={'id':'gen-fixture','choices':[{'message':{'role':'assistant','content':echo}}],
           'usage':{'prompt_tokens':100,'completion_tokens':10,'cost':0.0001}}
   elif 'generateContent' in self.path:
@@ -198,11 +205,24 @@ for route in ('google','google-vertex'):
  try: body=urllib.request.urlopen(r).read().decode()
  except urllib.error.HTTPError as error: raise AssertionError(route+': '+error.read().decode()) from error
  assert body.count('[REDACTED]')==1,body
+request=urllib.request.Request('http://localhost:8080/model/typesafe/v1/systemone',
+ data=json.dumps({'model':'jev-1.14.0','state':'Candidate: 42',
+                  'questions':{'q':{'type':'noul','instructions':'Is the answer forty-two?'}}}).encode(),
+ headers={'Content-Type':'application/json','Authorization':'Bearer testbed'})
+with urllib.request.urlopen(request) as response:
+ body=response.read().decode()
+assert body.count('[REDACTED]')==1,body
+assert json.loads(body)['answers']['q']['noul']==0.99
 from pathlib import Path
 summary=Path('/var/lib/testbed/usage/summary.json')
 usage=json.loads(summary.read_text())['usage']
-assert usage['model_accounting_state']=='settled' and usage['model_requests']==8
+assert usage['model_accounting_state']=='settled' and usage['model_requests']==9
 assert usage['normalized_usd']>0
+events=[json.loads(line) for line in Path('/var/lib/testbed/usage/events.jsonl').read_text().splitlines()]
+jev=[event['data'] for event in events if event['kind']=='model.accounting'
+     and event['data']['provider']=='typesafe']
+assert len(jev)==1 and abs(jev[0]['normalized_usd']-0.00000504)<1e-12
+assert jev[0]['output_tokens']==12 and jev[0]['billed_usd'] is None
 assert urllib.request.urlopen('http://localhost:8080/task/files/fixture.bin').read()==b'x'*(2*1024*1024)
 for route in ('search','fetch'):
  r=urllib.request.Request('http://localhost:8080/web/'+route,data=b'{}',headers={'Content-Type':'application/json'})
@@ -218,13 +238,13 @@ body=urllib.request.urlopen(r).read()
 assert b'partial' in body and b'response.completed' not in body
 usage=json.loads(summary.read_text())['usage']
 assert usage['model_accounting_state']=='incomplete', 'VERIFY: cut stream left accounting unsettled'
-assert usage['model_requests']==9
+assert usage['model_requests']==10
 try:
  with urllib.request.urlopen(r): pass
 except urllib.error.HTTPError as error:
  assert json.loads(error.read())['code']=='model_accounting_incomplete'
 else: raise AssertionError('VERIFY: replay after ambiguous dispatch reached inference')
-assert json.loads(summary.read_text())['usage']['model_requests']==9
+assert json.loads(summary.read_text())['usage']['model_requests']==10
 print('Inference, accounting and a resource download that spills to temporary disk work; credentials redacted.')
 '''
             for attempt in range(60):
@@ -275,7 +295,7 @@ print('Untrusted UID cannot read event token, ledger, summary or provider creden
                     for value in (SECRET,ID_TOKEN,ACCOUNT,*SECRETS.values()): assert value.encode() not in raw
             logs=run('logs',names[1],capture_output=True)
             for value in (SECRET,ID_TOKEN,ACCOUNT,*SECRETS.values()): assert value not in logs.stdout+logs.stderr
-            print('PASS: Eight synthetic routes and interrupted-stream accounting; private credentials absent from Docker environment, logs and accounting.')
+            print('PASS: Nine synthetic routes, including Jev with ChatGPT, and interrupted-stream accounting; private credentials absent from Docker environment, logs and accounting.')
         finally:
             cleanup = [('rm', '-f', name) for name in names]
             cleanup.append(('network', 'rm', tag))

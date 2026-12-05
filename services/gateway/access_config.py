@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 CONFIG_PATH = Path(__file__).with_name("model-access.json")
 OPERATIONS = {
     "responses", "responses/compact", "chat/completions", "completions",
-    "embeddings", "models", "messages", "messages/count_tokens", "generateContent", "streamGenerateContent",
+    "embeddings", "models", "messages", "messages/count_tokens", "generateContent", "streamGenerateContent", "systemone",
 }
 TRANSPORT_HEADERS = {
     "host", "content-type", "content-length", "transfer-encoding", "connection",
@@ -91,7 +91,7 @@ def validate_access_routes(entries):
                  and not set(config) - required - {"gateway_route", "models", "model_header", "transport", "project_header", "authentication_method", "error_contract"})
         if "authentication_method" in config:
             _require(_matches(r"[a-z][a-z0-9-]{0,47}", config["authentication_method"]))
-        _require(config.get("error_contract", "legacy") in ("legacy", "anthropic", "openai"))
+        _require(config.get("error_contract", "legacy") in ("legacy", "anthropic", "openai", "typesafe"))
         url = config["upstream_default"]
         _require(_text(url) and bool(url) and " " not in url and "\\" not in url)
         parsed = urlsplit(url)
@@ -103,7 +103,7 @@ def validate_access_routes(entries):
                  and all(isinstance(item, str) and item in OPERATIONS for item in operations))
         _require(len(set(operations)) == len(operations))
         _require(config["auth"] == "gateway_secret" and type(config["billed"]) is bool)
-        _require(config["usage_parser"] in ("openai", "anthropic", "google"))
+        _require(config["usage_parser"] in ("openai", "anthropic", "google", "typesafe"))
         transport = config.get("transport", "passthrough")
         _require(transport in ("passthrough", "google-generate-content"))
         if transport != "passthrough":

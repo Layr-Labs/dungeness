@@ -108,11 +108,12 @@ class CommandHarnessTests(unittest.TestCase):
         environment, scrubbed = cli.harbor_launch_environment({
             "PATH": "/usr/bin", "ANTHROPIC_API_KEY": "synthetic-secret",
             "AWS_BEARER_TOKEN_BEDROCK": "synthetic-secret", "CLAUDE_CODE_USE_BEDROCK": "1",
+            "TYPESAFE_API_KEY": "synthetic-secret",
             "TESTBED_OPENAI_API_KEY": "gateway-only",
         }, {})
         self.assertEqual(environment, {"PATH": "/usr/bin", "TESTBED_OPENAI_API_KEY": "gateway-only"})
         self.assertEqual(set(scrubbed), {"ANTHROPIC_API_KEY", "AWS_BEARER_TOKEN_BEDROCK",
-                                        "CLAUDE_CODE_USE_BEDROCK"})
+                                        "CLAUDE_CODE_USE_BEDROCK", "TYPESAFE_API_KEY"})
 
     def test_configured_account_metadata_is_exposed_only_to_authorized_gateway(self):
         profile = {**CONFIGURED_FIXTURES["example-api"],

@@ -136,6 +136,7 @@ class ModuleLayoutTests(unittest.TestCase):
             "gateway.py",
             "gateway_errors.py",
             "gateway_models.py",
+            "gateway_typesafe.py",
             "model_access.py",
             "gateway_auth.py",
             "gateway_request_policy.py",
