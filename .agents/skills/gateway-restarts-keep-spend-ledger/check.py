@@ -16,7 +16,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 SPEC = HERE / "GatewayRestartsKeepSpendLedger.tla"
-SYNC = "4588e59cdbb975361eee13767eecdcfeab1450f3"
+SYNC = "9f770c78836971e5967a0a92dfc94fad2dc3812e"
 COVERED_FILES = ["services/gateway/gateway_usage.py", "services/gateway/gateway_runtime.py"]
 TLA2TOOLS_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 REPLAY_ASSERTION_FAILED = 10

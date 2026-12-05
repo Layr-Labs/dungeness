@@ -71,7 +71,7 @@ Admit ==
     /\ admittedAfterIncomplete' = (admittedAfterIncomplete \/ IncompleteIn(Ids))
     /\ UNCHANGED <<released, events, restartAt>>
 
-\* gateway_runtime.py:386,463,514 writes the summary before appending model.accounting
+\* gateway_runtime.py:403,480,531 writes the summary before appending model.accounting
 \* and before finish_model releases the reservation. There is no await between
 \* those writes, so only replacement can interrupt the sequence.
 CanFinalize(r) == r \in Current \cap Outstanding
@@ -106,7 +106,7 @@ ReleaseReservation ==
         /\ summary' = Snapshot(ledger')
         /\ UNCHANGED <<requests, events, restartAt, admittedAfterIncomplete>>
 
-\* gateway_runtime.py:171-175 constructs a fresh UsageLedger on the same directory.
+\* gateway_runtime.py:188-192 constructs a fresh UsageLedger on the same directory.
 \* The fix assumes durable recovery of the whole tuple before rewriting summary.
 \* Old work cannot finalize in the replacement. Recovered holds stay reserved.
 Restart ==

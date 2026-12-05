@@ -37,17 +37,17 @@ Run `--prove --out DIR`, then use /statechart on the copied spec with each gener
 
 ## Code the check reads
 
-Sync commit `4588e59cdbb975361eee13767eecdcfeab1450f3`. Both covered files are under `services/gateway/`.
+Sync commit `9f770c78836971e5967a0a92dfc94fad2dc3812e`. Both covered files are under `services/gateway/`.
 
 | File and source | Model action or observed fact |
 | --- | --- |
-| `gateway_runtime.py:171–175`, `Gateway.__init__` | Constructs a new `UsageLedger` with the run ID and usage directory from the environment. |
+| `gateway_runtime.py:188–192`, `Gateway.__init__` | Constructs a new `UsageLedger` with the run ID and usage directory from the environment. |
 | `gateway_usage.py:262–333`, `UsageLedger.__init__`, snapshot and summary methods | `ReloadsLedger=FALSE`. The constructor zeros normalized spend, budget spend, and the request count, clears both reservation maps and the latch, and replaces `summary.json`. |
-| `gateway_runtime.py:256–268`, `Gateway.admit_model` | Allowlisted traffic uses `UsageLedger.admit_model`. Bounded sizing and admission share its lock. |
+| `gateway_runtime.py:273–285`, `Gateway.admit_model` | Allowlisted traffic uses `UsageLedger.admit_model`. Bounded sizing and admission share its lock. |
 | `gateway_usage.py:496–568`, `reserve`, `available_model_usd`, `admit_model` | `AdmissionChecksIncomplete=TRUE` and `ReserveChecksIncomplete=TRUE`. Admission subtracts the greater of normalized and budget spend plus all active USD reservations. |
-| `gateway_usage.py:600–626` and `gateway_runtime.py:385–391` | `WriteUsage` calls `add_model_usage` to add a debit and replace the summary. Missing budget cost sets the latch at this step. |
-| `gateway_usage.py:54–86, 410–452, 628–644` and `gateway_runtime.py:463–489` | `AppendAccounting` calls `record` to append `model.accounting` with a `budget_usd` field to `events.jsonl` after the summary write. The modeled path does not use `usage.json`. |
-| `gateway_usage.py:570–576` and `gateway_runtime.py:514` | `ReleaseReservation` calls `finish_model` to release the hold. A missing usage receipt can first set the latch here. |
+| `gateway_usage.py:600–626` and `gateway_runtime.py:402–408` | `WriteUsage` calls `add_model_usage` to add a debit and replace the summary. Missing budget cost sets the latch at this step. |
+| `gateway_usage.py:54–86, 410–452, 628–644` and `gateway_runtime.py:480–506` | `AppendAccounting` calls `record` to append `model.accounting` with a `budget_usd` field to `events.jsonl` after the summary write. The modeled path does not use `usage.json`. |
+| `gateway_usage.py:570–576` and `gateway_runtime.py:531` | `ReleaseReservation` calls `finish_model` to release the hold. A missing usage receipt can first set the latch here. |
 
 The checker compares covered definitions to their pinned ASTs, ignoring comments and docstrings. It accepts both latch checks in place or their exact deletion for the scratch mutation. Removing only one gives `OUT OF SYNC`, even with `--allow-drift`. Both must be removed to seed an admission failure because `admit_model` calls `reserve`.
 
