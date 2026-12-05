@@ -105,9 +105,9 @@ def pre_generation_rejection(
 ) -> str | None:
     """Recognize complete no-generation errors, not arbitrary missing receipts.
 
-    Anthropic's Messages envelope is shared by API and subscription auth. Other
-    routes (especially OpenRouter billing) need their own evidence; HTTP status
-    alone never proves that generation or a charge did not occur.
+    The trusted route selects a validated error contract, independently of its
+    name and success-usage parser. Unknown/ambiguous errors remain unaccounted;
+    HTTP status alone never proves that generation or a charge did not occur.
     """
     mime = content_type.partition(";")[0].strip().lower()
     if http_status not in (400, 429) or mime != "application/json":
@@ -122,7 +122,24 @@ def pre_generation_rejection(
     # Retain the existing explicit input-validation rejection contract.
     if http_status == 400 and set(document) == {"error"} and error.get("type") == "invalid_request_error":
         return "provider_invalid_request"
-    if provider not in ("anthropic", "claude-subscription"):
+    contract = MODEL_PROVIDERS.get(provider, {}).get("error_contract", "legacy")
+    if contract == "openai":
+        if (set(document) != {"error"}
+                or set(error) - {"type", "message", "param", "code"}
+                or not isinstance(error.get("message"), str)
+                or any(error.get(key) is not None and not isinstance(error[key], str)
+                       for key in ("type", "param", "code"))):
+            return None
+        if http_status == 429:
+            if error.get("code") == "insufficient_quota" and error.get("type") == "insufficient_quota":
+                return "provider_usage_limit_reached"
+            if ((error.get("type") == "rate_limit_error"
+                 and error.get("code") in (None, "rate_limit_exceeded"))
+                    or (error.get("type") in ("tokens", "requests")
+                        and error.get("code") == "rate_limit_exceeded")):
+                return "provider_rate_limited"
+        return None
+    if contract != "anthropic":
         return None
     if (set(document) - {"type", "error", "request_id"}
             or document.get("type", "error") != "error"

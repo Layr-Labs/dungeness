@@ -77,10 +77,10 @@ def launch(task_path):
         remaining = max(0, float(task["remaining_seconds"]))
         environment["DUNGENESS_AGENT_DEADLINE_EPOCH"] = str(time.time() + remaining)
         environment["DUNGENESS_AGENT_TIMEOUT_SEC"] = str(int(remaining))
-    log_path = task.get("output_log")
+    log_path = Path(task["output_log"])
     process = subprocess.Popen(argv, cwd=task["workspace"], env=environment, start_new_session=True,
-                               stdout=subprocess.PIPE if log_path else None,
-                               stderr=subprocess.STDOUT if log_path else None)
+                               stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT)
     received = []
 
     def terminate(signum, _frame):
@@ -92,17 +92,7 @@ def launch(task_path):
 
     previous = {s: signal.signal(s, terminate) for s in (signal.SIGTERM, signal.SIGINT)}
     try:
-        if log_path:
-            return capture(process, Path(log_path), received)
-        while True:
-            try:
-                return process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                if received:
-                    try:
-                        return process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        return 128 + received[0]
+        return capture(process, log_path, received)
     finally:
         # Also remove background workers when the entrypoint exits normally.
         try:

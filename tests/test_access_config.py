@@ -46,6 +46,9 @@ class AccessConfigurationTests(unittest.TestCase):
             ("routes", ["account/delete"]),
             ("routes", "responses"),
             ("usage_parser", "arbitrary-python-import"),
+            ("error_contract", "arbitrary-python-import"),
+            ("error_contract", None),
+            ("error_contract", []),
             ("billed", "false"),
             ("auth", "passthrough"),
             ("gateway_route", "chatgpt"),
@@ -98,3 +101,11 @@ class AccessConfigurationTests(unittest.TestCase):
                          {**self.document, "extra": True}):
             with self.assertRaises(ValueError):
                 self.load(document)
+
+    def test_error_contract_is_explicit_and_legacy_configuration_still_loads(self):
+        for contract in ("legacy", "anthropic", "openai"):
+            self.document["access_routes"]["openai"]["error_contract"] = contract
+            routes = self.load(self.document)
+            self.assertEqual(routes["openai"]["error_contract"], contract)
+        del self.document["access_routes"]["openai"]["error_contract"]
+        self.assertNotIn("error_contract", self.load(self.document)["openai"])

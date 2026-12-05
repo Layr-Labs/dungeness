@@ -20,7 +20,7 @@ ERROR = {"type": "error", "error": {"type": "rate_limit_error", "message": "priv
 
 class RejectionContractTests(unittest.TestCase):
     def test_only_supported_complete_rejection_envelopes_settle_zero(self):
-        for provider in ("anthropic", "claude-subscription"):
+        for provider in ("anthropic", "claude-subscription", "amazon-bedrock-claude"):
             for envelope in (ERROR, {"error": ERROR["error"]}):
                 with self.subTest(provider=provider, envelope=envelope):
                     self.assertEqual(pre_generation_rejection(json.dumps(envelope).encode(),
@@ -75,7 +75,8 @@ class ProviderRejectionIntegrationTests(unittest.IsolatedAsyncioTestCase):
         }]):
             credentials = Path(tmp) / "credentials.json"
             credentials.write_text(json.dumps({"ANTHROPIC_API_KEY": "synthetic-private-token", "CLAUDE_ACCESS_TOKEN": "synthetic-private-token",
-                                              "CLAUDE_ACCESS_TOKEN_EXPIRES_AT": "2030-01-01T00:00:00Z"}))
+                                              "CLAUDE_ACCESS_TOKEN_EXPIRES_AT": "2030-01-01T00:00:00Z",
+                                              "AWS_BEARER_TOKEN_BEDROCK": "synthetic-private-token"}))
             credentials.chmod(0o600)
             runtime = Gateway()
             await runtime.client.aclose()
@@ -129,7 +130,7 @@ class ProviderRejectionIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await runtime.client.aclose()
 
     async def test_success_rate_limit_success_preserves_costs_json_and_streaming(self):
-        for provider in ("anthropic", "claude-subscription"):
+        for provider in ("anthropic", "claude-subscription", "amazon-bedrock-claude"):
             for streaming in (False, True):
                 with self.subTest(provider=provider, streaming=streaming):
                     reply, last, events, summary, calls = await self.exercise(provider, streaming=streaming)
@@ -155,52 +156,64 @@ class ProviderRejectionIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(summary["usage"]["model_accounting_state"], "settled")
 
     async def test_ambiguous_and_partial_responses_still_stop_and_preserve_prior_cost(self):
-        for options in ({"error": {"error": {"type": "api_error", "message": "unknown"}}},
-                        {"status": 500}, {"interrupted": True}, {"already_incomplete": True}):
-            with self.subTest(options=options):
-                reply, last, events, summary, calls = await self.exercise(**options)
-                diagnostic = reply.json().get("diagnostic", reply.json()["error"])
-                self.assertEqual(diagnostic["run_action"], "stop")
-                self.assertFalse(diagnostic["retryable"])
-                self.assertEqual(reply.headers["x-should-retry"], "false")
-                self.assertEqual(last.status_code, 429)
-                self.assertEqual(calls, 2)
-                self.assertEqual(summary["usage"]["model_accounting_state"], "incomplete")
-                self.assertGreaterEqual(summary["usage"]["normalized_usd"], events[0]["normalized_usd"])
+        for provider in ("claude-subscription", "amazon-bedrock-claude"):
+            with self.subTest(provider=provider):
+                for options in ({"error": {"error": {"type": "api_error", "message": "unknown"}}},
+                                {"status": 401, "error": {"type": "error", "error": {
+                                    "type": "authentication_error", "message": "expired token"}}},
+                                {"status": 500}, {"interrupted": True}, {"already_incomplete": True}):
+                    with self.subTest(options=options):
+                        reply, last, events, summary, calls = await self.exercise(provider, **options)
+                        diagnostic = reply.json().get("diagnostic", reply.json()["error"])
+                        self.assertEqual(diagnostic["run_action"], "stop")
+                        self.assertFalse(diagnostic["retryable"])
+                        self.assertEqual(reply.headers["x-should-retry"], "false")
+                        self.assertEqual(last.status_code, 429)
+                        self.assertEqual(calls, 2)
+                        self.assertEqual(summary["usage"]["model_accounting_state"], "incomplete")
+                        self.assertGreaterEqual(summary["usage"]["normalized_usd"], events[0]["normalized_usd"])
 
     async def test_explicit_provider_spend_cap_does_not_request_blind_retry(self):
-        error = {**ERROR, "error": {**ERROR["error"], "details": {"error_code": "enforced_spend_limit_reached"}}}
-        reply, last, events, summary, _ = await self.exercise(error=error)
-        self.assertEqual(reply.json()["error"]["code"], "provider_usage_limit_reached")
-        self.assertEqual(reply.json()["error"]["action"], "check_provider_limits")
-        self.assertFalse(reply.json()["error"]["retryable"])
-        self.assertEqual(events[1]["normalized_usd"], 0)
-        self.assertEqual(summary["usage"]["model_accounting_state"], "settled")
+        for provider in ("claude-subscription", "amazon-bedrock-claude"):
+            with self.subTest(provider=provider):
+                error = {**ERROR, "error": {**ERROR["error"], "details": {"error_code": "enforced_spend_limit_reached"}}}
+                reply, last, events, summary, _ = await self.exercise(provider, error=error)
+                self.assertEqual(reply.json()["error"]["code"], "provider_usage_limit_reached")
+                self.assertEqual(reply.json()["error"]["action"], "check_provider_limits")
+                self.assertFalse(reply.json()["error"]["retryable"])
+                self.assertEqual(events[1]["normalized_usd"], 0)
+                self.assertEqual(summary["usage"]["model_accounting_state"], "settled")
 
     async def test_rate_limit_with_recorded_usage_keeps_the_charge(self):
-        reply, last, events, summary, _ = await self.exercise(error={
-            **ERROR, "usage": {"input_tokens": 20, "output_tokens": 5}})
-        self.assertEqual(reply.status_code, 429)
-        self.assertEqual(last.status_code, 200)
-        self.assertEqual(events[1]["accounting_basis"], "provider_usage")
-        self.assertGreater(events[1]["normalized_usd"], 0)
-        self.assertAlmostEqual(summary["usage"]["normalized_usd"],
-                               sum(event["normalized_usd"] for event in events))
+        for provider in ("claude-subscription", "amazon-bedrock-claude"):
+            with self.subTest(provider=provider):
+                reply, last, events, summary, _ = await self.exercise(provider, error={
+                    **ERROR, "usage": {"input_tokens": 20, "output_tokens": 5}})
+                self.assertEqual(reply.status_code, 429)
+                self.assertEqual(last.status_code, 200)
+                self.assertEqual(events[1]["accounting_basis"], "provider_usage")
+                self.assertGreater(events[1]["normalized_usd"], 0)
+                self.assertAlmostEqual(summary["usage"]["normalized_usd"],
+                                       sum(event["normalized_usd"] for event in events))
 
     async def test_zero_cost_rejections_still_count_toward_request_limit(self):
-        reply, last, events, summary, calls = await self.exercise(max_requests=2)
-        self.assertEqual(reply.status_code, 429)
-        self.assertTrue(reply.json()["error"]["accounting_complete"])
-        self.assertEqual(last.status_code, 429)
-        self.assertEqual(calls, 2)
-        self.assertEqual(summary["usage"]["model_accounting_state"], "settled")
-        diagnostic = last.json().get("diagnostic", last.json()["error"])
-        self.assertEqual(diagnostic["run_action"], "stop")
+        for provider in ("claude-subscription", "amazon-bedrock-claude"):
+            with self.subTest(provider=provider):
+                reply, last, events, summary, calls = await self.exercise(provider, max_requests=2)
+                self.assertEqual(reply.status_code, 429)
+                self.assertTrue(reply.json()["error"]["accounting_complete"])
+                self.assertEqual(last.status_code, 429)
+                self.assertEqual(calls, 2)
+                self.assertEqual(summary["usage"]["model_accounting_state"], "settled")
+                diagnostic = last.json().get("diagnostic", last.json()["error"])
+                self.assertEqual(diagnostic["run_action"], "stop")
 
     async def test_anthropic_validation_error_with_request_id_is_correctable(self):
-        reply, last, events, summary, _ = await self.exercise(status=400, error={
-            **ERROR, "error": {"type": "invalid_request_error", "message": "invalid input"}})
-        self.assertEqual(reply.json()["error"]["run_action"], "continue")
-        self.assertFalse(reply.json()["error"]["retryable"])
-        self.assertEqual(last.status_code, 200)
-        self.assertEqual(events[1]["accounting_basis"], "input_rejected_before_generation")
+        for provider in ("claude-subscription", "amazon-bedrock-claude"):
+            with self.subTest(provider=provider):
+                reply, last, events, summary, _ = await self.exercise(provider, status=400, error={
+                    **ERROR, "error": {"type": "invalid_request_error", "message": "invalid input"}})
+                self.assertEqual(reply.json()["error"]["run_action"], "continue")
+                self.assertFalse(reply.json()["error"]["retryable"])
+                self.assertEqual(last.status_code, 200)
+                self.assertEqual(events[1]["accounting_basis"], "input_rejected_before_generation")
