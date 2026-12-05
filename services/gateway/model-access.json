@@ -1,7 +1,26 @@
 {
   "schema_version": 1,
   "access_routes": {
+    "amazon-bedrock-runtime": {
+      "authentication_method": "bearer",
+      "upstream_default": "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
+      "upstream_env": "AMAZON_BEDROCK_RUNTIME_UPSTREAM_BASE_URL",
+      "routes": ["responses"],
+      "auth": "gateway_secret",
+      "billed": true,
+      "passthrough": [],
+      "usage_parser": "openai",
+      "error_contract": "openai",
+      "authentication": {
+        "sources": [{
+          "headers": {
+            "authorization": {"env": "AWS_BEARER_TOKEN_BEDROCK", "prefix": "Bearer "}
+          }
+        }]
+      }
+    },
     "amazon-bedrock-claude": {
+      "error_contract": "anthropic",
       "authentication_method": "api-key",
       "upstream_default": "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1",
       "upstream_env": "BEDROCK_CLAUDE_UPSTREAM_BASE_URL",
@@ -133,6 +152,7 @@
       "usage_parser": "openai"
     },
     "anthropic": {
+      "error_contract": "anthropic",
       "authentication_method": "api-key",
       "authentication": {
         "sources": [
@@ -164,6 +184,7 @@
       "usage_parser": "anthropic"
     },
     "claude-subscription": {
+      "error_contract": "anthropic",
       "authentication_method": "bearer",
       "authentication": {
         "sources": [

@@ -37,6 +37,21 @@ class ModelAccessContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compiler.command_models({"model_access": {"models": [{**selection, **changed}]}})
 
+    def test_bedrock_responses_compiles_with_exact_model_and_private_token(self):
+        selection = {"provider": "amazon-bedrock-runtime", "upstream_id": "openai/gpt-6-astra",
+                     "request_model": "us.openai.gpt-6-astra", "api": "openai-responses", "name_format": "request"}
+        models = compiler.command_models({"model_access": {"models": [selection]}})
+        self.assertEqual(models[0]["base_url"], "http://gateway:8080/model/amazon-bedrock-runtime/v1")
+        compose = yaml.safe_load(compiler.build_compose(
+            "bedrock-responses", {}, BUDGET, command_policy={"models": models}))
+        self.assertEqual(compose["services"]["gateway"]["x-dungeness-credential-env"],
+                         {"AWS_BEARER_TOKEN_BEDROCK": "TESTBED_AWS_BEARER_TOKEN_BEDROCK"})
+        self.assertNotIn("AWS_BEARER_TOKEN_BEDROCK", json.dumps(compose["services"]["main"]))
+        for changed in ({"api": "anthropic-messages"}, {"request_model": "eu.openai.gpt-6-astra"},
+                        {"request_model": "us.openai.gpt-6-astra-latest"}):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                compiler.command_models({"model_access": {"models": [{**selection, **changed}]}})
+
     def test_existing_access_routes_keep_their_private_inputs_and_harness_urls(self):
         expected = {
             "openai": {"OPENAI_API_KEY"},

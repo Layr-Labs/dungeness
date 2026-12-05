@@ -16,7 +16,7 @@ class RuntimeContractTests(unittest.TestCase):
     def test_providers_match_gateway_and_use_only_the_selected_checkout(self):
         from dungeness.contracts import model_providers
         expected = model_providers(ROOT)
-        self.assertEqual(expected["providers"], ["amazon-bedrock-claude", "anthropic", "claude-subscription", "google", "google-vertex",
+        self.assertEqual(expected["providers"], ["amazon-bedrock-claude", "amazon-bedrock-runtime", "anthropic", "claude-subscription", "google", "google-vertex",
                                                 "openai", "openai-chatgpt", "openrouter", "xai"])
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -36,7 +36,7 @@ class RuntimeContractTests(unittest.TestCase):
                 env={"PATH": os.environ["PATH"], "PYTHONPATH": str(ROOT / "src")},
                 capture_output=True, text=True, check=True)
             self.assertEqual(json.loads(result.stdout)["providers"],
-                             ["amazon-bedrock-claude", "anthropic", "claude-subscription", "example", "google", "google-vertex",
+                             ["amazon-bedrock-claude", "amazon-bedrock-runtime", "anthropic", "claude-subscription", "example", "google", "google-vertex",
                               "openai", "openai-chatgpt", "openrouter", "xai"])
             (gateway / "providers.json").write_text('{"schema_version": 1, "providers": {"broken": {}}}')
             bad = subprocess.run([sys.executable, str(gateway / "gateway_models.py")],
@@ -50,7 +50,7 @@ class RuntimeContractTests(unittest.TestCase):
                                     capture_output=True, text=True, check=True)
             self.assertEqual(json.loads(result.stdout), {
                 "schema_version": 1, "runtime": "dungeness",
-                "providers": ["amazon-bedrock-claude", "anthropic", "claude-subscription", "google", "google-vertex",
+                "providers": ["amazon-bedrock-claude", "amazon-bedrock-runtime", "anthropic", "claude-subscription", "google", "google-vertex",
                               "openai", "openai-chatgpt", "openrouter", "xai"]})
             self.assertEqual(list(Path(temp).iterdir()), [])
 

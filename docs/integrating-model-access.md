@@ -134,8 +134,13 @@ Dungeness consumes explicitly supplied access; it does not discover AWS accounts
 choose a profile, log in, refresh tokens or change IAM permissions. A solver agent
 should ask which account/profile, region and model to use before preparing access.
 
-The `amazon-bedrock-claude` route uses native Anthropic Messages at the fixed
-`https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1` endpoint.
+Both built-in routes use fixed US East (N. Virginia) endpoints:
+
+| Route | Protocol | Endpoint |
+| --- | --- | --- |
+| `amazon-bedrock-claude` | Anthropic Messages | `https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1` |
+| `amazon-bedrock-runtime` | OpenAI Responses | `https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1` |
+
 First inspect your installed runtime, without reading credentials or making
 model calls:
 
@@ -186,11 +191,26 @@ model_access:
       name_format: request
 ```
 
+For Astra, replace that model entry with:
+
+```yaml
+provider: amazon-bedrock-runtime
+upstream_id: openai/gpt-6-astra
+request_model: us.openai.gpt-6-astra
+api: openai-responses
+name_format: request
+```
+
+Use a Responses client with `store: false` and explicit conversation history.
+This route exposes only Responses inference, not provider-hosted tools,
+background execution, stored-response retrieval or `/models` discovery. See
+[AWS's Responses API](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-responses-api.html).
+
 Supported model/profile spellings and comparison rates are in the installed
 [pricing schedule](../services/gateway/pricing.yaml). Listed spellings do not
 guarantee availability in your AWS account or region. Comparison credits are not
-AWS invoice prices. The harness uses an Anthropic Messages client with its
-assigned gateway URL, not an AWS client signing InvokeModel/Converse requests.
+AWS invoice prices. The harness uses the matching Messages or Responses client
+with its assigned gateway URL, not an AWS client signing InvokeModel/Converse requests.
 
 For failures, distinguish missing runtime support, AWS authentication/permission
 errors, model/region availability and gateway errors. Retain the safe error code
@@ -293,6 +313,18 @@ The gateway appends an allowed API operation to this fixed URL and rejects
 conflicting environment overrides. A harness cannot choose the upstream endpoint.
 
 ## Adding an access route
+
+The optional `error_contract` selects `anthropic`, `openai`, or `legacy` (the
+default) independently of the route name and `usage_parser`. It opts a trusted
+route into a tested rejection format; it is not inferred from a model name or
+successful response. Existing configurations without this field retain legacy
+behavior. No request or harness can choose the contract.
+
+Recognized complete JSON rejections can settle zero usage and allow caller
+recovery. Unknown fields, ambiguous errors, incomplete streams and successful
+responses without usage are not assumed free. A 429 alone does not authorize a
+retry; obey the returned recovery fields. This setting does not override
+provider-specific invoice accounting, including OpenRouter charge lookups.
 
 Routes belong in the trusted registry, not the run specification.
 `authentication_method` is the route's public label (`bearer` or `api-key`).

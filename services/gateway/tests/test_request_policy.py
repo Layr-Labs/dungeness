@@ -19,6 +19,7 @@ from gateway_request_policy import validate_model_request
 
 
 MODELS = {
+    "amazon-bedrock-runtime": "us.openai.gpt-6-astra",
     "amazon-bedrock-claude": "us.anthropic.claude-opus-5-5",
     "xai": "grok-4.7",
     "openai": "gpt-5.6-sol",
