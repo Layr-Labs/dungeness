@@ -453,6 +453,10 @@ def text_or_tokens(value: Any) -> None:
 
 def validate_model_request(provider: str, operation: str, payload: Any) -> None:
     """All model routes call this before accounting, translation or forwarding."""
+    if operation == "systemone":
+        from gateway_typesafe import validate_request
+        validate_request(payload)
+        return
     if operation in {"generateContent", "streamGenerateContent"}:
         from gateway_google import validate_request
         stack = [(payload, 0)]
@@ -590,6 +594,8 @@ def validate_model_transport(operation: str, method: str, query: list[tuple[str,
 
 
 def validate_model_headers(headers: Any) -> None:
+    if any(name in headers for name in ("typesafe-danger-zone-images", "typesafe-danger-zone-long-context")):
+        raise ValueError("TypeSafe experimental images and long context are not supported")
     for name, supported in SUPPORTED_BETAS.items():
         for value in headers.getlist(name):
             if any(part.strip() not in supported for part in value.split(",")):

@@ -19,7 +19,7 @@ LITELLM_VERSION = "1.88.6"
 
 # Preserve the existing control-plane credential filtering policy. Credential
 # selection and model request authentication belong to the gateway, not Harbor.
-HOST_ENV_SCRUB_PREFIXES = ("ANTHROPIC_", "CLAUDE_", "CLAUDECODE", "AWS_")
+HOST_ENV_SCRUB_PREFIXES = ("ANTHROPIC_", "CLAUDE_", "CLAUDECODE", "AWS_", "TYPESAFE_")
 HOST_ENV_SCRUB_KEYS = frozenset({"MAX_THINKING_TOKENS", "DISABLE_PROMPT_CACHING"})
 
 

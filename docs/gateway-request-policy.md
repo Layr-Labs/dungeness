@@ -1,5 +1,11 @@
 # Gateway request policy
 
+TypeSafe `systemone` uses the native text/JSON
+[Jev contract](integrating-model-access.md#jev-with-chatgpt-subscription-access).
+It accepts structured questions, not chat history, and uses exclusive admission
+because its API has no output-token limit. The generation controls below apply
+to the corresponding chat/generation APIs.
+
 ## Offline checks and output limits
 
 When `model_access.bounded_requests` is enabled, its default maximum is **65,536
@@ -314,8 +320,9 @@ on the harness's behalf.
 For native Anthropic API and Claude subscription routes, a complete JSON
 `rate_limit_error` rejection before generation settles at zero tokens/credits;
 it does not make earlier accounting incomplete. HTTP 429 alone is insufficient:
-unknown error bodies, interrupted responses and other providers still need
-accounting evidence. A valid numeric provider `Retry-After` (up to seven days)
+unknown error bodies, interrupted responses and providers without an explicit
+rejection contract still need accounting evidence. A valid numeric provider
+`Retry-After` (up to seven days)
 is forwarded without shortening it. Honor that cooldown within the run deadline.
 An explicit provider `enforced_spend_limit_reached` returns
 `provider_usage_limit_reached`, `retryable: false`, and `check_provider_limits`;
@@ -323,6 +330,9 @@ waiting a few seconds will not restore that provider allowance. Failed attempts
 still count toward the request limit. Already reported usage is always retained.
 See [Anthropic errors](https://platform.claude.com/docs/en/api/errors) and
 [rate limits](https://platform.claude.com/docs/en/api/rate-limits).
+
+The TypeSafe route also recognizes complete 429/529 message rejections through
+its explicit contract; see [Jev recovery](integrating-model-access.md#jev-with-chatgpt-subscription-access).
 
 Current model input is text and supported local-tool history only. **Image,
 audio and document input blocks are unsupported**, including locally rendered

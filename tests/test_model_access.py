@@ -17,6 +17,24 @@ BUDGET = {"model": {"requests": 10, "total_tokens": 10000}}
 
 
 class ModelAccessContractTests(unittest.TestCase):
+    def test_jev_and_chatgpt_compile_together_with_separate_private_credentials(self):
+        jev = {"provider": "typesafe", "upstream_id": "typesafe/jev-1.14.0",
+               "request_model": "jev-1.14.0", "api": "typesafe-systemone", "name_format": "request"}
+        models = compiler.command_models({"model_access": {"models": [MODEL, jev]}})
+        self.assertEqual(models[1]["base_url"], "http://gateway:8080/model/typesafe/v1")
+        compose = yaml.safe_load(compiler.build_compose(
+            "jev-chatgpt", {}, BUDGET, command_policy={"models": models}))
+        gateway = compose["services"]["gateway"]
+        self.assertEqual(gateway["x-dungeness-credential-env"],
+                         {"TYPESAFE_API_KEY": "TESTBED_TYPESAFE_API_KEY"})
+        self.assertEqual(json.loads(gateway["environment"]["DUNGENESS_ALLOWED_MODELS"]),
+                         [["openai-chatgpt", MODEL["request_model"]], ["typesafe", "jev-1.14.0"]])
+        self.assertEqual(sum("DUNGENESS_CODEX_AUTH_FILE" in str(mount) for mount in gateway["volumes"]), 1)
+        self.assertNotIn("TYPESAFE_API_KEY", json.dumps(compose["services"]["main"]))
+        for changed in ({"api": "openai-responses"}, {"request_model": "jev-latest"}):
+            with self.assertRaises(ValueError):
+                compiler.command_models({"model_access": {"models": [{**jev, **changed}]}})
+
     def test_bedrock_claude_compiles_with_private_credentials_and_native_api(self):
         selection = {
             "provider": "amazon-bedrock-claude",

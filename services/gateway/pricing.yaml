@@ -6,6 +6,16 @@ id: model-pricing
 # Trusted accounting prices used by the gateway for run records and USD limits.
 # Agent manifests select a provider/model but cannot supply or override prices.
 entries:
+  # https://typesafe.ai/pricing and https://docs.typesafe.ai/models, 2026-12-04.
+  # State is billed once plus all questions; output tokens are free.
+  - provider: typesafe
+    upstream_id: typesafe/jev-1.14.0
+    request_models: [jev-1.14.0]
+    text_only: true
+    input_per_mtok: 0.042
+    cached_read_per_mtok: 0.042
+    output_per_mtok: 0
+
   # Grok 4.7 text reference: https://openrouter.ai/api/v1/models, 2026-11-25;
   # corroborated by https://docs.x.ai/developers/pricing.
   # The tier starts at >= 200,000 inclusive input tokens. The pricing engine
