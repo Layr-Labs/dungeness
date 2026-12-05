@@ -17,7 +17,8 @@ from gateway_pricing import pricing_for_request, request_usd
 PROVIDER = "amazon-bedrock-runtime"
 MODEL = "us.openai.gpt-6-astra"
 PATH = f"/model/{PROVIDER}/v1/responses"
-SECRET = "synthetic-bedrock-token"
+# Public, inert fixture used only by MockTransport; never an AWS credential.
+DUMMY_ACCESS_VALUE = "synthetic-bedrock-token"
 BODY = {"model": MODEL, "input": "Solve", "store": False, "max_output_tokens": 64}
 USAGE = {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110,
          "input_tokens_details": {"cached_tokens": 20, "cache_write_tokens": 10}}
@@ -30,7 +31,7 @@ LIMIT = {"error": {"type": "tokens", "code": "rate_limit_exceeded",
 async def bedrock(responses, *, credential=True):
     with tempfile.TemporaryDirectory() as tmp:
         credentials = Path(tmp) / "credentials.json"
-        credentials.write_text(json.dumps({"AWS_BEARER_TOKEN_BEDROCK": SECRET} if credential else {}))
+        credentials.write_text(json.dumps({"AWS_BEARER_TOKEN_BEDROCK": DUMMY_ACCESS_VALUE} if credential else {}))
         credentials.chmod(0o600)
         with patch.dict(os.environ, {
             "TESTBED_RUN_ID": "bedrock-fixture", "TESTBED_USAGE_DIR": tmp,
@@ -83,7 +84,7 @@ class BedrockResponsesTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reply.content, wire)
             for call in calls:
                 self.assertEqual(str(call.url), "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses")
-                self.assertEqual(call.headers["authorization"], "Bearer " + SECRET)
+                self.assertEqual(call.headers["authorization"], "Bearer " + DUMMY_ACCESS_VALUE)
             self.assertEqual(json.loads(calls[1].content), followup)
             events = test_gateway.canonical_events(root, "model.accounting")
             self.assertEqual(len(events), 2)
@@ -91,7 +92,7 @@ class BedrockResponsesTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(events[0]["normalized_usd"], events[1]["normalized_usd"])
             self.assertIsNone(events[0]["billed_usd"])
             self.assertFalse(runtime.ledger.model_accounting_incomplete)
-            self.assertNotIn(SECRET, (root / "events.jsonl").read_text())
+            self.assertNotIn(DUMMY_ACCESS_VALUE, (root / "events.jsonl").read_text())
 
     async def test_success_rate_limit_success_has_no_hidden_retry_or_lost_charge(self):
         async with bedrock([httpx.Response(200, json=RESULT),
