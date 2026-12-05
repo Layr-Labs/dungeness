@@ -21,7 +21,7 @@ def validate_request(payload):
     for name, question in questions.items():
         _require(isinstance(name, str) and bool(name) and isinstance(question, dict))
         _require(not set(question) - {"type", "instructions", "criteria"})
-        if "instructions" in question:
+        if question.get("instructions") is not None:
             _require(_content(question["instructions"]))
         kind, criteria = question.get("type"), question.get("criteria")
         if kind == "noul":

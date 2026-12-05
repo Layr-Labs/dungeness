@@ -78,6 +78,18 @@ async def mixed_gateway(responder=None, *, credential=True):
 
 
 class TypeSafeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_null_instructions_are_forwarded_for_all_question_types(self):
+        questions = {name: {**question, "instructions": None}
+                     for name, question in BODY["questions"].items()}
+        questions["correct"]["criteria"] = {"true": "The candidate is forty-two"}
+        body = {**BODY, "questions": questions}
+        async with mixed_gateway() as (client, _, calls, _):
+            reply = await client.post(PATH, json=body)
+            self.assertEqual(reply.status_code, 200, reply.text)
+            self.assertEqual(reply.json(), RESULT)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(json.loads(calls[0].content), body)
+
     async def test_mixed_model_flow_authentication_native_body_and_shared_budget(self):
         async with mixed_gateway() as (client, runtime, calls, root):
             reply = await client.post(PATH, json=BODY, headers={"authorization": "Bearer testbed"})
