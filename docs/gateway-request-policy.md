@@ -7,10 +7,14 @@ to the corresponding chat/generation APIs.
 
 ## Offline checks and output limits
 
-The gateway's default maximum is **65,536 output tokens per generation request**, separately from the run's spending limit. Oversized
+With `model_access.bounded_requests: true`, the gateway's default maximum is
+**65,536 output tokens per generation request**, separately from the run's spending limit. Oversized
 explicit limits are rejected before generation, not silently truncated. Claude
 Code harnesses should set `CLAUDE_CODE_MAX_OUTPUT_TOKENS=64000`. This is a gateway
-policy, not the provider model's maximum output capacity.
+policy, not the provider model's maximum output capacity. With `bounded_requests: false`
+(or absent), the gateway does not insert an output limit or impose this ceiling;
+the provider's own limits apply. Capability checks and actual-spend admission
+remain enforced in either mode.
 
 Check request fields and output limits without making calls:
 
@@ -276,17 +280,25 @@ requests incur no provider charge and do not consume the model-request count.
 The gateway does not replay paid requests automatically.
 
 Model/tool/network restrictions, request-size and duration bounds remain enforced.
-`model_access.max_output_tokens` defaults to 65,536. Generation gets an explicit
-output limit (up to 16,384 if omitted); explicit limits are preserved or rejected,
-not silently reduced. Signed/encrypted history is preserved. Typed System One
+Output limits remain opt-in through `model_access.bounded_requests: true`:
+`max_output_tokens` defaults to 65,536, and omitted generation limits become up to
+16,384. Explicit limits are preserved or rejected, not silently reduced. With
+`bounded_requests: false` or absent, neither a default limit nor this ceiling is added. Signed/encrypted history is preserved. Typed System One
 calls do not acquire unsupported output-token fields or exclusive dollar holds.
 
 Older specs may retain `bounded_requests` and `request_reservation_usd`. These
 fields remain parseable but no longer select cost reservations in this runtime.
+`bounded_requests` still controls the opt-in generation limits described above.
 Update the actual execution runtime to get this behavior; a documentation or
 client-only update does not change an older deployed gateway. Consumers must
 account for recorded overrun rather than assuming a strict cash cap. A strict
 provider bill limit requires a separate provider-enforced control.
+
+`messages/count_tokens` is rejected before admission with
+`model_operation_unsupported`, `run_action: continue` and `upstream_request_sent: false`.
+Its token estimate is not a generation usage receipt; no zero-cost accounting is
+invented. The probe consumes no model-request allowance and does not block the
+next generation request.
 
 ## Recovering from a rejected request
 

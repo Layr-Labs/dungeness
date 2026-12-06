@@ -567,8 +567,8 @@ final receipts block further model admissions. OpenRouter supplies the pinned
 Only text, thinking, structured JSON and locally executed function calls are
 supported. Hosted tools, remote cached content, file/media inputs and unreviewed
 operations are rejected. Native camelCase and snake_case field names are accepted
-without rewriting them; duplicate aliases are rejected. The gateway can insert
-an omitted output allowance for budget enforcement. Explicit allowances are
+without rewriting them; duplicate aliases are rejected. When `model_access.bounded_requests` is true, the gateway can insert
+an omitted output allowance. Explicit allowances are
 honored or rejected, never silently reduced.
 
 Check a native request offline (the model is in the URL, not the JSON body):

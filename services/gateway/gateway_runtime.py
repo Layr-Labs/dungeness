@@ -277,11 +277,11 @@ class Gateway:
                 "Model is not present in the trusted pricing policy; use an allowed priced model or contact the operator.") from error
         validate_declared_request(payload, request_pricing)
         openrouter_cache_ttl(provider, operation, payload, request_pricing)
-        # Output and capability limits remain independent of budget estimates.
-        # Older run specs may still set BOUNDED_REQUESTS/REQUEST_RESERVATION_USD;
-        # neither selects the old pessimistic cost admission behavior anymore.
-        payload = prepare_generation(payload, operation,
-            maximum=int(os.environ.get("DUNGENESS_MAX_OUTPUT_TOKENS", "65536")))
+        # Preserve the existing opt-in output-limit policy. Neither this flag
+        # nor REQUEST_RESERVATION_USD restores pessimistic cost reservations.
+        if os.environ.get("DUNGENESS_BOUNDED_REQUESTS") == "1":
+            payload = prepare_generation(payload, operation,
+                maximum=int(os.environ.get("DUNGENESS_MAX_OUTPUT_TOKENS", "65536")))
         await self.wait_for_model_slot(request)
         log_event("model_request_admitted", request_id=request.state.request_id)
         return payload

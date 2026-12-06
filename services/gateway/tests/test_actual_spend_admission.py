@@ -175,8 +175,7 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def test_zero_budget_and_invalid_requests_never_reach_provider(self):
         async with harness() as (client, runtime, calls):
             body = request_body('openrouter', 'responses')
-            for bad in ({**body,'tools':[{'type':'web_search'}]}, {**body,'model':'unauthorized'},
-                        {**body,'max_output_tokens':65537}):
+            for bad in ({**body,'tools':[{'type':'web_search'}]}, {**body,'model':'unauthorized'}):
                 self.assertEqual((await client.post(route('openrouter','responses'),json=bad)).status_code,400)
             runtime.ledger.usd_limit = 0
             reply = await client.post(route('openrouter','responses'),json=body)
