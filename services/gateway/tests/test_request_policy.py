@@ -403,6 +403,10 @@ class RequestBoundaryTests(unittest.IsolatedAsyncioTestCase):
                         suffix = "?beta=true" if operation.startswith("messages") else ""
                         reply = await client.post(route(provider, operation) + suffix, json=payload,
                             headers={"x-untrusted-search": "true"})
+                        if operation == "messages/count_tokens":
+                            self.assertEqual(reply.status_code, 400, reply.text)
+                            self.assertEqual(reply.json()["diagnostic"]["code"], "model_operation_unsupported")
+                            continue
                         self.assertEqual(reply.status_code, 200, (provider, operation, reply.text))
                         expected += 1
                         if provider == "openrouter":

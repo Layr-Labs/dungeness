@@ -26,7 +26,7 @@ def validate_generation(provider, operation, payload, pricing, *, maximum=65536,
 
 def prepare_generation(payload, operation, *, maximum=65536):
     """Validate generation limits without predicting cost or altering history."""
-    if operation in {'systemone', 'messages/count_tokens', 'embeddings', 'responses/compact'}:
+    if operation in {'systemone', 'embeddings', 'responses/compact'}:
         # These operations have no generation limit field. Preserve the protocol.
         return dict(payload)
     if operation not in GENERATION:
@@ -64,7 +64,7 @@ def prepare_generation(payload, operation, *, maximum=65536):
 def bounded_request(payload, operation, pricing, *, maximum=65536, available_usd=None):
     """Legacy offline estimate, retained for callers; never used for admission."""
     result = prepare_generation(payload, operation, maximum=maximum)
-    if operation in {'systemone', 'messages/count_tokens', 'embeddings', 'responses/compact'}:
+    if operation in {'systemone', 'embeddings', 'responses/compact'}:
         return result, None, None
     google = operation in {'generateContent', 'streamGenerateContent'}
     generation_key = 'generation_config' if 'generation_config' in payload else 'generationConfig'
