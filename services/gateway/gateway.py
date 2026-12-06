@@ -166,8 +166,7 @@ def budget_rejected(request: Request, operation: str, error: BudgetExceeded) -> 
         **error.details,
         level="warning",
     )
-    # Waiting cannot fix a request larger than all remaining credits, even after
-    # active reservations settle. Preserve 429 for temporary admission pressure.
+    # Queue pressure is retryable; exhausted or unknown accounting is not.
     permanent = not error.details["retryable"]
     return JSONResponse({"error": str(error), "code": error.code,
                          "request_id": request.state.request_id, **error.details,
@@ -459,6 +458,7 @@ async def drain_background_tasks(timeout_seconds: float | None = None) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: Starlette):
+    gateway.stopping = False
     set_active_ledger(gateway.ledger)
     log_event(
         "gateway_started",
@@ -469,6 +469,7 @@ async def lifespan(_app: Starlette):
     try:
         yield
     finally:
+        gateway.stopping = True
         try:
             await drain_background_tasks()
         finally:

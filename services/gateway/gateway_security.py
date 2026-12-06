@@ -10,7 +10,9 @@ from starlette.responses import JSONResponse
 
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
-MAX_ACTIVE_REQUESTS = 8
+# Includes waiting HTTP requests, not simultaneous upstream model calls.
+# Leave room for four active calls, sixteen queued calls and evaluator traffic.
+MAX_ACTIVE_REQUESTS = 24
 REQUEST_BODY_TIMEOUT_SECONDS = 30
 
 
@@ -101,7 +103,8 @@ def admission_error(code, status, *, retryable=False, **details):
     log_event("model_request_rejected", **info)
     return JSONResponse({"error": info}, status_code=status,
                         headers={"x-request-id": identity,
-                                 "x-should-retry": "true" if info["retryable"] else "false"})
+                                 "x-should-retry": "true" if info["retryable"] else "false",
+                                 **({"retry-after": "1"} if info["retryable"] else {})})
 
 
 class RequestBoundsMiddleware:

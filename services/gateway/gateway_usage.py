@@ -355,7 +355,8 @@ class UsageLedger:
         self.model_token_inflight: dict[str, int] = {}
         self.model_accounting_incomplete = False
         self.max_parallel_requests = int(os.environ.get("DUNGENESS_MAX_PARALLEL_REQUESTS", "4"))
-        self.request_reservation_usd = float(os.environ.get("DUNGENESS_REQUEST_RESERVATION_USD", "1"))
+        if not 1 <= self.max_parallel_requests <= 64:
+            raise ValueError("Simultaneous model request limit must be 1..64.")
         self.billed_usd_spent = 0.0
         self.billed_usd_known = True
         self.event_sequence = 0
@@ -770,64 +771,44 @@ class UsageLedger:
                 raise
 
     def available_model_usd(self):
-        """Caller holds lock across request sizing and admission."""
+        """Remaining accounted allowance; in-flight calls have unknown cost."""
         with self.lock:
-            return self.usd_limit - max(self.usd_spent, self.budget_usd_spent) - sum(self.model_inflight.values())
+            return self.usd_limit - max(self.usd_spent, self.budget_usd_spent)
 
-    def admit_model(self, request_id: str, *, tokens: int = 0, usd: float | None = None,
-                    exclusive: bool = False) -> None:
-        """Reserve shared credits until the upstream stream has fully drained.
-
-        A reservation is an admission allowance, not a provider billing promise.
-        Providers without enforceable per-call limits can exceed it. Actual
-        settled usage always wins; incomplete usage stops further admissions.
-        """
-        if not REQUEST_ID_RE.fullmatch(request_id):
-            raise ValueError("Invalid model request ID")  # A replacement refuses to reload other keys.
+    def check_model_budget(self):
+        """Check accounted usage, including while a request waits for capacity."""
         with self.lock:
             if self.model_accounting_incomplete:
-                raise BudgetExceeded("model accounting is incomplete", code="model_accounting_incomplete", action="check_accounting")
+                raise BudgetExceeded("Model accounting is incomplete; no new calls can start.",
+                    code="model_accounting_incomplete", action="check_accounting")
+            if self.available_model_usd() <= 0:
+                raise BudgetExceeded("Model spending reached the run budget; no new calls can start.",
+                    code="model_budget_exhausted")
+            if self.limits["model_tokens"] is not None and self.counts["model_tokens"] >= self.limits["model_tokens"]:
+                raise BudgetExceeded("model token budget is exhausted", code="model_token_budget_exhausted")
+            if self.limits["model_requests"] is not None and self.counts["model_requests"] >= self.limits["model_requests"]:
+                raise BudgetExceeded("budget exhausted for model_requests", code="request_budget_exhausted")
+
+    def admit_model(self, request_id: str) -> None:
+        """Atomically admit against actual spend and simultaneous request slots.
+
+        In-flight calls can overshoot the cap. Persist their IDs before sending:
+        a restart must block on unknown usage, even without monetary holds.
+        """
+        if not REQUEST_ID_RE.fullmatch(request_id):
+            raise ValueError("Invalid model request ID")
+        with self.lock:
+            self.check_model_budget()
             if request_id in self.model_inflight:
                 raise BudgetExceeded("duplicate active request", code="duplicate_active_request", action="inspect_existing_request")
             if len(self.model_inflight) >= self.max_parallel_requests:
-                raise BudgetExceeded("model concurrency limit reached; retry after active calls settle", code="model_concurrency_limit", retryable=True, action="wait_for_active_requests")
-            available = self.available_model_usd()
-            if available <= 0:
-                settled_remaining = self.usd_limit - max(self.usd_spent, self.budget_usd_spent)
-                raise BudgetExceeded("model credits are reserved or exhausted",
-                    code="model_credits_reserved" if settled_remaining > 0 else "model_budget_exhausted",
-                    retryable=settled_remaining > 0)
-            if type(tokens) is not int or tokens < 0:
-                raise ValueError("Invalid model token reservation")
-            token_limit = self.limits["model_tokens"]
-            if exclusive:
-                if self.model_inflight:
-                    raise BudgetExceeded("exclusive request must wait for active calls to settle", code="model_exclusive_request_waiting", retryable=True, action="wait_for_active_requests")
-                tokens = max(0, token_limit - self.counts["model_tokens"]) if token_limit is not None else 0
-                usd = available
-            if token_limit is not None and self.counts["model_tokens"] + sum(self.model_token_inflight.values()) + tokens > token_limit:
-                remaining = token_limit - self.counts["model_tokens"]
-                raise BudgetExceeded("model tokens are reserved or insufficient for this request",
-                    code="model_token_budget_exhausted" if remaining <= 0 else "model_token_reservation_rejected",
-                    retryable=remaining > 0 and tokens <= remaining)
-            reservation = min(available, self.request_reservation_usd) if usd is None else usd
-            if not isinstance(reservation, (float, int)) or not 0 <= reservation < float('inf'):
-                raise ValueError("Invalid model cost reservation")
-            if reservation > available:
-                raise BudgetExceeded(
-                    "Insufficient credits for this request's conservative reservation; "
-                    "shorten the input or lower an explicit output-token limit. "
-                    "This request was not sent to the provider.",
-                    code="model_reservation_exceeds_remaining_budget",
-                    available_usd=available, required_reservation_usd=reservation,
-                    budget_usd=self.usd_limit, reserved_tokens=tokens,
-                    retryable=reservation <= self.usd_limit - max(self.usd_spent, self.budget_usd_spent),
-                    upstream_request_sent=False)
+                raise BudgetExceeded("Simultaneous model request limit reached; retry after active calls finish.",
+                    code="model_concurrency_limit", retryable=True)
             self.reserve("model_requests", save=False)
-            self.model_inflight[request_id] = reservation
-            self.model_token_inflight[request_id] = tokens
+            self.model_inflight[request_id] = 0.0
+            self.model_token_inflight[request_id] = 0
             try:
-                # One write, so a replacement never finds the request counted without its hold.
+                # One write: a replacement never finds a counted call without its pending ID.
                 self._write_summary_locked()
             except BaseException:
                 # Nothing was saved, so nothing is admitted: a kept count or hold would never settle.

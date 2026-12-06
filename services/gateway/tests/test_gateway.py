@@ -153,6 +153,7 @@ class SearchPolicyTests(unittest.TestCase):
     def test_responses_preserve_harness_prompt_without_controller_calls(self) -> None:
         payload = {
             "model": "gpt-5.6-sol",
+            "max_output_tokens": 16384,
             "input": [
                 {"role": "developer", "content": "Use my own research strategy."},
                 {"role": "user", "content": "Evaluate when useful, then finish."},
@@ -827,7 +828,8 @@ class UsageTests(unittest.TestCase):
             async def send(_message):
                 pass
 
-            await app(scope, receive, send)
+            with patch.object(gateway, "stopping", False):
+                await app(scope, receive, send)
             for task in list(_BACKGROUND_TASKS):
                 await task
 
@@ -1101,7 +1103,8 @@ class UsageTests(unittest.TestCase):
             async def send(_message):  # agent disconnected; drop everything
                 pass
 
-            await app(scope, receive, send)
+            with patch.object(gateway, "stopping", False):
+                await app(scope, receive, send)
             for task in list(_BACKGROUND_TASKS):  # let the pump finish accounting
                 await task
 
@@ -1169,7 +1172,8 @@ class UsageTests(unittest.TestCase):
             async def send(_message):
                 pass
 
-            await app(scope, receive, send)
+            with patch.object(gateway, "stopping", False):
+                await app(scope, receive, send)
             for task in list(_BACKGROUND_TASKS):
                 await task
 

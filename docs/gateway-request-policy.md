@@ -2,19 +2,17 @@
 
 TypeSafe `systemone` uses the native text/JSON
 [Jev contract](integrating-model-access.md#jev-with-chatgpt-subscription-access).
-It accepts structured questions, not chat history, and uses exclusive admission
-because its API has no output-token limit. The generation controls below apply
+It accepts structured questions, not chat history, and shares the run's simultaneous model request limit and actual-spend ledger. The generation controls below apply
 to the corresponding chat/generation APIs.
 
 ## Offline checks and output limits
 
-When `model_access.bounded_requests` is enabled, its default maximum is **65,536
-output tokens per request**, separately from the run's spending limit. Oversized
+The gateway's default maximum is **65,536 output tokens per generation request**, separately from the run's spending limit. Oversized
 explicit limits are rejected before generation, not silently truncated. Claude
 Code harnesses should set `CLAUDE_CODE_MAX_OUTPUT_TOKENS=64000`. This is a gateway
 policy, not the provider model's maximum output capacity.
 
-Use the same field and reservation validator as the gateway without making calls:
+Check request fields and output limits without making calls:
 
 ```sh
 uv run --locked --group gateway python tools/validate-model-request.py \
@@ -24,15 +22,15 @@ uv run --locked --group gateway python tools/validate-model-request.py \
 The JSON request must include the selected model. The tool defaults to the
 bundled YAML pricing schedule; use `--pricing PATH` for the exact JSON or YAML
 schedule installed by your caller. It checks the registered route/operation,
-body fields and output limits and reports the conservative reservation. It does not validate
+body fields and output limits. Legacy `reservation_tokens` and `reservation_usd`
+output fields are estimates for compatibility, not live admission requirements. It does not validate
 credentials, live balance, provider eligibility, transport headers or actual
 upstream behavior. A strict mock can import `validate_generation` from
 `services/gateway/gateway_reservations.py`. Rejected live requests emit a safe
 `gateway.model_request_rejected` event without prompt or credential contents.
 
 The gateway accepts a reviewed subset of provider APIs. Every inference route
-validates requests **before provider traffic or budget
-reservation**. This applies to compiled command runs and standalone gateway configurations,
+validates requests **before provider traffic or model admission**. This applies to compiled command runs and standalone gateway configurations,
 including compatibility modes without a model allowlist. It does not depend on the harness obeying its own settings.
 
 The submitted container has no direct internet route. Only the trusted gateway
@@ -162,8 +160,8 @@ is not a byte-for-byte transparent proxy. Clients must retain complete items del
 `response.output_item.done`, even when the final response has an empty `output`,
 and must not treat unfinished items from an interrupted stream as complete.
 Normal output streams immediately; response-completion events and their trailing
-usage events wait until accounting settles and the request reservation is
-released. A client can then start its next turn without racing that reservation.
+usage events wait until accounting settles and the simultaneous request slot is
+released. A client can then start its next turn without racing that settlement.
 A rejected continuation does not erase earlier accounting or candidates and does
 not trigger an automatic provider retry or restart.
 
@@ -253,39 +251,42 @@ charges and the existing normalized ceiling both constrain the run; in-flight
 requests can still exceed a cap. Other provider routes keep their existing
 accounting. Cost records are not proof that a solver-authored local trace is genuine.
 
-### Bounded request admission
+### Shared model spending and simultaneous requests
 
-The trusted run-spec can enable `model_access.bounded_requests: true` and set
-`model_access.max_output_tokens` (default 65,536). The compiler puts these only
-in the gateway environment. Harness requests cannot change this policy.
+Every agent and subagent in a run shares one spending ledger. By default, at most
+**four model requests are simultaneous**, across all providers and models. The
+trusted run spec sets `model_access.max_parallel_requests`; this limits upstream
+calls, not the number of agents or local computations.
 
-With the guard enabled, text generation gets an explicit output-token limit
-(up to 16,384 if omitted, reduced to fit available credits), and the ledger atomically reserves both token and
-USD estimates across concurrent requests. Estimates use UTF-8 request bytes plus
-framing allowance and the most expensive configured input/cache/output rates,
-including a long-context tier only when the conservative input bound exceeds its threshold. Only one completion is permitted. Actual settled
-provider usage remains authoritative; missing accounting blocks further calls.
+Admission uses actual accounted spending, not estimated input bytes, cache prices
+or maximum completion cost. When spending reaches the run budget, no new model
+calls start. Already-running calls finish and their complete usage is recorded.
+**The budget is an admission cutoff, not a guaranteed maximum provider bill:**
+multiple in-flight calls can produce an overrun. The same rule applies to token
+limits. Missing or unresolved accounting blocks new calls. The ledger persists
+spending and pending request IDs across restarts; restarting cannot reset a budget
+or erase an unknown charge.
 
-This is deliberately conservative: large cached histories may be rejected even
-when their eventual bill would be lower. It is not a universal tokenizer or a
-provider-enforced cash guarantee. Opaque encrypted history is preserved, but its
-request must wait for other calls and reserves the entire remaining allowance.
-Ciphertext length is not treated as a token count. A single opaque-history call
-can still exceed a soft limit; actual provider usage settles it. Provider-side
-state references and operations without a supported output bound are rejected.
-Explicit output limits are preserved or rejected, never silently reduced.
-Sizing and admission use the same ledger lock. Rejections include a request ID,
-code, available credits and required reservation, without the request content.
-If the reservation exceeds all remaining credits even after active calls settle,
-the gateway returns HTTP 400 with `retryable: false` and `x-should-retry: false`.
-Shorten the context or lower the explicit output limit before trying again;
-repeating the same request will not help. A reservation that could fit after
-active calls settle still returns HTTP 429 with `retryable: true`.
-Use ordinary generation routes. The trusted caller selects this policy in the
-run spec; inspect the compiled run rather than assuming a deployment's defaults.
+When slots are busy, up to 16 requests wait in FIFO order for at most 30 seconds.
+The gateway rechecks spending before dispatch. Queue overflow or wait timeout
+returns HTTP 429 with `Retry-After: 1`, `x-should-retry: true`,
+`retryable: true`, `run_action: continue`, and `action: retry_with_backoff`.
+A queued request that is cancelled or disconnects is removed. Waiting/rejected
+requests incur no provider charge and do not consume the model-request count.
+The gateway does not replay paid requests automatically.
 
-A provider-enforced, expiring per-run key is an additional financial boundary;
-gateway estimates do not protect a key stolen from the gateway or host.
+Model/tool/network restrictions, request-size and duration bounds remain enforced.
+`model_access.max_output_tokens` defaults to 65,536. Generation gets an explicit
+output limit (up to 16,384 if omitted); explicit limits are preserved or rejected,
+not silently reduced. Signed/encrypted history is preserved. Typed System One
+calls do not acquire unsupported output-token fields or exclusive dollar holds.
+
+Older specs may retain `bounded_requests` and `request_reservation_usd`. These
+fields remain parseable but no longer select cost reservations in this runtime.
+Update the actual execution runtime to get this behavior; a documentation or
+client-only update does not change an older deployed gateway. Consumers must
+account for recorded overrun rather than assuming a strict cash cap. A strict
+provider bill limit requires a separate provider-enforced control.
 
 ## Recovering from a rejected request
 
@@ -298,8 +299,7 @@ HTTP status alone. Existing error envelopes remain compatible.
 | Case | `run_action` | `retryable` | Harness action |
 | --- | --- | --- | --- |
 | Invalid history, unsupported input or tool, unauthorized model, excessive output limit | `continue` | `false` | Correct the request, then continue the same run. |
-| Request reservation exceeds remaining credits or tokens | `continue` | `false` | Reduce context or an explicit output limit; retain completed work. |
-| Active requests temporarily reserve the needed allowance, or gateway capacity is full | `continue` | `true` | Wait for active calls to settle; retry with bounded backoff. |
+| Simultaneous model request wait timed out (`model_concurrency_limit`), queue full (`model_queue_full`), or HTTP capacity full | `continue` | `true` | Honor `Retry-After`; retry with bounded backoff. These refusals were not sent upstream. |
 | Connection/pool failure known to occur before dispatch | `continue` | `true` | Retry with bounded backoff. The failed attempt still counts toward the request limit. |
 | Provider rate limit or transient failure with settled accounting | `continue` | `true` | Retry with bounded backoff. |
 | Actual request/token/spend limit exhausted | `stop` | `false` | Stop inference; save and verify the best candidate. |

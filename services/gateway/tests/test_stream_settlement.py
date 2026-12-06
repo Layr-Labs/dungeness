@@ -71,7 +71,8 @@ class SettlementTests(unittest.IsolatedAsyncioTestCase):
     async def test_next_turn_after_completion_waits_for_settlement(self):
         async with harness() as (client, runtime, calls):
             runtime.ledger.usd_limit = 1
-            runtime.ledger.request_reservation_usd = 1
+            runtime.ledger.max_parallel_requests = 1
+            runtime.model_queue_timeout_seconds = .05
             entered, release = asyncio.Event(), asyncio.Event()
             async def delayed_charge(*args, **kwargs):
                 entered.set()
@@ -88,7 +89,7 @@ class SettlementTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0)
                     self.assertFalse(waiting.done(), 'completion escaped before settlement')
                     self.assertIn('first', runtime.ledger.model_inflight)
-                    # Parallel requests must still respect active reservations.
+                    # A simultaneous call waits for the one configured slot.
                     rejected = await client.post(route('openrouter', 'responses'), json=request_body('openrouter', 'responses'))
                     self.assertEqual(rejected.status_code, 429)
                     self.assertEqual(rejected.headers['x-should-retry'], 'true')
@@ -114,7 +115,7 @@ class SettlementTests(unittest.IsolatedAsyncioTestCase):
         ):
             async with harness() as (client, runtime, _):
                 runtime.ledger.usd_limit = 1
-                runtime.ledger.request_reservation_usd = 1
+                runtime.ledger.max_parallel_requests = 1
                 terminal = b'data: ' + json.dumps({'type': 'response.completed', 'response': {'usage': usage}}).encode() + b'\n\n'
                 async def charge(*args, **kwargs):
                     return 'gen-fixture', cost, 'fixture'

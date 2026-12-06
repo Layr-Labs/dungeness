@@ -239,6 +239,7 @@ class RequestBoundaryTests(unittest.IsolatedAsyncioTestCase):
             for provider in ("openai", "example-api"):
                 payload = {
                     "model": MODELS[provider],
+                    "max_completion_tokens": 16384,
                     "messages": [{"role": "user", "content": "Use my own strategy."}],
                     "tools": [{"type": "function", "function": {
                         "name": "evaluate", "parameters": {"type": "object"}}}],
@@ -414,6 +415,7 @@ class RequestBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_codex_and_claude_local_tool_round_trips(self):
         responses = {
+            "max_output_tokens": 16384,
             "model": MODELS["openai"], "store": False, "include": ["reasoning.encrypted_content"],
             "reasoning": {"effort": "high", "summary": "auto"},
             "tools": [

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline field and reservation validation; no credentials or model calls."""
+"""Offline field validation and legacy estimates; no credentials or model calls."""
 import argparse
 import json
 from pathlib import Path
@@ -39,7 +39,8 @@ try:
     if config.get('transport', 'passthrough') != 'passthrough':
         upstream_model(config, model)
     print(json.dumps({'valid': True, 'reservation_tokens': tokens, 'reservation_usd': usd,
-                      'limitations': 'No authentication, live balance, routing or upstream compatibility check.'}))
+                      'admission_basis': 'actual_spend',
+                      'limitations': 'Estimates are not admission requirements. No authentication, live balance, routing or upstream compatibility check.'}))
 except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as error:
     print(json.dumps({'valid': False, 'error': str(error)}))
     raise SystemExit(1)

@@ -199,14 +199,15 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_active_request_bound_rejects_before_reading_body(self):
         invoked=[]
         async def app(scope,receive,send):invoked.append(True)
-        middleware=RequestBoundsMiddleware(app);middleware.active=8
+        middleware=RequestBoundsMiddleware(app);middleware.active=24
         async def receive():raise AssertionError('Capacity rejection must not read body')
         sent=[]
         async def send(message):sent.append(message)
         await middleware({'type':'http','path':'/model/openai/v1/responses'},receive,send)
         self.assertEqual(sent[0]['status'],429)
+        self.assertEqual(dict(sent[0]['headers'])[b'retry-after'], b'1')
         self.assertFalse(invoked)
-        self.assertEqual(middleware.active,8)
+        self.assertEqual(middleware.active,24)
 
     async def test_request_body_limit_counts_chunks_without_trusting_content_length(self):
         invoked=[]

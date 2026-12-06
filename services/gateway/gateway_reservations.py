@@ -1,7 +1,6 @@
-"""Conservative text-request reservations, not provider-enforced cash limits.
+"""Generation limits and legacy offline cost estimates.
 
-UTF-8 bytes plus framing allowance deliberately overestimate ordinary text
-input. Opaque provider state, media and remote history cannot be bounded here.
+Live admission uses accounted spending, never these byte-based estimates.
 """
 import json
 import math
@@ -16,7 +15,7 @@ class OutputLimitError(ValueError):
 
 
 def validate_generation(provider, operation, payload, pricing, *, maximum=65536, available_usd=None):
-    """Offline public validator shared with live bounded inference admission.
+    """Offline public validator with legacy cost estimates.
 
     Does not check credentials, routing availability, or reserve live credits.
     """
@@ -25,12 +24,11 @@ def validate_generation(provider, operation, payload, pricing, *, maximum=65536,
     return bounded_request(payload, operation, pricing, maximum=maximum, available_usd=available_usd)
 
 
-def bounded_request(payload, operation, pricing, *, maximum=65536, available_usd=None):
-    if operation == 'systemone':
-        # System One has no enforceable output-token limit. Reuse exclusive
-        # admission against the remaining budget; settle actual provider usage.
-        # Never insert unsupported max_tokens fields or claim a hard cash cap.
-        return dict(payload), None, None
+def prepare_generation(payload, operation, *, maximum=65536):
+    """Validate generation limits without predicting cost or altering history."""
+    if operation in {'systemone', 'messages/count_tokens', 'embeddings', 'responses/compact'}:
+        # These operations have no generation limit field. Preserve the protocol.
+        return dict(payload)
     if operation not in GENERATION:
         raise ValueError('This operation has no bounded generation contract; use explicit text generation.')
     if type(maximum) is not int or not 1 <= maximum <= 1048576:
@@ -40,15 +38,6 @@ def bounded_request(payload, operation, pricing, *, maximum=65536, available_usd
             raise ValueError('Budgeted inference permits only one generated completion per request')
     if payload.get('previous_response_id') or payload.get('conversation'):
         raise ValueError('Send explicit local history for bounded inference')
-    def opaque(value):
-        if isinstance(value, dict):
-            if (value.get('encrypted_content') or value.get('thought_signature') or value.get('thoughtSignature')
-                    or value.get('type') in ('redacted_thinking', 'reasoning.encrypted', 'compaction')):
-                return True
-            return any(opaque(item) for item in value.values())
-        elif isinstance(value, list):
-            return any(opaque(item) for item in value)
-        return False
     google = operation in {'generateContent', 'streamGenerateContent'}
     generation_key = 'generation_config' if 'generation_config' in payload else 'generationConfig'
     settings = payload.get(generation_key, {}) if google else payload
@@ -69,9 +58,34 @@ def bounded_request(payload, operation, pricing, *, maximum=65536, available_usd
     output = {**settings, key: limit} if google else result
     if google: result[generation_key] = output
     else: output[key] = limit
+    return result
+
+
+def bounded_request(payload, operation, pricing, *, maximum=65536, available_usd=None):
+    """Legacy offline estimate, retained for callers; never used for admission."""
+    result = prepare_generation(payload, operation, maximum=maximum)
+    if operation in {'systemone', 'messages/count_tokens', 'embeddings', 'responses/compact'}:
+        return result, None, None
+    google = operation in {'generateContent', 'streamGenerateContent'}
+    generation_key = 'generation_config' if 'generation_config' in payload else 'generationConfig'
+    settings = payload.get(generation_key, {}) if google else payload
+    fields = [k for k in ('maxOutputTokens', 'max_output_tokens') if k in settings] if google else [k for k in ('max_output_tokens', 'max_completion_tokens', 'max_tokens') if k in payload]
+    key = (fields[0] if fields else 'maxOutputTokens' if google else 'max_output_tokens' if operation == 'responses'
+           else 'max_completion_tokens' if operation == 'chat/completions' else 'max_tokens')
+    output = result[generation_key] if google else result
+    limit = output[key]
+    def opaque(value):
+        if isinstance(value, dict):
+            if (value.get('encrypted_content') or value.get('thought_signature') or value.get('thoughtSignature')
+                    or value.get('type') in ('redacted_thinking', 'reasoning.encrypted', 'compaction')):
+                return True
+            return any(opaque(item) for item in value.values())
+        elif isinstance(value, list):
+            return any(opaque(item) for item in value)
+        return False
     if opaque(payload.get('input', [])) or opaque(payload.get('messages', [])) or opaque(payload.get('contents', [])):
         # Ciphertext is not a token count. Preserve supported protocol history,
-        # but admit it exclusively against the entire remaining allowance.
+        # so no byte-based cost estimate is returned for it.
         return result, None, None
     # Includes tools and message framing. No claim of exact model tokenization.
     inputs = len(json.dumps(result, ensure_ascii=False, separators=(',', ':')).encode()) + 1024
