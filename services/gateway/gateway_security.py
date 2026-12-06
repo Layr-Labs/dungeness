@@ -1,6 +1,7 @@
 """Bounded I/O and credential-safe responses for the run-scoped gateway."""
 from gateway_errors import recovery
 import asyncio
+from contextlib import suppress
 import json
 import re
 import uuid
@@ -10,7 +11,9 @@ from starlette.responses import JSONResponse
 
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
-MAX_ACTIVE_REQUESTS = 8
+# Includes waiting HTTP requests, not simultaneous upstream model calls.
+# Leave room for four active calls, sixteen queued calls and evaluator traffic.
+MAX_ACTIVE_REQUESTS = 24
 REQUEST_BODY_TIMEOUT_SECONDS = 30
 
 
@@ -101,7 +104,8 @@ def admission_error(code, status, *, retryable=False, **details):
     log_event("model_request_rejected", **info)
     return JSONResponse({"error": info}, status_code=status,
                         headers={"x-request-id": identity,
-                                 "x-should-retry": "true" if info["retryable"] else "false"})
+                                 "x-should-retry": "true" if info["retryable"] else "false",
+                                 **({"retry-after": "1"} if info["retryable"] else {})})
 
 
 class RequestBoundsMiddleware:
@@ -136,15 +140,35 @@ class RequestBoundsMiddleware:
             except TimeoutError:
                 return await admission_error("request_body_timeout", 408, retryable=True)(scope, receive, send)
             delivered = False
+            disconnected = asyncio.Event()
+            scope.setdefault("state", {})["gateway_disconnected"] = disconnected
+
+            async def watch_disconnect():
+                # Own the transport receive after buffering the complete body.
+                # BaseHTTPMiddleware wraps receive in cancellation scopes, so
+                # Request.is_disconnected() cannot reliably poll it downstream.
+                try:
+                    while True:
+                        if (await receive())["type"] == "http.disconnect":
+                            return
+                finally:
+                    disconnected.set()
 
             async def bounded_receive():
                 nonlocal delivered
                 if not delivered:
                     delivered = True
                     return {"type": "http.request", "body": bytes(body), "more_body": False}
-                return await receive()
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
 
-            await self.app(scope, bounded_receive, send)
+            watcher = asyncio.create_task(watch_disconnect())
+            try:
+                await self.app(scope, bounded_receive, send)
+            finally:
+                watcher.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watcher
         finally:
             if counted:
                 self.active -= 1

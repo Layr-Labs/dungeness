@@ -238,7 +238,7 @@ or Docker environment metadata. Expiry is checked before request admission.
 No refresh/account endpoints or API-key fallback are available.
 
 The gateway preserves accepted conversation history and does not insert an
-official client identity. Request policy and bounded admission may add a default
+official client identity. Request policy and generation limits may add a default
 output allowance; response filtering removes literal credential echoes. The harness is responsible for its client and protocol headers.
 Reported cache/input/output usage is normalized with the run's pinned reference
 prices; subscription billing is not reported as a cash API charge. Supply a pricing

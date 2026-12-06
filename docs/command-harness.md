@@ -47,7 +47,6 @@ model_access:
       api: openai-responses
       name_format: request
   max_parallel_requests: 4
-  request_reservation_usd: 0.5
 ```
 
 All models require entries in the trusted pricing schedule. The trusted launcher
@@ -98,12 +97,12 @@ termination signals. Container teardown handles detached processes. An optional
 remaining `runtime.continuation.max_resumes` and time. Normal nonzero exits fail.
 No automatic host-failure recovery is implied.
 
-Credit reservations bound admission while responses are in flight and are
-released only after upstream draining/accounting. They are not enforceable
-provider billing limits. Calls can cost more than their allowance; actual usage
-controls subsequent admission, and missing usage stops it. A consuming benchmark
-must reject over-cap or incomplete evidence. Strict dollar caps require further
-provider-specific request bounds or provider-side limits.
+All agents share actual accounted spending and a simultaneous model request limit
+(default four). Additional calls briefly queue. Once the budget is reached, new
+calls stop; already-running calls finish and can overshoot the budget. Missing
+accounting stops admission. Spending and pending calls survive gateway restarts.
+See [shared model admission](gateway-request-policy.md#shared-model-spending-and-simultaneous-requests)
+for queue limits, retryable errors and the distinction from a strict provider bill cap.
 
 ## Required request-error handling
 

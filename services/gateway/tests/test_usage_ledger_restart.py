@@ -60,9 +60,9 @@ class UsageLedgerRestartTests(unittest.TestCase):
         if finish:
             ledger.finish_model(request_id, accounted=receipt and usd is not None)
 
-    def assert_rejects(self, ledger, code, **reservation):
+    def assert_rejects(self, ledger, code):
         with self.assertRaises(BudgetExceeded) as caught:
-            ledger.admit_model("blocked", **reservation)
+            ledger.admit_model("blocked")
         self.assertEqual(caught.exception.code, code)
 
     def test_budget_cap_survives_restart(self):
@@ -110,7 +110,7 @@ class UsageLedgerRestartTests(unittest.TestCase):
         spent = 0.9999999996  # The published fields round this up to the whole $1 limit.
         with patch.dict(os.environ, {"MAX_MODEL_USD": "1"}):
             ledger = self.ledger()
-            ledger.admit_model("first", usd=0.5)
+            ledger.admit_model("first")
             self.settle(ledger, "first", spent, journal=False)
             left = ledger.available_model_usd()
             self.assertEqual((self.usage()["normalized_usd"], self.usage()["budget_usd"]), (1.0, 1.0))
@@ -121,7 +121,7 @@ class UsageLedgerRestartTests(unittest.TestCase):
                 (replaced.usd_spent, replaced.budget_usd_spent, replaced.billed_usd_spent), (spent, spent, spent))
             self.assertEqual(replaced.available_model_usd(), left)
             self.assertGreater(left, 0)
-            replaced.admit_model("second", usd=left)
+            replaced.admit_model("second")
             self.assertEqual((self.usage()["normalized_usd"], self.usage()["budget_usd"]), (1.0, 1.0))
 
     def test_summary_from_before_exact_spend_reloads_without_blocking(self):
@@ -216,11 +216,11 @@ class UsageLedgerRestartTests(unittest.TestCase):
     def test_admission_saves_the_request_and_its_hold_in_one_write(self):
         ledger = self.ledger()
         with patch.object(ledger, "_write_summary_locked", wraps=ledger._write_summary_locked) as write:
-            ledger.admit_model("active", tokens=40)
+            ledger.admit_model("active")
         self.assertEqual(write.call_count, 1)
         self.assertEqual(
             (self.usage()["model_requests"], self.saved()["reservations"]),
-            (1, {"active": {"usd": 1.0, "tokens": 40}}))
+            (1, {"active": {"usd": 0.0, "tokens": 0}}))
         for request_id in ("", "not one word", "x" * 129):
             with self.subTest(request_id=request_id), self.assertRaises(ValueError):
                 ledger.admit_model(request_id)
@@ -232,18 +232,18 @@ class UsageLedgerRestartTests(unittest.TestCase):
             before = self.saved()
             with patch.object(ledger, "_write_summary_locked", side_effect=OSError("disk full")):
                 with self.assertRaises(OSError):
-                    ledger.admit_model("first", tokens=40)
+                    ledger.admit_model("first")
                 with self.assertRaises(OSError):
                     ledger.reserve("searches")
             self.assertEqual((ledger.model_inflight, ledger.model_token_inflight), ({}, {}))
             self.assertEqual((ledger.counts["model_requests"], ledger.counts["searches"]), (0, 0))
             self.assertEqual(self.saved(), before)
 
-            ledger.admit_model("first", tokens=40)  # The only slot and the same ID are free again.
+            ledger.admit_model("first")  # The only slot and the same ID are free again.
             ledger.reserve("searches")  # So is the only search.
 
             self.assertEqual((self.usage()["model_requests"], self.usage()["searches"]), (1, 1))
-            self.assertEqual(self.saved()["reservations"], {"first": {"usd": 1.0, "tokens": 40}})
+            self.assertEqual(self.saved()["reservations"], {"first": {"usd": 0.0, "tokens": 0}})
 
     def test_no_crash_point_leaves_the_summary_behind_the_journal(self):
         for label, cut in (("admitted", {}), ("debited", {"journal": False, "finish": False}),
@@ -278,7 +278,7 @@ class UsageLedgerRestartTests(unittest.TestCase):
         replaced = self.ledger()
 
         self.assertEqual(self.usage()["budget_usd"], 2)
-        self.assertEqual(replaced.available_model_usd(), -1)  # The $2 debit and the $1 hold it never released.
+        self.assertEqual(replaced.available_model_usd(), 0)  # The $2 debit is retained; the pending call still blocks admission.
         self.assert_rejects(replaced, "model_accounting_incomplete")
 
     def test_missing_or_stale_summary_keeps_journaled_spend_and_blocks_admission(self):
@@ -397,7 +397,7 @@ class UsageLedgerRestartTests(unittest.TestCase):
                 self.fresh_directory()
                 ledger = self.ledger()
                 for index in range(holds):
-                    ledger.admit_model(f"active-{index}", tokens=40)
+                    ledger.admit_model(f"active-{index}")
                 usd, tokens = dict(ledger.model_inflight), dict(ledger.model_token_inflight)
 
                 self.ledger()
@@ -405,18 +405,18 @@ class UsageLedgerRestartTests(unittest.TestCase):
 
                 self.assertEqual((replaced.model_inflight, replaced.model_token_inflight), (usd, tokens))
                 self.assertEqual(self.usage()["model_accounting_state"], "incomplete")
-                self.assertEqual(replaced.available_model_usd(), 2 - holds)
-                self.assert_rejects(replaced, "model_accounting_incomplete", usd=0.5)
+                self.assertEqual(replaced.available_model_usd(), 2)
+                self.assert_rejects(replaced, "model_accounting_incomplete")
 
     def test_call_cut_before_its_receipt_blocks_admission_after_restart(self):
         ledger = self.ledger()
-        ledger.admit_model("cut")  # Holds $1 of the $2 limit.
+        ledger.admit_model("cut")  # Persist the pending request without predicting its cost.
         charge = 2.0  # What the provider bills for it. The gateway stops before that receipt arrives.
 
         replaced = self.ledger()
 
-        self.assertEqual(replaced.model_inflight, {"cut": 1.0})
-        # The hold alone would admit a second $1 call, for $3 against the $2 limit.
+        self.assertEqual(replaced.model_inflight, {"cut": 0.0})
+        # Unknown usage must block admission despite a positive accounted balance.
         self.assertGreater(charge + replaced.available_model_usd(), replaced.usd_limit)
         self.assertEqual(self.usage()["model_accounting_state"], "incomplete")
         self.assert_rejects(replaced, "model_accounting_incomplete")

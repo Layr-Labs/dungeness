@@ -138,7 +138,7 @@ publication and leaderboard policy belong to the enclosing platform.
 | `access_config.py`, `model_access.py`, `provider_profiles.py` | Configuration validation, shared interface and legacy profile loading. |
 | `gateway_auth.py` | Private credential reads and authentication recipes. |
 | `gateway_models.py` | Protocol/model mapping, response interpretation and usage extraction. |
-| `gateway_request_policy.py`, `gateway_reservations.py` | Request validation and admission estimates. |
+| `gateway_request_policy.py`, `gateway_reservations.py` | Request validation, generation limits and legacy offline cost estimates. |
 | `gateway_runtime.py` | Per-run request orchestration and response draining. |
 | `gateway_usage.py`, `gateway_pricing.py` | Ledger, events, limits and reference pricing. |
 | `gateway_errors.py`, `gateway_history_diagnostics.py` | Recovery decisions and safe structural diagnostics. |

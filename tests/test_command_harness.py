@@ -361,11 +361,11 @@ class CommandHarnessTests(unittest.TestCase):
         self.assertEqual(resolved[0]["base_url"], "http://gateway:8080/model/chatgpt/v1")
         self.assertEqual(resolved[1]["base_url"], "http://gateway:8080/model/anthropic")
 
-    def test_concurrent_admission_reserves_one_shared_budget(self):
+    def test_concurrent_admission_shares_slots_and_actual_budget(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
             "MAX_SEARCHES": "0", "MAX_FETCHES": "0", "MAX_MODEL_REQUESTS": "20",
             "MAX_MODEL_TOKENS": "10000", "MAX_MODEL_USD": "1",
-            "DUNGENESS_MAX_PARALLEL_REQUESTS": "8", "DUNGENESS_REQUEST_RESERVATION_USD": ".5",
+            "DUNGENESS_MAX_PARALLEL_REQUESTS": "2", "DUNGENESS_REQUEST_RESERVATION_USD": ".5",
         }):
             ledger = usage.UsageLedger("test", Path(temp))
             barrier = threading.Barrier(8)
@@ -383,7 +383,7 @@ class CommandHarnessTests(unittest.TestCase):
             ledger.add_model_usage(billed_tokens=10, normalized_usd=.25)
             ledger.finish_model(accepted[0], accounted=True)
             ledger.admit_model("next")
-            self.assertEqual(ledger.model_inflight["next"], .25)
+            self.assertEqual(ledger.model_inflight["next"], 0.0)
             ledger.finish_model("next", accounted=False)
             with self.assertRaises(usage.BudgetExceeded):
                 ledger.admit_model("after-missing-usage")

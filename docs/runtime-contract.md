@@ -14,12 +14,12 @@ additive changes do not require an envelope version change.
 | Capability | Guaranteed behavior |
 | --- | --- |
 | `command-harness-v1` | A `dungeness-command-v1` agent executes its entrypoint in the sandbox; submitted code cannot select host Python imports. |
-| `run-model-access-v1` | The run spec selects the permitted model set and gateway request reservation/concurrency policy. |
+| `run-model-access-v1` | The run spec selects the permitted model set and gateway model limits and concurrency policy. |
 | `priced-model-requests-v1` | Requests are validated against declared models and trusted price configuration. |
-| `bounded-model-admission-v1` | Trusted runs may enable conservative per-request output/token/USD reservations; requests cannot override this policy. |
+| `actual-spend-admission-v1` | Shared actual-spend/token admission cutoff with bounded simultaneous requests and a bounded wait queue; completed in-flight calls may overshoot. Existing opt-in output limits and unresolved-usage blocking remain enforced. |
 | `cache-duration-accounting-v1` | Native Messages usage distinguishes five-minute and one-hour cache writes; missing duration evidence blocks settlement. |
 | `command-exit-status-v1` | The command adapter uses Harbor's `return_code`; unsuccessful harness exits cannot silently become success. |
-| `rejected-request-accounting-v1` | Recognized pre-generation rejection responses settle with zero tokens and release credit reservations; ambiguous failures are not treated as free success. |
+| `rejected-request-accounting-v1` | Recognized pre-generation rejection responses settle with zero tokens and release simultaneous request slots; ambiguous failures are not treated as free success. |
 | `assigned-problem-service-v1` | A pinned read-only task service and declared attachments/resources are accessible through the gateway; attachment integrity and path constraints are checked during compilation. |
 | `optional-model-token-limit-v1` | An explicit null model-token cap disables that ceiling while preserving USD and execution limits and token accounting. |
 | `declarative-scaffolds-v2` | Trusted schema-v2 scaffolds declare candidate files, support files and checked text edits without problem-specific compiler code or executable host hooks. |
@@ -92,3 +92,9 @@ python -m unittest discover -s tests -p test_dungeness_contract.py
 Those tests compile synthetic inputs without Docker, credentials or paid model
 calls. They complement rather than replace a container execution smoke test
 when the execution, isolation or rendering boundaries change.
+
+`actual-spend-admission-v1` replaces `bounded-model-admission-v1`. Consumers
+requiring the old reservation guarantee must explicitly migrate before updating
+the runtime pin. Legacy run-spec fields still parse, but cannot restore dollar
+reservations. Preserve actual overrun in accounting and communicate the admission
+cutoff to users; see [request policy](gateway-request-policy.md#shared-model-spending-and-simultaneous-requests).

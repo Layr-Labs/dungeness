@@ -144,7 +144,7 @@ launch paid model runs or establish Docker/provider compatibility.
 ## Compatible provider profiles
 
 The gateway records HTTP 400 JSON `invalid_request_error` responses as zero-token
-receipts and releases their credit reservations. Rejected requests still count
+receipts and releases their simultaneous request slots. Rejected requests still count
 toward the request limit. HTTP 422 responses, ambiguous errors, and successful
 responses without usage remain accounting failures and block subsequent model
 calls. No provider-name exception infers free usage from a plain-text error.

@@ -153,6 +153,7 @@ class SearchPolicyTests(unittest.TestCase):
     def test_responses_preserve_harness_prompt_without_controller_calls(self) -> None:
         payload = {
             "model": "gpt-5.6-sol",
+            "max_output_tokens": 16384,
             "input": [
                 {"role": "developer", "content": "Use my own research strategy."},
                 {"role": "user", "content": "Evaluate when useful, then finish."},
@@ -793,7 +794,10 @@ class UsageTests(unittest.TestCase):
                 yield stream[:70]
                 yield stream[70:]
 
+        upstream_started = asyncio.Event()
+
         async def upstream(request: httpx.Request) -> httpx.Response:
+            upstream_started.set()
             payload = json.loads(request.content)
             self.assertEqual(payload["model"], "moonshotai/kimi-k3")
             self.assertNotIn("reasoning", payload)
@@ -822,12 +826,16 @@ class UsageTests(unittest.TestCase):
             ]
 
             async def receive():
-                return events.pop(0) if events else {"type": "http.disconnect"}
+                if events and events[0]["type"] == "http.request":
+                    return events.pop(0)
+                await upstream_started.wait()
+                return {"type": "http.disconnect"}
 
             async def send(_message):
                 pass
 
-            await app(scope, receive, send)
+            with patch.object(gateway, "stopping", False):
+                await app(scope, receive, send)
             for task in list(_BACKGROUND_TASKS):
                 await task
 
@@ -1072,7 +1080,10 @@ class UsageTests(unittest.TestCase):
                 yield stream[:60]
                 yield stream[60:]
 
+        upstream_started = asyncio.Event()
+
         async def upstream(request: httpx.Request) -> httpx.Response:
+            upstream_started.set()
             return httpx.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
@@ -1096,12 +1107,16 @@ class UsageTests(unittest.TestCase):
             ]
 
             async def receive():
-                return events.pop(0) if events else {"type": "http.disconnect"}
+                if events and events[0]["type"] == "http.request":
+                    return events.pop(0)
+                await upstream_started.wait()
+                return {"type": "http.disconnect"}
 
             async def send(_message):  # agent disconnected; drop everything
                 pass
 
-            await app(scope, receive, send)
+            with patch.object(gateway, "stopping", False):
+                await app(scope, receive, send)
             for task in list(_BACKGROUND_TASKS):  # let the pump finish accounting
                 await task
 
@@ -1140,7 +1155,10 @@ class UsageTests(unittest.TestCase):
                 yield stream[:half]
                 yield stream[half:]
 
+        upstream_started = asyncio.Event()
+
         async def upstream(request: httpx.Request) -> httpx.Response:
+            upstream_started.set()
             return httpx.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
@@ -1164,12 +1182,16 @@ class UsageTests(unittest.TestCase):
             ]
 
             async def receive():
-                return events.pop(0) if events else {"type": "http.disconnect"}
+                if events and events[0]["type"] == "http.request":
+                    return events.pop(0)
+                await upstream_started.wait()
+                return {"type": "http.disconnect"}
 
             async def send(_message):
                 pass
 
-            await app(scope, receive, send)
+            with patch.object(gateway, "stopping", False):
+                await app(scope, receive, send)
             for task in list(_BACKGROUND_TASKS):
                 await task
 

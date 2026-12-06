@@ -35,7 +35,7 @@ from gateway_models import (
 from gateway_provider_cost import openrouter_charge
 from gateway_stream import CompletionBarrier
 from gateway_google import NativeGoogleResponse, parse_path as google_path, upstream_request as google_upstream_request
-from gateway_reservations import validate_generation
+from gateway_reservations import prepare_generation
 from gateway_errors import GatewayPolicyError, recovery
 from gateway_security import SecretFilter, ResponseLimitExceeded, MAX_RESPONSE_BYTES, safe_provider_error
 import gateway_pricing
@@ -49,6 +49,7 @@ from gateway_request_policy import validate_model_headers, validate_model_reques
 from gateway_usage import (
     METRICS,
     UsageLedger,
+    BudgetExceeded,
     bounded_model_name,
     log_event,
     set_active_ledger,
@@ -194,6 +195,10 @@ class Gateway:
             self.run_id,
             Path(os.environ.get("TESTBED_USAGE_DIR", "/var/lib/testbed/usage")),
         )
+        self.model_waiters = []
+        self.model_queue_limit = 16
+        self.model_queue_timeout_seconds = 30.0
+        self.stopping = False
         set_active_ledger(self.ledger)
         allowed = os.environ.get("DUNGENESS_ALLOWED_MODELS")
         pairs = json.loads(allowed) if allowed else None
@@ -272,23 +277,52 @@ class Gateway:
                 "Model is not present in the trusted pricing policy; use an allowed priced model or contact the operator.") from error
         validate_declared_request(payload, request_pricing)
         openrouter_cache_ttl(provider, operation, payload, request_pricing)
-        if self.allowed_models is None:
-            self.ledger.reserve("model_requests")
-        else:
-            if os.environ.get("DUNGENESS_BOUNDED_REQUESTS") == "1":
-                # Sizing and admission share the ledger lock: concurrent calls
-                # cannot each allocate the same remaining credits.
-                with self.ledger.lock:
-                    payload, tokens, usd = validate_generation(
-                        provider, operation, payload, pricing_for_request(provider, model),
-                        maximum=int(os.environ.get("DUNGENESS_MAX_OUTPUT_TOKENS", "65536")),
-                        available_usd=self.ledger.available_model_usd())
-                    self.ledger.admit_model(request.state.request_id, tokens=tokens or 0, usd=usd,
-                                            exclusive=tokens is None)
-            else:
-                self.ledger.admit_model(request.state.request_id)
+        # Preserve the existing opt-in output-limit policy. Neither this flag
+        # nor REQUEST_RESERVATION_USD restores pessimistic cost reservations.
+        if os.environ.get("DUNGENESS_BOUNDED_REQUESTS") == "1":
+            payload = prepare_generation(payload, operation,
+                maximum=int(os.environ.get("DUNGENESS_MAX_OUTPUT_TOKENS", "65536")))
+        await self.wait_for_model_slot(request)
         log_event("model_request_admitted", request_id=request.state.request_id)
         return payload
+
+    async def wait_for_model_slot(self, request):
+        """Bounded FIFO waiting, shared by every agent and provider in this run."""
+        self.ledger.check_model_budget()
+        if len(self.model_waiters) >= self.model_queue_limit:
+            raise BudgetExceeded("Model request queue is full; retry with backoff.",
+                code="model_queue_full", retryable=True)
+        ticket = object()
+        self.model_waiters.append(ticket)
+        deadline = asyncio.get_running_loop().time() + self.model_queue_timeout_seconds
+        waited = False
+        try:
+            while True:
+                if self.stopping:
+                    raise BudgetExceeded("Gateway is stopping; no new calls can start.", code="gateway_cancelled")
+                disconnected = getattr(request.state, "gateway_disconnected", None)
+                if ((disconnected is not None and disconnected.is_set()) or
+                        (disconnected is None and waited and await request.is_disconnected())):
+                    raise BudgetExceeded("Queued model request was cancelled before forwarding.",
+                        code="model_request_cancelled", action="inspect_existing_request")
+                self.ledger.check_model_budget()
+                if self.model_waiters[0] is ticket:
+                    try:
+                        self.ledger.admit_model(request.state.request_id)
+                        return
+                    except BudgetExceeded as error:
+                        if error.code != "model_concurrency_limit":
+                            raise
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise BudgetExceeded("Timed out waiting for a simultaneous model request slot; retry with backoff.",
+                        code="model_concurrency_limit", retryable=True)
+                # Poll the synchronous ledger so direct settlement and accounting
+                # failures wake waiters too, without another lock/event protocol.
+                waited = True
+                await asyncio.sleep(min(0.1, remaining))
+        finally:
+            self.model_waiters.remove(ticket)
 
     async def proxy_model(
         self, provider: str, path: str, request: Request
@@ -543,8 +577,8 @@ class Gateway:
                                retryable=getattr(request.state, "transport_not_sent", False),
                                action=None if getattr(request.state, "transport_not_sent", False) else "inspect_partial_response"))
 
-        # Reuse credentials checked before reservation. Reading them a second
-        # time could fail after admission and strand the reservation.
+        # Reuse credentials checked before admission. Reading them a second
+        # time could fail after admission and strand the pending request.
         auth_headers = request.state.provider_headers
         private_values = request.state.provider_private_values
         response_filter = SecretFilter(private_values)

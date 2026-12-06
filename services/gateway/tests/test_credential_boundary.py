@@ -169,13 +169,18 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
                     yield b'data: {"type":"response.output_text.delta","delta":"fixture"}\n\n'
                 yield ('data: '+json.dumps({'type':'response.completed',
                     'response':{'usage':USAGE}})+'\n\n').encode()
+        upstream_started = asyncio.Event()
         def handler(request):
+            upstream_started.set()
             return httpx.Response(200,stream=Stream(),headers={'content-type':'text/event-stream'})
         async def action(client,runtime):
             events=[{'type':'http.request','body':json.dumps({'model':'gpt-5.6-sol',
                      'input':'fixture','stream':True}).encode(),'more_body':False}]
             async def receive():
-                return events.pop(0) if events else {'type':'http.disconnect'}
+                if events:
+                    return events.pop(0)
+                await upstream_started.wait()
+                return {'type':'http.disconnect'}
             async def send(message):pass
             await gateway.app({'type':'http','method':'POST','path':'/model/openai/v1/responses',
                 'query_string':b'', 'headers':[(b'content-type',b'application/json')]},receive,send)
@@ -199,14 +204,15 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_active_request_bound_rejects_before_reading_body(self):
         invoked=[]
         async def app(scope,receive,send):invoked.append(True)
-        middleware=RequestBoundsMiddleware(app);middleware.active=8
+        middleware=RequestBoundsMiddleware(app);middleware.active=24
         async def receive():raise AssertionError('Capacity rejection must not read body')
         sent=[]
         async def send(message):sent.append(message)
         await middleware({'type':'http','path':'/model/openai/v1/responses'},receive,send)
         self.assertEqual(sent[0]['status'],429)
+        self.assertEqual(dict(sent[0]['headers'])[b'retry-after'], b'1')
         self.assertFalse(invoked)
-        self.assertEqual(middleware.active,8)
+        self.assertEqual(middleware.active,24)
 
     async def test_request_body_limit_counts_chunks_without_trusting_content_length(self):
         invoked=[]

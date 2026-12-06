@@ -60,22 +60,20 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(calls)
             self.assertEqual(runtime.ledger.counts['model_requests'], 0)
 
-    async def test_budget_stop_vs_wait_vs_correct(self):
+    async def test_budget_stop_vs_simultaneous_request_wait(self):
         async with harness() as (_, runtime, __):
             ledger = runtime.ledger
             ledger.usd_limit = 1
-            ledger.admit_model('active', usd=.9)
+            ledger.max_parallel_requests = 1
+            ledger.admit_model('active')
             with self.assertRaises(BudgetExceeded) as wait:
-                ledger.admit_model('wait', usd=.5)
+                ledger.admit_model('wait')
             self.assertEqual(wait.exception.details['category'], 'retryable')
-            with self.assertRaises(BudgetExceeded) as correct:
-                ledger.admit_model('large', usd=2)
-            self.assertEqual(correct.exception.details['run_action'], 'continue')
-            self.assertFalse(correct.exception.details['retryable'])
+            self.assertEqual(wait.exception.details['run_action'], 'continue')
             ledger.finish_model('active', accounted=True)
             ledger.usd_spent = 1
             with self.assertRaises(BudgetExceeded) as stop:
-                ledger.admit_model('exhausted', usd=.1)
+                ledger.admit_model('exhausted')
             self.assertEqual(stop.exception.details['run_action'], 'stop')
             self.assertFalse(stop.exception.details['retryable'])
 

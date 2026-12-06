@@ -224,7 +224,7 @@ class TypeSafeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(test_gateway.canonical_events(root, "model.accounting")[0]["normalized_usd"],
                              0.000000042)
 
-    async def test_exclusive_reservation_releases_for_other_model(self):
+    async def test_typed_decisions_and_chat_share_simultaneous_slots(self):
         started, finish = asyncio.Event(), asyncio.Event()
         async def respond(request):
             if request.url.host == "api.typesafe.ai":
@@ -236,8 +236,8 @@ class TypeSafeTests(unittest.IsolatedAsyncioTestCase):
             pending = asyncio.create_task(client.post(PATH, json=BODY))
             try:
                 await asyncio.wait_for(started.wait(), 5)
-                self.assertEqual((await client.post(CHAT_PATH, json=CHAT_BODY)).status_code, 429)
-                self.assertEqual(len(calls), 1)
+                self.assertEqual((await client.post(CHAT_PATH, json=CHAT_BODY)).status_code, 200)
+                self.assertEqual(len(calls), 2)
             finally:
                 finish.set()
                 reply = await pending

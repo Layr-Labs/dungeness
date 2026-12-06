@@ -7,6 +7,7 @@ JSON schemas are data: their vocabulary is not a search-policy signal.
 from __future__ import annotations
 
 from typing import Any
+from gateway_errors import GatewayPolicyError
 from gateway_history_diagnostics import HistoryShapeError, history_at, known_type, describe
 
 
@@ -453,6 +454,9 @@ def text_or_tokens(value: Any) -> None:
 
 def validate_model_request(provider: str, operation: str, payload: Any) -> None:
     """All model routes call this before accounting, translation or forwarding."""
+    if operation == "messages/count_tokens":
+        raise GatewayPolicyError("model_operation_unsupported",
+            "Token-count requests are not supported by this metered gateway; send a generation request instead.")
     if operation == "systemone":
         from gateway_typesafe import validate_request
         validate_request(payload)
@@ -473,7 +477,7 @@ def validate_model_request(provider: str, operation: str, payload: Any) -> None:
         allowed = frozenset({"model", "input", "instructions"})
     elif operation == "chat/completions":
         allowed = CHAT_FIELDS
-    elif operation in ("messages", "messages/count_tokens"):
+    elif operation == "messages":
         allowed = MESSAGES_FIELDS
     elif operation == "completions":
         allowed = COMPLETIONS_FIELDS

@@ -105,7 +105,6 @@ model_access:
       request_model: jev-1.14.0
       api: typesafe-systemone
       name_format: request
-  bounded_requests: true
   max_parallel_requests: 4
 ```
 
@@ -147,11 +146,11 @@ TypeSafe reports billable input tokens and free output tokens. The reference
 price is $0.042 per million input tokens, checked 2026-12-04 against
 [pricing](https://typesafe.ai/pricing) and the
 [System One API](https://docs.typesafe.ai/api/system-one).
-Output tokens remain in usage records. Because this API has no output-token
-limit, bounded admission reserves the remaining run allowance exclusively
-until the receipt settles. Other calls wait/retry during that request; no
-unsupported `max_tokens` field is inserted. As with other exclusive requests,
-this is an admission rule, not an upstream cash cap.
+Output tokens remain in usage records. Jev shares the same actual-spend cutoff
+and simultaneous model request slots as chat models; it does not reserve the
+whole remaining budget. Its API has no output-token limit, so no unsupported
+`max_tokens` field is inserted. In-flight calls can overshoot the run budget;
+missing accounting blocks further calls.
 
 The explicit TypeSafe error contract recognizes complete JSON rate-limit (429)
 and overload (529) rejections with a supported `message`, `error`, or `detail`
@@ -568,8 +567,8 @@ final receipts block further model admissions. OpenRouter supplies the pinned
 Only text, thinking, structured JSON and locally executed function calls are
 supported. Hosted tools, remote cached content, file/media inputs and unreviewed
 operations are rejected. Native camelCase and snake_case field names are accepted
-without rewriting them; duplicate aliases are rejected. The gateway can insert
-an omitted output allowance for budget enforcement. Explicit allowances are
+without rewriting them; duplicate aliases are rejected. When `model_access.bounded_requests` is true, the gateway can insert
+an omitted output allowance. Explicit allowances are
 honored or rejected, never silently reduced.
 
 Check a native request offline (the model is in the URL, not the JSON body):

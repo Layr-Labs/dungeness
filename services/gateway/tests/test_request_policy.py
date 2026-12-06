@@ -239,6 +239,7 @@ class RequestBoundaryTests(unittest.IsolatedAsyncioTestCase):
             for provider in ("openai", "example-api"):
                 payload = {
                     "model": MODELS[provider],
+                    "max_completion_tokens": 16384,
                     "messages": [{"role": "user", "content": "Use my own strategy."}],
                     "tools": [{"type": "function", "function": {
                         "name": "evaluate", "parameters": {"type": "object"}}}],
@@ -402,6 +403,10 @@ class RequestBoundaryTests(unittest.IsolatedAsyncioTestCase):
                         suffix = "?beta=true" if operation.startswith("messages") else ""
                         reply = await client.post(route(provider, operation) + suffix, json=payload,
                             headers={"x-untrusted-search": "true"})
+                        if operation == "messages/count_tokens":
+                            self.assertEqual(reply.status_code, 400, reply.text)
+                            self.assertEqual(reply.json()["diagnostic"]["code"], "model_operation_unsupported")
+                            continue
                         self.assertEqual(reply.status_code, 200, (provider, operation, reply.text))
                         expected += 1
                         if provider == "openrouter":
@@ -414,6 +419,7 @@ class RequestBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_codex_and_claude_local_tool_round_trips(self):
         responses = {
+            "max_output_tokens": 16384,
             "model": MODELS["openai"], "store": False, "include": ["reasoning.encrypted_content"],
             "reasoning": {"effort": "high", "summary": "auto"},
             "tools": [
