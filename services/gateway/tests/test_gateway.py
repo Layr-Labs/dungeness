@@ -794,7 +794,10 @@ class UsageTests(unittest.TestCase):
                 yield stream[:70]
                 yield stream[70:]
 
+        upstream_started = asyncio.Event()
+
         async def upstream(request: httpx.Request) -> httpx.Response:
+            upstream_started.set()
             payload = json.loads(request.content)
             self.assertEqual(payload["model"], "moonshotai/kimi-k3")
             self.assertNotIn("reasoning", payload)
@@ -823,7 +826,10 @@ class UsageTests(unittest.TestCase):
             ]
 
             async def receive():
-                return events.pop(0) if events else {"type": "http.disconnect"}
+                if events and events[0]["type"] == "http.request":
+                    return events.pop(0)
+                await upstream_started.wait()
+                return {"type": "http.disconnect"}
 
             async def send(_message):
                 pass
@@ -1074,7 +1080,10 @@ class UsageTests(unittest.TestCase):
                 yield stream[:60]
                 yield stream[60:]
 
+        upstream_started = asyncio.Event()
+
         async def upstream(request: httpx.Request) -> httpx.Response:
+            upstream_started.set()
             return httpx.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
@@ -1098,7 +1107,10 @@ class UsageTests(unittest.TestCase):
             ]
 
             async def receive():
-                return events.pop(0) if events else {"type": "http.disconnect"}
+                if events and events[0]["type"] == "http.request":
+                    return events.pop(0)
+                await upstream_started.wait()
+                return {"type": "http.disconnect"}
 
             async def send(_message):  # agent disconnected; drop everything
                 pass
@@ -1143,7 +1155,10 @@ class UsageTests(unittest.TestCase):
                 yield stream[:half]
                 yield stream[half:]
 
+        upstream_started = asyncio.Event()
+
         async def upstream(request: httpx.Request) -> httpx.Response:
+            upstream_started.set()
             return httpx.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
@@ -1167,7 +1182,10 @@ class UsageTests(unittest.TestCase):
             ]
 
             async def receive():
-                return events.pop(0) if events else {"type": "http.disconnect"}
+                if events and events[0]["type"] == "http.request":
+                    return events.pop(0)
+                await upstream_started.wait()
+                return {"type": "http.disconnect"}
 
             async def send(_message):
                 pass

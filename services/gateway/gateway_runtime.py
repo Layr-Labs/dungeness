@@ -300,7 +300,9 @@ class Gateway:
             while True:
                 if self.stopping:
                     raise BudgetExceeded("Gateway is stopping; no new calls can start.", code="gateway_cancelled")
-                if waited and await request.is_disconnected():
+                disconnected = getattr(request.state, "gateway_disconnected", None)
+                if ((disconnected is not None and disconnected.is_set()) or
+                        (disconnected is None and waited and await request.is_disconnected())):
                     raise BudgetExceeded("Queued model request was cancelled before forwarding.",
                         code="model_request_cancelled", action="inspect_existing_request")
                 self.ledger.check_model_budget()
