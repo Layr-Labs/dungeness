@@ -35,7 +35,7 @@ from gateway_models import (
 from gateway_provider_cost import openrouter_charge
 from gateway_stream import CompletionBarrier
 from gateway_google import NativeGoogleResponse, parse_path as google_path, upstream_request as google_upstream_request
-from gateway_reservations import prepare_generation
+from gateway_reservations import prepare_generation, bounded_request
 from gateway_errors import GatewayPolicyError, recovery
 from gateway_security import SecretFilter, ResponseLimitExceeded, MAX_RESPONSE_BYTES, safe_provider_error
 import gateway_pricing
@@ -279,14 +279,20 @@ class Gateway:
         openrouter_cache_ttl(provider, operation, payload, request_pricing)
         # Preserve the existing opt-in output-limit policy. Neither this flag
         # nor REQUEST_RESERVATION_USD restores pessimistic cost reservations.
+        tokens = 0
         if os.environ.get("DUNGENESS_BOUNDED_REQUESTS") == "1":
             payload = prepare_generation(payload, operation,
                 maximum=int(os.environ.get("DUNGENESS_MAX_OUTPUT_TOKENS", "65536")))
-        await self.wait_for_model_slot(request)
+            if self.ledger.limits["model_tokens"] is not None:
+                # Only an explicitly configured token cap needs the legacy
+                # token bound. Never use the dollar estimate for admission.
+                _, tokens, _ = bounded_request(payload, operation, request_pricing,
+                    maximum=int(os.environ.get("DUNGENESS_MAX_OUTPUT_TOKENS", "65536")))
+        await self.wait_for_model_slot(request, tokens=tokens)
         log_event("model_request_admitted", request_id=request.state.request_id)
         return payload
 
-    async def wait_for_model_slot(self, request):
+    async def wait_for_model_slot(self, request, *, tokens=0):
         """Bounded FIFO waiting, shared by every agent and provider in this run."""
         self.ledger.check_model_budget()
         if len(self.model_waiters) >= self.model_queue_limit:
@@ -296,6 +302,7 @@ class Gateway:
         self.model_waiters.append(ticket)
         deadline = asyncio.get_running_loop().time() + self.model_queue_timeout_seconds
         waited = False
+        blocked = None
         try:
             while True:
                 if self.stopping:
@@ -308,13 +315,17 @@ class Gateway:
                 self.ledger.check_model_budget()
                 if self.model_waiters[0] is ticket:
                     try:
-                        self.ledger.admit_model(request.state.request_id)
+                        self.ledger.admit_model(request.state.request_id, tokens=tokens)
                         return
                     except BudgetExceeded as error:
-                        if error.code != "model_concurrency_limit":
+                        if (error.code not in {"model_concurrency_limit", "model_token_reservation_rejected"}
+                                or not error.details["retryable"]):
                             raise
+                        blocked = error
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
+                    if blocked is not None:
+                        raise blocked
                     raise BudgetExceeded("Timed out waiting for a simultaneous model request slot; retry with backoff.",
                         code="model_concurrency_limit", retryable=True)
                 # Poll the synchronous ledger so direct settlement and accounting

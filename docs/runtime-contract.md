@@ -16,7 +16,8 @@ additive changes do not require an envelope version change.
 | `command-harness-v1` | A `dungeness-command-v1` agent executes its entrypoint in the sandbox; submitted code cannot select host Python imports. |
 | `run-model-access-v1` | The run spec selects the permitted model set and gateway model limits and concurrency policy. |
 | `priced-model-requests-v1` | Requests are validated against declared models and trusted price configuration. |
-| `actual-spend-admission-v1` | Shared actual-spend/token admission cutoff with bounded simultaneous requests and a bounded wait queue; completed in-flight calls may overshoot. Existing opt-in output limits and unresolved-usage blocking remain enforced. |
+| `actual-spend-admission-v1` | Shared actual-spend admission cutoff with bounded simultaneous requests and a bounded wait queue; completed in-flight calls may overshoot. Existing bounded-mode token admission, opt-in output limits and unresolved-usage blocking remain enforced. |
+| `bounded-token-admission-v1` | When bounded mode and an explicit token cap are enabled, admission retains conservative in-flight token holds independently of dollar spending. |
 | `cache-duration-accounting-v1` | Native Messages usage distinguishes five-minute and one-hour cache writes; missing duration evidence blocks settlement. |
 | `command-exit-status-v1` | The command adapter uses Harbor's `return_code`; unsuccessful harness exits cannot silently become success. |
 | `rejected-request-accounting-v1` | Recognized pre-generation rejection responses settle with zero tokens and release simultaneous request slots; ambiguous failures are not treated as free success. |

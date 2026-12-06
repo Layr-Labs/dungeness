@@ -27,7 +27,12 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
             'input_tokens': 2, 'output_tokens': 1, 'total_tokens': 3, 'cost': cost}})
 
     async def test_ten_agents_share_four_simultaneous_calls_without_false_budget_refusals(self):
+        with patch.dict('os.environ', {'DUNGENESS_BOUNDED_REQUESTS':'1'}):
+            await self.ten_agents()
+
+    async def ten_agents(self):
         async with harness() as (client, runtime, _):
+            runtime.ledger.limits['model_tokens'] = None
             runtime.ledger.max_parallel_requests = 4
             runtime.ledger.usd_limit = 20
             runtime.ledger.usd_spent = runtime.ledger.budget_usd_spent = 10.034591

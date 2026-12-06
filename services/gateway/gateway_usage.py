@@ -789,7 +789,7 @@ class UsageLedger:
             if self.limits["model_requests"] is not None and self.counts["model_requests"] >= self.limits["model_requests"]:
                 raise BudgetExceeded("budget exhausted for model_requests", code="request_budget_exhausted")
 
-    def admit_model(self, request_id: str) -> None:
+    def admit_model(self, request_id: str, *, tokens: int | None = 0) -> None:
         """Atomically admit against actual spend and simultaneous request slots.
 
         In-flight calls can overshoot the cap. Persist their IDs before sending:
@@ -797,6 +797,8 @@ class UsageLedger:
         """
         if not REQUEST_ID_RE.fullmatch(request_id):
             raise ValueError("Invalid model request ID")
+        if tokens is not None and (type(tokens) is not int or tokens < 0):
+            raise ValueError("Invalid model token reservation")
         with self.lock:
             self.check_model_budget()
             if request_id in self.model_inflight:
@@ -804,9 +806,22 @@ class UsageLedger:
             if len(self.model_inflight) >= self.max_parallel_requests:
                 raise BudgetExceeded("Simultaneous model request limit reached; retry after active calls finish.",
                     code="model_concurrency_limit", retryable=True)
+            token_limit = self.limits["model_tokens"]
+            if token_limit is not None:
+                remaining = token_limit - self.counts["model_tokens"]
+                # Preserve explicit token-cap admission independently of dollars.
+                # Opaque history cannot be estimated: it takes the token allowance
+                # exclusively, as in the previous bounded runtime.
+                if tokens is None and self.model_inflight:
+                    raise BudgetExceeded("Wait for active calls before using opaque history with a token cap.",
+                        code="model_token_reservation_rejected", retryable=True)
+                tokens = remaining if tokens is None else tokens
+                if tokens + sum(self.model_token_inflight.values()) > remaining:
+                    raise BudgetExceeded("Request does not fit the remaining token allowance.",
+                        code="model_token_reservation_rejected", retryable=tokens <= remaining)
             self.reserve("model_requests", save=False)
             self.model_inflight[request_id] = 0.0
-            self.model_token_inflight[request_id] = 0
+            self.model_token_inflight[request_id] = tokens or 0
             try:
                 # One write: a replacement never finds a counted call without its pending ID.
                 self._write_summary_locked()
