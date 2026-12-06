@@ -232,7 +232,8 @@ class TypeSafeTests(unittest.IsolatedAsyncioTestCase):
                 await finish.wait()
                 return httpx.Response(200, json=RESULT)
             return httpx.Response(200, json=CHAT_RESULT)
-        async with mixed_gateway(respond) as (client, _, calls, _):
+        async with mixed_gateway(respond) as (client, runtime, calls, _):
+            runtime.ledger.limits["model_tokens"] = None
             pending = asyncio.create_task(client.post(PATH, json=BODY))
             try:
                 await asyncio.wait_for(started.wait(), 5)

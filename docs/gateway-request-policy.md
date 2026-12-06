@@ -266,8 +266,11 @@ Admission uses actual accounted spending, not estimated input bytes, cache price
 or maximum completion cost. When spending reaches the run budget, no new model
 calls start. Already-running calls finish and their complete usage is recorded.
 **The budget is an admission cutoff, not a guaranteed maximum provider bill:**
-multiple in-flight calls can produce an overrun. The same rule applies to token
-limits. Missing or unresolved accounting blocks new calls. The ledger persists
+multiple in-flight calls can produce an overrun. With `bounded_requests: true`,
+an explicit token cap retains conservative token admission (including in-flight
+token holds); it does not reserve dollars. Temporary token pressure queues, while
+a request larger than the remaining token allowance is correctable. Without a
+token cap, there are no token holds. Missing or unresolved accounting blocks new calls. The ledger persists
 spending and pending request IDs across restarts; restarting cannot reset a budget
 or erase an unknown charge.
 
