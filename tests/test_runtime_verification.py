@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import signal
 import subprocess
 import sys
@@ -95,6 +96,93 @@ class RuntimeVerificationTests(unittest.TestCase):
         self.assertEqual([fault["status"] for fault in self.evidence["faults"]], ["failed", "detected"])
         self.assertEqual(self.evidence["faults"][0]["error"], "Cannot parse route report: route assertion")
         self.assertNotIn("error", self.evidence["faults"][1])
+
+    def test_run_file_faults_fail_at_expected_assertions(self):
+        shutil.copytree(REPOSITORY / "src", self.root / "src")
+        (self.root / "services").mkdir()
+        (self.root / "services/gateway").symlink_to(REPOSITORY / "services/gateway", target_is_directory=True)
+        fixture = Path("script/verify/run_files.py")
+        (self.root / fixture.parent).mkdir(parents=True)
+        shutil.copy2(REPOSITORY / fixture, self.root / fixture)
+        record_command = self.loop["record_command"]
+
+        def run(evidence, name, argv, cwd, env):
+            self.assertEqual(argv[-1], str(fixture))
+            return record_command(evidence, name, [sys.executable, "-B", str(fixture)], cwd, env)
+
+        with patch.dict(self.loop, record_command=run):
+            code, _ = self.loop["run_file_check"](self.root, self.evidence, "run-files", None)
+            self.assertEqual(code, 0, (self.logs / "run-files.log").read_text())
+            for fault, assertion in (
+                ("fragile-run-reader", "finalization raised on damaged run files"),
+                ("unguarded-finalization", "interrupted finalization left the run without a terminal status"),
+            ):
+                with self.subTest(fault=fault):
+                    mutated = self.root / fault
+                    shutil.copytree(self.root / "src", mutated / "src")
+                    (mutated / "services").symlink_to(self.root / "services", target_is_directory=True)
+                    (mutated / fixture.parent).mkdir(parents=True)
+                    shutil.copy2(self.root / fixture, mutated / fixture)
+                    with patch.dict(self.loop, scratch=lambda *_: nullcontext(mutated)):
+                        self.loop["proof"](self.evidence, None, None, None, fault=fault)
+                    self.assertEqual(self.evidence["faults"][-1]["status"], "detected")
+                    lines = (self.logs / f"{fault}.log").read_text().splitlines()
+                    self.assertEqual([line for line in lines if line.startswith("AssertionError:")],
+                                     [f"AssertionError: VERIFY: {assertion}"])
+
+    def test_run_file_check_requires_errors_and_interrupted_score(self):
+        with patch.object(sys, "path", sys.path.copy()):
+            fixture = runpy.run_path(REPOSITORY / "script/verify/run_files.py")
+        records = fixture["records"]
+        write_json = records.write_json
+        cases = (
+            ("damaged", "error", "damaged execution result did not record the read error"),
+            ("interrupted", "metrics", "interrupted finalization did not publish the evaluator score"),
+            ("interrupted", "error", "interrupted finalization did not record an error"),
+        )
+        for stage, field, assertion in cases:
+            with self.subTest(stage=stage, field=field):
+                root = self.root / f"{stage}-{field}"
+
+                def write_without_field(path, value):
+                    data = value.get("data", {})
+                    interrupted = path.parent == root / "fixture"
+                    if path.name == "record.json" and data.get("status") == "failed" and interrupted == (stage == "interrupted"):
+                        data.pop(field, None)
+                    write_json(path, value)
+
+                with patch.object(records, "write_json", side_effect=write_without_field), \
+                     redirect_stderr(io.StringIO()):
+                    with self.assertRaisesRegex(AssertionError, f"VERIFY: {assertion}"):
+                        fixture["check"](root)
+
+    def test_run_file_check_exercises_damaged_usage_summary(self):
+        with patch.object(sys, "path", sys.path.copy()):
+            fixture = runpy.run_path(REPOSITORY / "script/verify/run_files.py")
+        compiler = fixture["compiler"]
+        runs_root = compiler.RUNS_ROOT
+        with redirect_stderr(io.StringIO()) as stderr:
+            fixture["check"](self.root)
+
+        self.assertEqual(compiler.RUNS_ROOT, runs_root)
+        summary = self.root / "runs/fixture/prior/usage/summary.json"
+        self.assertIn(f"skipped damaged run data in {summary}\n", stderr.getvalue())
+
+    def test_run_file_check_distinguishes_finalization_exception_from_nonterminal_status(self):
+        with patch.object(sys, "path", sys.path.copy()):
+            fixture = runpy.run_path(REPOSITORY / "script/verify/run_files.py")
+        error = ValueError("damaged run files")
+        cases = (
+            (error, "finalization raised on damaged run files"),
+            (None, "damaged execution result prevented terminal run status"),
+        )
+        for cause, assertion in cases:
+            with self.subTest(assertion=assertion):
+                root = self.root / ("raised" if cause else "nonterminal")
+                with patch.object(fixture["records"], "finalize_run_record", side_effect=cause):
+                    with self.assertRaisesRegex(AssertionError, f"^VERIFY: {assertion}$") as caught:
+                        fixture["check"](root)
+                self.assertIs(caught.exception.__cause__, cause)
 
     def test_malformed_route_report_fails_command_evidence(self):
         def command(_argv, _cwd, _env, output, _stderr):
@@ -488,6 +576,7 @@ class RuntimeVerificationTests(unittest.TestCase):
         sdk = Mock(side_effect=subprocess.TimeoutExpired(["google-sdk"], 1))
         with patch.dict(self.loop, LINUX_X86=False, checked=Mock(return_value=self.check_log()),
                         scratch=Mock(return_value=nullcontext(self.root)), route_check=Mock(return_value=(0, "")),
+                        run_file_check=Mock(return_value=(0, "")),
                         gateway_check=Mock(return_value=(1, "")), scored_run=Mock(return_value=(0, "")),
                         record_command=sdk):
             with self.assertRaisesRegex(AssertionError, "Gateway isolation failed.*google-sdk.*timed out"):

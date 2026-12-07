@@ -181,7 +181,7 @@ def harbor_result_outcome(
 ) -> tuple[str | None, str | None]:
     stats = harbor_result.get("stats")
     if not isinstance(stats, dict):
-        return None, None
+        return "failed", "The execution result could not be read."
 
     errored = stats.get("n_errored_trials", 0)
     cancelled = stats.get("n_cancelled_trials", 0)
