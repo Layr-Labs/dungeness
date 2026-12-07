@@ -14,10 +14,10 @@ RATES = {'input_per_mtok': 2, 'cached_read_per_mtok': .5, 'output_per_mtok': 10}
 
 
 class ReservationTests(unittest.TestCase):
-    def test_unbounded_mode_preserves_omitted_and_large_output_limits(self):
+    def test_dollar_only_run_forwards_missing_and_large_output_limits_whatever_the_launcher_asks(self):
         async def run():
-            for flag in ('', '0'):
-                with patch.dict(os.environ, {'DUNGENESS_BOUNDED_REQUESTS': flag}):
+            for flag in ('', '0', '1'):
+                with patch.dict(os.environ, {'DUNGENESS_BOUNDED_REQUESTS': flag, 'DUNGENESS_MAX_OUTPUT_TOKENS': '1'}):
                     async with harness() as (client, runtime, calls):
                         body = request_body('openrouter', 'responses')
                         for payload in (body, {**body, 'max_output_tokens': 131072}):
@@ -28,7 +28,7 @@ class ReservationTests(unittest.TestCase):
                             json={**body, 'tools':[{'type':'web_search'}]})
                         self.assertEqual(reply.status_code, 400)
                         self.assertEqual(len(calls), 2)
-                        runtime.ledger.usd_limit = runtime.ledger.budget_usd_spent
+                        runtime.ledger.usd_limit = runtime.ledger.usd_spent
                         reply = await client.post(route('openrouter', 'responses'), json=body)
                         self.assertEqual(reply.json()['code'], 'model_budget_exhausted')
         asyncio.run(run())
@@ -115,7 +115,7 @@ class ReservationTests(unittest.TestCase):
                     return None
             with ThreadPoolExecutor(max_workers=8) as pool:
                 admitted = [x for x in pool.map(admit, range(8)) if x is not None]
-            self.assertEqual(len(admitted), 2)
+            self.assertEqual(len(admitted), 4)
             ledger.add_model_usage(billed_tokens=10, normalized_usd=.1)
             ledger.finish_model(admitted[0], accounted=True)
             ledger.admit_model('next')

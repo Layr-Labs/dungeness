@@ -61,12 +61,13 @@ def request_body(provider, operation):
 
 
 @asynccontextmanager
-async def harness(*, declared=True, web=False):
+async def harness(*, declared=True, web=False, token_cap=None, max_usd="100"):
     """HTTP requests are mocked; no live credentials or traffic."""
     with configured_profiles(), tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
         "TESTBED_USAGE_DIR": temp,
         "DUNGENESS_ALLOWED_MODELS": json.dumps(list(MODELS.items())) if declared else "",
-        "MAX_MODEL_REQUESTS": "100", "MAX_MODEL_TOKENS": "1000000", "MAX_MODEL_USD": "100",
+        "MAX_MODEL_REQUESTS": "100", "MAX_MODEL_TOKENS": "" if token_cap is None else str(token_cap),
+        "MAX_MODEL_USD": max_usd,
         "MAX_SEARCHES": "2" if web else "0", "MAX_FETCHES": "2" if web else "0",
         "DUNGENESS_CHATGPT_AUTH_FILE": str(Path(temp) / "auth.json"),
         "CLAUDE_ACCESS_TOKEN": "unused-claude-access",

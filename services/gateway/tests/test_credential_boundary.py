@@ -214,6 +214,54 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(invoked)
         self.assertEqual(middleware.active,24)
 
+    async def test_evaluator_event_is_accepted_while_model_calls_fill_every_place(self):
+        from gateway_security import MAX_ACTIVE_REQUESTS
+        release = asyncio.Event()
+        entered = asyncio.Queue()
+
+        async def app(scope, receive, send):
+            entered.put_nowait(scope["path"])
+            await release.wait()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        middleware = RequestBoundsMiddleware(app)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=middleware),
+                                     base_url="http://gateway") as client:
+            model_path = "/model/openai/v1/responses"
+            event_path = "/internal/events"
+            models = [asyncio.create_task(client.post(model_path)) for _ in range(24)]
+            events = []
+            try:
+                async with asyncio.timeout(3):
+                    for _ in models:
+                        self.assertEqual(await entered.get(), model_path)
+                for _ in range(4):
+                    event = asyncio.create_task(client.post(event_path))
+                    events.append(event)
+                    async with asyncio.timeout(3):
+                        done, _ = await asyncio.wait(
+                            [event, waiter := asyncio.create_task(entered.get())],
+                            return_when=asyncio.FIRST_COMPLETED)
+                        if event in done:
+                            waiter.cancel()
+                            await asyncio.gather(waiter, return_exceptions=True)
+                            self.fail(f"Evaluator event was refused: {event.result().text}")
+                        self.assertEqual(waiter.result(), event_path)
+                self.assertEqual(middleware.active, 28)
+                for path in (model_path, event_path):
+                    reply = await client.post(path)
+                    self.assertEqual(reply.status_code, 429, reply.text)
+                    self.assertEqual(reply.json()["error"]["code"], "gateway_capacity")
+                    self.assertEqual(reply.headers["retry-after"], "1")
+            finally:
+                release.set()
+                replies = await asyncio.gather(*models, *events)
+            self.assertEqual([reply.status_code for reply in replies], [200] * 28)
+            self.assertEqual(middleware.active, 0)
+            from gateway_usage import SIMULTANEOUS_MODEL_CALLS, WAITING_MODEL_CALLS
+            self.assertGreaterEqual(MAX_ACTIVE_REQUESTS, SIMULTANEOUS_MODEL_CALLS + WAITING_MODEL_CALLS)
+
     async def test_request_body_limit_counts_chunks_without_trusting_content_length(self):
         invoked=[]
         async def app(scope,receive,send):invoked.append(True)

@@ -22,10 +22,6 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
         await runtime.client.aclose()
         runtime.client = httpx.AsyncClient(transport=httpx.MockTransport(callback))
 
-    def response(self, cost=.1):
-        return httpx.Response(200, json={'id': 'gen-synthetic', 'output': [], 'usage': {
-            'input_tokens': 2, 'output_tokens': 1, 'total_tokens': 3, 'cost': cost}})
-
     async def test_ten_agents_share_four_simultaneous_calls_without_false_budget_refusals(self):
         with patch.dict('os.environ', {'DUNGENESS_BOUNDED_REQUESTS':'1'}):
             await self.ten_agents()
@@ -84,23 +80,31 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reply.status_code, 200, reply.text)
 
     async def test_queued_requests_recheck_spend_and_record_all_inflight_overrun(self):
-        async with harness() as (client, runtime, _):
-            runtime.ledger.usd_limit = .25
-            runtime.ledger.max_parallel_requests = 4
+        async with harness(max_usd=".25") as (client, runtime, _):
             release = asyncio.Event()
             entered = []
+
             async def upstream(request):
                 entered.append(request)
                 await release.wait()
-                return self.response(.1)
+                return httpx.Response(200, json={'id': 'gen-synthetic', 'output': [],
+                    'usage': {'input_tokens': 20000, 'cost': .1}})
+
             await self.mock(runtime, upstream)
             body = request_body('openrouter', 'responses')
-            jobs = [asyncio.create_task(client.post(route('openrouter','responses'), json=body)) for _ in range(10)]
-            await self.until(lambda: len(entered) == 4 and len(runtime.model_waiters) == 6)
-            release.set()
-            replies = await asyncio.wait_for(asyncio.gather(*jobs), 5)
+            jobs = [asyncio.create_task(client.post(route('openrouter', 'responses'), json=body)) for _ in range(10)]
+            try:
+                await self.until(lambda: len(entered) == 4 and len(runtime.model_waiters) == 6)
+                release.set()
+                replies = await asyncio.wait_for(asyncio.gather(*jobs), 5)
+            finally:
+                release.set()
+                await asyncio.gather(*jobs, return_exceptions=True)
             self.assertEqual(len(entered), 4)
+            self.assertEqual([reply.status_code for reply in replies[:4]], [200] * 4)
+            self.assertAlmostEqual(runtime.ledger.usd_spent, .4)
             self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .4)
+            self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .4)
             for reply in replies[4:]:
                 self.assertEqual(reply.status_code, 429)
                 self.assertEqual(reply.json()['code'], 'model_budget_exhausted')
@@ -109,36 +113,46 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(reply.headers['x-should-retry'], 'false')
                 self.assertFalse(reply.json()['diagnostic']['upstream_request_sent'])
             self.assertFalse(runtime.ledger.model_inflight)
-            with patch.dict('os.environ', {'MAX_MODEL_USD':'.25'}):
-                replaced = UsageLedger(runtime.run_id, runtime.ledger.directory)
+            summary = runtime.ledger.directory / 'summary.json'
+            admission = json.loads(summary.read_text())['admission']
+            self.assertEqual(admission['spend_cap_usd'], .25)
+            self.assertEqual(admission['overrun_usd'], .15)
+            replaced = UsageLedger(runtime.run_id, runtime.ledger.directory)
+            self.assertAlmostEqual(replaced.usd_spent, .4)
             self.assertAlmostEqual(replaced.budget_usd_spent, .4)
-            with self.assertRaises(BudgetExceeded):
+            self.assertEqual(json.loads(summary.read_text())['admission'], admission)
+            with self.assertRaises(BudgetExceeded) as stop:
                 replaced.admit_model('after-restart')
+            self.assertEqual(stop.exception.code, 'model_budget_exhausted')
 
-    async def test_queue_timeout_and_full_are_retryable_without_charges(self):
+    async def test_full_queue_is_a_retryable_wait_and_a_waiting_call_is_never_timed_out(self):
         async with harness() as (client, runtime, calls):
             runtime.ledger.max_parallel_requests = 1
-            runtime.model_queue_limit = 1
             runtime.model_queue_timeout_seconds = .15
             runtime.ledger.admit_model('active')
             body = request_body('openrouter', 'responses')
-            waiting = asyncio.create_task(client.post(route('openrouter','responses'), json=body))
-            await self.until(lambda: len(runtime.model_waiters) == 1)
-            full = await client.post(route('openrouter','responses'), json=body)
-            timed = await waiting
-            for reply, code in [(full, 'model_queue_full'), (timed, 'model_concurrency_limit')]:
+            url = route('openrouter', 'responses')
+            waiting = [asyncio.create_task(client.post(url, json=body)) for _ in range(16)]
+            try:
+                await self.until(lambda: len(runtime.model_waiters) == 16)
+                reply = await client.post(url, json=body)
                 self.assertEqual(reply.status_code, 429)
-                self.assertEqual(reply.json()['code'], code)
+                self.assertEqual(reply.json()['code'], 'model_queue_full')
                 self.assertEqual(reply.json()['action'], 'retry_with_backoff')
                 self.assertEqual(reply.json()['run_action'], 'continue')
                 self.assertTrue(reply.json()['retryable'])
                 self.assertEqual(reply.headers['retry-after'], '1')
                 self.assertFalse(reply.json()['diagnostic']['upstream_request_sent'])
-            self.assertEqual(runtime.ledger.counts['model_requests'], 1)
-            self.assertEqual(runtime.ledger.budget_usd_spent, 0)
-            self.assertFalse(calls)
-            runtime.ledger.finish_model('active', accounted=True)
-            self.assertEqual((await client.post(route('openrouter','responses'), json=body)).status_code, 200)
+                self.assertEqual(runtime.ledger.counts['model_requests'], 1)
+                self.assertEqual(runtime.ledger.budget_usd_spent, 0)
+                self.assertFalse(calls)
+                await asyncio.sleep(.3)
+                self.assertFalse(any(job.done() for job in waiting), 'a queued call expired before a slot opened')
+            finally:
+                runtime.ledger.finish_model('active', accounted=True)
+                replies = await asyncio.wait_for(asyncio.gather(*waiting), 5)
+            self.assertEqual([reply.status_code for reply in replies], [200] * 16)
+            self.assertEqual((await client.post(url, json=body)).status_code, 200)
 
     async def test_waiters_cancel_disconnect_or_stop_without_admission(self):
         for outcome in ('cancel', 'disconnect', 'accounting', 'shutdown'):
