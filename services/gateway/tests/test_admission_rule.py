@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import httpx
+
 import gateway_pricing as pricing
 import gateway_runtime
 import gateway_usage as usage
@@ -18,7 +20,7 @@ from test_usage_ledger_restart import USAGE_KEYS
 RULE = "actual-spend-admission-v2"
 
 
-def admission_events(directory):
+def journal_events(directory):
     journal = directory / "events.jsonl"
     return [json.loads(line) for line in journal.read_text().splitlines()] if journal.exists() else []
 
@@ -42,9 +44,13 @@ class AdmissionPricingTests(unittest.TestCase):
                            and provider in ("*", entry["provider"])]
                 self.assertTrue(entries)
                 for entry in entries:
-                    price = pricing.dearest_call_usd(entry)
+                    price, allowance = pricing.admission_headroom_usd(None, 4, [entry])
                     self.assertEqual(Decimal(str(price)), Decimal(call))
-                    self.assertEqual(Decimal(str(pricing.headroom_usd(price, 4))), Decimal(headroom))
+                    self.assertEqual(Decimal(str(allowance)), Decimal(headroom))
+
+    def test_headroom_rounds_up_after_multiplying_the_exact_price(self):
+        entry = {"input_per_mtok": .0000004, "cache_write_per_mtok": None, "output_per_mtok": 0}
+        self.assertEqual(pricing.admission_headroom_usd(None, 4, [entry]), (.000001, .000002))
 
     def test_no_call_within_the_sizing_costs_more_than_the_dearest_call(self):
         self.assertEqual(pricing.LARGEST_CALL_INPUT_TOKENS, 1_000_000)
@@ -55,7 +61,7 @@ class AdmissionPricingTests(unittest.TestCase):
                 threshold = tier["threshold_input_tokens"]
                 sizes.extend(size for size in (threshold, threshold + 1)
                              if size <= pricing.LARGEST_CALL_INPUT_TOKENS)
-            cap = pricing.dearest_call_usd(entry)
+            cap, _ = pricing.admission_headroom_usd(None, 4, [entry])
             for size in sizes:
                 tokens = {"input_tokens": size, "output_tokens": pricing.LARGEST_CALL_OUTPUT_TOKENS}
                 rates, tier_name = pricing.request_pricing_rates(tokens, entry)
@@ -81,12 +87,13 @@ class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
             path = Path(directory)
             runtime = gateway_runtime.Gateway()
             await runtime.client.aclose()
-            events = admission_events(path)
+            events = journal_events(path)
             self.assertEqual([(event["sequence"], event["kind"]) for event in events],
                              [(1, "gateway.admission"), (2, "gateway.model.access")])
             data = events[0]["data"]
             self.assertEqual(data, {
                 "rule": RULE, "spend_cap_usd": 20., "token_cap": None, "request_cap": None,
+                "zero_cost_call_cap": 1000,
                 "simultaneous_calls": 4, "waiting_calls": 16,
                 "largest_call_tokens": {"input": 1_000_000, "output": 128_000},
                 "dearest_call_usd": 10.56, "headroom_usd": 42.24,
@@ -97,33 +104,37 @@ class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(summary["admission"], {**data, "overrun_usd": 0.})
             replacement = gateway_runtime.Gateway()
             await replacement.client.aclose()
-            self.assertEqual([event for event in admission_events(path) if event["kind"] == "gateway.admission"],
+            self.assertEqual([event for event in journal_events(path) if event["kind"] == "gateway.admission"],
                              events[:1])
             with patch.dict(os.environ, {"MAX_MODEL_USD": "21"}):
                 replacement = gateway_runtime.Gateway()
                 await replacement.client.aclose()
-            records = [event for event in admission_events(path) if event["kind"] == "gateway.admission"]
+            records = [event for event in journal_events(path) if event["kind"] == "gateway.admission"]
             self.assertEqual(len(records), 2)
             self.assertEqual(records[0], events[0])
             self.assertEqual(records[1]["data"], {**data, "spend_cap_usd": 21.})
 
     async def test_uncapped_run_with_an_unpriced_allowlist_records_null_amounts(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
-            "TESTBED_USAGE_DIR": directory, "MAX_MODEL_USD": "", "MAX_MODEL_REQUESTS": "1",
+            "TESTBED_USAGE_DIR": directory, "MAX_MODEL_USD": "", "MAX_MODEL_REQUESTS": "1", "MAX_MODEL_TOKENS": "",
             "DUNGENESS_ALLOWED_MODELS": '[["openai","unpriced"]]',
         }):
             path = Path(directory)
             runtime = gateway_runtime.Gateway()
             await runtime.client.aclose()
-            events = admission_events(path)
+            events = journal_events(path)
             self.assertEqual([event["kind"] for event in events], ["gateway.admission"])
             event = events[0]
             summary = json.loads((path / "summary.json").read_text())["admission"]
             self.assertEqual(summary, {**event["data"], "overrun_usd": None})
-            self.assertEqual(summary["request_cap"], 1)
-            for key in ("spend_cap_usd", "dearest_call_usd", "headroom_usd", "overrun_usd"):
-                self.assertIsNone(summary[key])
-            self.assertIsNone(event["data"]["overrun_usd"])
+            self.assertEqual(event["data"], {
+                "rule": RULE, "spend_cap_usd": None, "token_cap": None, "request_cap": 1,
+                "zero_cost_call_cap": None, "simultaneous_calls": 4, "waiting_calls": 16,
+                "largest_call_tokens": {"input": 1_000_000, "output": 128_000},
+                "dearest_call_usd": None, "headroom_usd": None,
+            })
+            self.assertNotIn("overrun_usd", event["data"])
+            self.assertIsNone(summary["overrun_usd"])
 
     async def test_rejected_startup_writes_no_admission_event(self):
         for selection, proxy, error in (
@@ -138,7 +149,37 @@ class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
             ), patch.object(gateway_runtime, "ACCESS_SELECTION", selection):
                 with self.assertRaisesRegex(ValueError, error):
                     gateway_runtime.Gateway()
-                self.assertEqual(admission_events(Path(directory)), [])
+                self.assertEqual(journal_events(Path(directory)), [])
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    async def test_rejected_restart_leaves_summary_journal_and_token_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "TESTBED_USAGE_DIR": directory, "MAX_MODEL_USD": "1",
+            "DUNGENESS_ALLOWED_MODELS": '[["openai","gpt-5.6-sol"]]',
+        }):
+            runtime = gateway_runtime.Gateway()
+            await runtime.client.aclose()
+            runtime.ledger.add_model_usd(.5)
+            files = [Path(directory) / name for name in ("summary.json", "events.jsonl", ".event-token")]
+            before = [path.read_bytes() for path in files]
+            for selection, proxy in (({"anthropic": {}}, ""), ({}, "https://invalid.test")):
+                with self.subTest(selection=selection, proxy=proxy), patch.dict(os.environ, {
+                    "MAX_MODEL_USD": ".25", "DUNGENESS_MODEL_HTTPS_PROXY": proxy,
+                }), patch.object(gateway_runtime, "ACCESS_SELECTION", selection):
+                    with self.assertRaises(ValueError):
+                        gateway_runtime.Gateway()
+                    self.assertEqual([path.read_bytes() for path in files], before)
+
+    async def test_admission_reports_the_highest_price_across_allowed_models(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "TESTBED_USAGE_DIR": directory,
+            "DUNGENESS_ALLOWED_MODELS": '[["openrouter","anthropic/claude-opus-5.5"],["openai","gpt-6-astra"]]',
+        }):
+            runtime = gateway_runtime.Gateway()
+            await runtime.client.aclose()
+            admission = journal_events(Path(directory))[0]["data"]
+            self.assertEqual(admission["dearest_call_usd"], 34.6)
+            self.assertEqual(admission["headroom_usd"], 138.4)
 
     def test_the_rule_name_is_published_in_the_runtime_contract(self):
         path = Path(__file__).resolve().parents[3] / "runtime-contract.json"
@@ -172,6 +213,80 @@ class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
             journal.write_text(json.dumps(damaged) + "\n")
             with self.assertRaisesRegex(ValueError, "events.jsonl line 1"):
                 usage.UsageLedger(ledger.run_id, path)
+
+    def test_non_finite_admission_is_refused_before_writing_and_valid_data_is_copied(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            ledger = usage.UsageLedger("admission-values", path)
+            with self.assertRaisesRegex(ValueError, "gateway.admission"):
+                ledger.record_admission({"largest_call_tokens": {"input": float("nan")}})
+            self.assertIsNone(ledger.admission)
+            self.assertFalse((path / "events.jsonl").exists())
+            record = {"largest_call_tokens": {"input": 1_000_000}}
+            ledger.record_admission(record)
+            record["largest_call_tokens"]["input"] = 1
+            ledger.flush_summary()
+            summary = json.loads((path / "summary.json").read_text())
+            self.assertEqual(summary["admission"]["largest_call_tokens"]["input"], 1_000_000)
+            self.assertEqual(journal_events(path)[0]["sequence"], 1)
+
+    def test_invalid_dollar_caps_are_refused_before_writing_usage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for amount in ("nan", "inf", "-inf", "-1"):
+                with self.subTest(amount=amount), patch.dict(os.environ, {"MAX_MODEL_USD": amount}):
+                    with self.assertRaisesRegex(ValueError, "MAX_MODEL_USD must be finite and nonnegative"):
+                        usage.UsageLedger("invalid-cap", Path(directory))
+                    self.assertEqual(list(Path(directory).iterdir()), [])
+
+    async def test_zero_cost_calls_stop_a_funded_run_and_the_stop_survives_restart(self):
+        with patch.object(usage, "ZERO_COST_MODEL_CALLS", 2):
+            async with harness(max_usd="1") as (client, runtime, _):
+                calls = []
+
+                def reject_upstream(request):
+                    calls.append(request)
+                    return httpx.Response(400, json={"error": {"type": "invalid_request_error"}})
+
+                await runtime.client.aclose()
+                runtime.client = httpx.AsyncClient(transport=httpx.MockTransport(reject_upstream))
+                url = route("openai", "responses")
+                body = request_body("openai", "responses")
+                for _ in range(2):
+                    response = await client.post(url, json=body)
+                    self.assertEqual(response.status_code, 400, response.text)
+                stopped = await client.post(url, json=body)
+                self.assertEqual(stopped.status_code, 429, stopped.text)
+                self.assertEqual(stopped.json()["code"], "request_budget_exhausted")
+                self.assertEqual(stopped.json()["run_action"], "stop")
+                self.assertEqual(stopped.json()["action"], "stop_and_report")
+                self.assertEqual(len(calls), 2)
+                self.assertFalse(runtime.ledger.model_accounting_incomplete)
+
+                directory = runtime.ledger.directory
+                events = journal_events(directory)
+                self.assertEqual(events[0]["data"]["zero_cost_call_cap"], 2)
+                self.assertEqual([event["data"]["normalized_usd"] for event in events
+                                  if event["kind"] == "model.accounting"], [0, 0])
+                replaced = usage.UsageLedger(runtime.run_id, directory)
+                self.assertEqual(replaced.zero_cost_model_requests, 2)
+                for check in (replaced.check_model_budget, lambda: replaced.reserve("model_requests")):
+                    with self.assertRaises(usage.BudgetExceeded) as stop:
+                        check()
+                    self.assertEqual(stop.exception.code, "request_budget_exhausted")
+                    self.assertEqual(stop.exception.details["run_action"], "stop")
+
+    def test_paid_calls_can_exceed_both_request_counts(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(usage, "ZERO_COST_MODEL_CALLS", 2), patch.dict(
+            os.environ, {"MAX_MODEL_USD": "1", "MAX_MODEL_REQUESTS": "1", "MAX_MODEL_TOKENS": ""},
+        ):
+            ledger = usage.UsageLedger("paid-calls", Path(directory))
+            for i in range(4):
+                request_id = f"paid-{i}"
+                ledger.admit_model(request_id)
+                ledger.add_model_usage(billed_tokens=3, normalized_usd=.001)
+                ledger.finish_model(request_id, accounted=True)
+            self.assertEqual(ledger.counts["model_requests"], 4)
+            self.assertEqual(ledger.zero_cost_model_requests, 0)
 
     def test_a_request_count_does_not_stop_a_run_that_has_a_dollar_budget(self):
         for funded, request_cap in ((True, None), (True, ""), (True, "1"), (False, "1")):
@@ -209,7 +324,7 @@ class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(runtime.ledger.status()["usage"]["billed_usd"])
             self.assertGreater(runtime.ledger.usd_spent, 0)
             self.assertEqual(runtime.ledger.budget_usd_spent, runtime.ledger.usd_spent)
-            entries = [event["data"] for event in admission_events(runtime.ledger.directory)
+            entries = [event["data"] for event in journal_events(runtime.ledger.directory)
                        if event["kind"] == "model.accounting"]
             self.assertEqual([(entry["billed_usd"], entry["billing_source"], entry["upstream_request_id"])
                               for entry in entries], [(None, "unavailable", "gen-fixture")] * 2)
@@ -218,29 +333,30 @@ class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
             replaced.finish_model("after-restart", accounted=True)
 
     async def test_more_than_one_completion_per_call_is_refused_on_every_run(self):
-        with patch.dict(os.environ, {"DUNGENESS_BOUNDED_REQUESTS": "0"}):
-            for token_cap in (None, 1_000_000):
-                async with harness(token_cap=token_cap) as (client, _, calls):
-                    for key, operation, body in (
-                        ("n", "chat/completions", request_body("openrouter", "chat/completions")),
-                        ("best_of", "completions", {"model": "openai/gpt-5.6-sol", "prompt": "solve locally"}),
-                    ):
-                        url = route("openrouter", operation)
-                        for fields in ({}, {key: None}, {key: 1}):
-                            with self.subTest(token_cap=token_cap, key=key, fields=fields):
-                                before = len(calls)
-                                reply = await client.post(url, json={**body, **fields})
-                                self.assertEqual(reply.status_code, 200, reply.text)
-                                self.assertEqual(len(calls), before + 1)
-                        for value in (2, 0, 1.0, True, "1"):
-                            with self.subTest(token_cap=token_cap, key=key, value=value):
-                                before = len(calls)
-                                reply = await client.post(url, json={**body, key: value})
-                                self.assertEqual(reply.status_code, 400, reply.text)
-                                self.assertEqual(reply.json()["diagnostic"]["code"], "request_policy_rejected")
-                                with self.assertRaisesRegex(ValueError, "one generated completion"):
-                                    validate_model_request("openrouter", operation, {**body, key: value})
-                                self.assertEqual(len(calls), before)
+        for bounded in ("0", "1"):
+            with patch.dict(os.environ, {"DUNGENESS_BOUNDED_REQUESTS": bounded}):
+                for token_cap in (None, 1_000_000):
+                    async with harness(token_cap=token_cap) as (client, _, calls):
+                        for key, operation, body in (
+                            ("n", "chat/completions", request_body("openrouter", "chat/completions")),
+                            ("best_of", "completions", {"model": "openai/gpt-5.6-sol", "prompt": "solve locally"}),
+                        ):
+                            url = route("openrouter", operation)
+                            for fields in ({}, {key: None}, {key: 1}):
+                                with self.subTest(token_cap=token_cap, key=key, fields=fields):
+                                    before = len(calls)
+                                    reply = await client.post(url, json={**body, **fields})
+                                    self.assertEqual(reply.status_code, 200, reply.text)
+                                    self.assertEqual(len(calls), before + 1)
+                            for value in (2, 0, 1.0, True, "1"):
+                                with self.subTest(token_cap=token_cap, key=key, value=value):
+                                    before = len(calls)
+                                    reply = await client.post(url, json={**body, key: value})
+                                    self.assertEqual(reply.status_code, 400, reply.text)
+                                    self.assertEqual(reply.json()["diagnostic"]["code"], "request_policy_rejected")
+                                    with self.assertRaisesRegex(ValueError, "one generated completion"):
+                                        validate_model_request("openrouter", operation, {**body, key: value})
+                                    self.assertEqual(len(calls), before)
 
     def test_go_or_refuse_decisions_match_the_recorded_trace_for_this_rule_name(self):
         expected = {"actual-spend-admission-v2": [
@@ -266,7 +382,7 @@ class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
 
             for name in ("first", "second", "third", "fourth", "full"):
                 start(name)
-            ledger.add_model_usage(billed_tokens=10, normalized_usd=.25, billed_usd=1.01)
+            ledger.add_model_usage(billed_tokens=10, normalized_usd=.25, billed_usd=1.01, budget_usd=1.01)
             ledger.finish_model("first", accounted=True)
             start("after-high-bill")
             ledger.add_model_usage(billed_tokens=30, normalized_usd=.75)

@@ -97,5 +97,7 @@ when the execution, isolation or rendering boundaries change.
 `actual-spend-admission-v2` replaces `actual-spend-admission-v1`. Consumers
 must migrate before pinning the new runtime. Use the capability name to identify
 the admission rule for a result. Read the `admission` block in `summary.json`
-for the effective limits, headroom and overrun. See the
+for the effective limits, headroom and overrun. On funded runs, `/status`
+reports `limits.model_requests` and `remaining.model_requests` as `null`.
+The `remaining.budget_usd` field subtracts settled list-price spend. See the
 [gateway request policy](gateway-request-policy.md#shared-model-spending-and-simultaneous-requests).

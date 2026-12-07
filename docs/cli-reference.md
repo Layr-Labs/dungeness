@@ -667,12 +667,14 @@ limits belong to the installed task and the resolved run configuration.
 
 ### Optional model-token ceiling
 
-The standard budget policies have no model-token ceiling. Model usage remains
-metered, with USD, request, concurrency and execution-time controls unchanged.
+The standard budget policies have no model-token ceiling. The gateway still
+meters model usage.
 Use `--max-model-tokens N` for an explicit ceiling, or `--no-model-token-limit`
 to disable one inherited from a custom policy. In a run spec,
 `budget.max_model_tokens: null` explicitly disables the policy ceiling.
 The gateway represents an unlimited token allowance as JSON `null` in `/status`.
+On funded runs, `limits.model_requests` and `remaining.model_requests` are
+`null`. The `remaining.budget_usd` field subtracts settled list-price spend.
 
 ## Access-route discovery
 

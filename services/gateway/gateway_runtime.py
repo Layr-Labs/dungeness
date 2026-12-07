@@ -39,6 +39,7 @@ from gateway_reservations import bounded_request
 from gateway_errors import GatewayPolicyError, recovery
 from gateway_security import SecretFilter, ResponseLimitExceeded, MAX_RESPONSE_BYTES, safe_provider_error
 import gateway_pricing
+import gateway_usage
 from gateway_pricing import (
     pricing_for_request,
     request_budget_tokens,
@@ -194,12 +195,7 @@ class Gateway:
         except ValueError:
             raise ValueError("Model request duration limit must be finite and positive.") from None
         self.run_id = os.environ["TESTBED_RUN_ID"]
-        self.ledger = UsageLedger(
-            self.run_id,
-            Path(os.environ.get("TESTBED_USAGE_DIR", "/var/lib/testbed/usage")),
-        )
         self.model_waiters = []
-        self.model_queue_limit = WAITING_MODEL_CALLS
         self.stopping = False
         allowed = os.environ.get("DUNGENESS_ALLOWED_MODELS")
         pairs = json.loads(allowed) if allowed else None
@@ -210,33 +206,33 @@ class Gateway:
         if os.environ.get("DUNGENESS_REQUIRE_MODEL_ALLOWLIST") == "1" and not pairs:
             raise ValueError("Hosted command gateway requires an explicit model allowlist")
         self.allowed_models = {tuple(pair) for pair in pairs} if pairs else None
-        access = None
-        if ACCESS_SELECTION:
-            if not pairs or set(ACCESS_SELECTION) - {provider for provider, _ in pairs}:
+        selection = ACCESS_SELECTION
+        if selection:
+            if not pairs or set(selection) - {provider for provider, _ in pairs}:
                 raise ValueError("Selected model access requires a matching model allowlist.")
-            access = selection_evidence(DEFAULT_MODEL_ACCESS, ACCESS_SELECTION)
+            access = selection_evidence(DEFAULT_MODEL_ACCESS, selection)
         proxy = trusted_model_proxy()
-        dearest = max((
-            gateway_pricing.dearest_call_usd(entry) for entry in gateway_pricing.MODEL_PRICING
-            if self.allowed_models is None or any((entry["provider"], model) in self.allowed_models
-                                                  for model in entry["request_models"])
-        ), default=None)
+        dearest, headroom = gateway_pricing.admission_headroom_usd(self.allowed_models, SIMULTANEOUS_MODEL_CALLS)
+        self.ledger = UsageLedger(
+            self.run_id,
+            Path(os.environ.get("TESTBED_USAGE_DIR", "/var/lib/testbed/usage")),
+        )
         spend_cap = self.ledger.usd_limit if math.isfinite(self.ledger.usd_limit) else None
         self.ledger.record_admission({
             "rule": ADMISSION_RULE,
             "spend_cap_usd": spend_cap,
             "token_cap": self.ledger.limits["model_tokens"],
             "request_cap": self.ledger.limits["model_requests"],
+            "zero_cost_call_cap": gateway_usage.ZERO_COST_MODEL_CALLS if spend_cap is not None else None,
             "simultaneous_calls": SIMULTANEOUS_MODEL_CALLS,
             "waiting_calls": WAITING_MODEL_CALLS,
             "largest_call_tokens": {"input": gateway_pricing.LARGEST_CALL_INPUT_TOKENS,
                                     "output": gateway_pricing.LARGEST_CALL_OUTPUT_TOKENS},
             "dearest_call_usd": dearest,
-            "headroom_usd": None if dearest is None else gateway_pricing.headroom_usd(dearest, SIMULTANEOUS_MODEL_CALLS),
-            **({"overrun_usd": None} if spend_cap is None else {}),
+            "headroom_usd": headroom,
         })
         set_active_ledger(self.ledger)
-        if access is not None:
+        if selection:
             log_event("model.access", **access, models=sorted(pairs))
         # OpenRouter can force account-default plugins even when a request
         # disables them. This assertion belongs to the trusted operator, never
@@ -311,7 +307,7 @@ class Gateway:
     async def wait_for_model_slot(self, request, *, tokens=0):
         """Bounded FIFO waiting, shared by every agent and provider in this run."""
         self.ledger.check_model_budget()
-        if len(self.model_waiters) >= self.model_queue_limit:
+        if len(self.model_waiters) >= WAITING_MODEL_CALLS:
             raise BudgetExceeded("Model request queue is full; retry with backoff.",
                 code="model_queue_full", retryable=True)
         ticket = object()

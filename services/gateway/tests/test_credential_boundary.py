@@ -218,6 +218,8 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
         from gateway_security import MAX_ACTIVE_REQUESTS
         release = asyncio.Event()
         entered = asyncio.Queue()
+        token = b"synthetic-event-token"
+        authenticated = [(b"x-dungeness-event-token", token)]
 
         async def app(scope, receive, send):
             entered.put_nowait(scope["path"])
@@ -225,14 +227,14 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
             await send({"type": "http.response.start", "status": 200, "headers": []})
             await send({"type": "http.response.body", "body": b""})
 
-        middleware = RequestBoundsMiddleware(app)
+        middleware = RequestBoundsMiddleware(app, event_token_bytes=lambda: token)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=middleware),
                                      base_url="http://gateway") as client:
             model_path = "/model/openai/v1/responses"
             event_path = "/internal/events"
 
-            async def assert_at_capacity(path):
-                reply = await asyncio.wait_for(client.post(path), 3)
+            async def assert_at_capacity(path, *, headers=None):
+                reply = await asyncio.wait_for(client.post(path, headers=headers), 3)
                 self.assertEqual(reply.status_code, 429, reply.text)
                 self.assertEqual(reply.json()["error"]["code"], "gateway_capacity")
                 self.assertEqual(reply.headers["retry-after"], "1")
@@ -243,9 +245,11 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
                 async with asyncio.timeout(3):
                     for _ in models:
                         self.assertEqual(await entered.get(), model_path)
+                await assert_at_capacity(event_path)
+                await assert_at_capacity(event_path, headers={"x-dungeness-event-token": "wrong"})
                 for _ in range(4):
                     await assert_at_capacity(model_path)
-                    event = asyncio.create_task(client.post(event_path))
+                    event = asyncio.create_task(client.post(event_path, headers=authenticated))
                     events.append(event)
                     async with asyncio.timeout(3):
                         done, _ = await asyncio.wait(
@@ -257,7 +261,7 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
                             self.fail(f"Evaluator event was refused: {event.result().text}")
                         self.assertEqual(waiter.result(), event_path)
                 self.assertEqual(middleware.active, 28)
-                await assert_at_capacity(event_path)
+                await assert_at_capacity(event_path, headers=authenticated)
             finally:
                 release.set()
                 replies = await asyncio.gather(*models, *events)
@@ -265,6 +269,25 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(middleware.active, 0)
             from gateway_usage import SIMULTANEOUS_MODEL_CALLS, WAITING_MODEL_CALLS
             self.assertGreaterEqual(MAX_ACTIVE_REQUESTS, SIMULTANEOUS_MODEL_CALLS + WAITING_MODEL_CALLS)
+
+    async def test_event_route_handles_non_ascii_tokens_and_bounds_request_bodies(self):
+        from gateway_usage import MAX_INTERNAL_EVENT_BYTES
+
+        def upstream(_):
+            self.fail("Evaluator requests must stay inside the gateway")
+
+        async def action(client, runtime):
+            path = "/internal/events"
+            header = b"x-dungeness-event-token"
+            invalid = await client.post(path, headers=[(header, b"\xff")])
+            self.assertEqual(invalid.status_code, 401, invalid.text)
+            for token in (b"wrong", runtime.ledger.event_token.encode("ascii")):
+                reply = await client.post(path, headers=[(header, token)],
+                                          content=b"x" * (MAX_INTERNAL_EVENT_BYTES + 1))
+                self.assertEqual(reply.status_code, 413, reply.text)
+                self.assertEqual(reply.json()["error"]["code"], "request_too_large")
+
+        await self.exercise(upstream, action)
 
     async def test_request_body_limit_counts_chunks_without_trusting_content_length(self):
         invoked=[]

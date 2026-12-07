@@ -252,6 +252,8 @@ inside the gateway, and the generation endpoint is not exposed to the harness.
 
 When the bill lookup fails, `billed_usd` stays unknown. A call with a complete usage
 receipt still settles at list price and counts toward the gateway's cutoff.
+Other provider routes keep their existing accounting. Cost records are not proof
+that a solver-authored local trace is genuine.
 OpenRouter checks key limits before dispatch. Calls already in flight can settle
 past the key limit, so hosted funding needs per-run keys and a headroom check
 before launch. [OpenRouter limits](https://openrouter.ai/docs/api_reference/limits)
@@ -262,7 +264,9 @@ Each run shares one spending ledger and **four active model calls** across all
 agents, providers and models. The gateway uses settled spend at normalized list
 prices. Once it reaches the dollar cap, new and waiting calls stop. Running calls
 finish and settle in full. A request count applies only when the run has no
-dollar cap. Missing usage blocks new calls. Spending and pending call IDs survive
+dollar cap. On a funded run, the gateway stops starting calls after 1,000 calls
+settle at zero list-price cost. Paid calls do not increase that count. Missing
+usage blocks new calls. Spending, the zero-cost count and pending call IDs survive
 gateway restarts.
 
 When slots are busy, up to **sixteen calls** wait in arrival order. The gateway
@@ -273,8 +277,9 @@ that exceeds the remaining token allowance can be corrected and resubmitted.
 
 A full queue returns HTTP 429 with `Retry-After: 1`, `x-should-retry: true`,
 `retryable: true`, `run_action: continue` and `action: retry_with_backoff`.
-Waiting and rejected calls use no provider budget or request count. Evaluator
-event uploads have four extra HTTP places.
+Calls refused before dispatch use no provider budget or request count.
+Authenticated evaluator uploads have four extra HTTP places. Each evaluator
+upload has a 1 MiB body limit.
 
 The first event in a fresh run is `gateway.admission`. It records the rule and
 effective limits. A restart adds another event only if those settings change.

@@ -6,7 +6,7 @@ code live in the ``gateway_*`` modules beside this file.
 """
 
 from __future__ import annotations
-from gateway_security import RequestBoundsMiddleware
+from gateway_security import RequestBoundsMiddleware, event_token_header
 
 from gateway_errors import recovery, GatewayPolicyError
 import asyncio
@@ -333,9 +333,9 @@ def validate_internal_event(document: Any) -> dict[str, Any]:
 
 
 async def internal_event(request: Request) -> Response:
-    supplied = request.headers.get("x-dungeness-event-token", "")
-    if not hmac.compare_digest(supplied, gateway.ledger.event_token):
-        return JSONResponse({"error": "forbidden"}, status_code=403)
+    supplied = event_token_header(request.scope.get("headers", ()))
+    if not hmac.compare_digest(supplied, gateway.ledger.event_token.encode("ascii")):
+        return JSONResponse({"error": "forbidden"}, status_code=403 if supplied.isascii() else 401)
     body = await request.body()
     if len(body) > MAX_INTERNAL_EVENT_BYTES:
         return JSONResponse({"error": "event body is too large"}, status_code=413)
@@ -502,7 +502,7 @@ app = Starlette(
     lifespan=lifespan,
 )
 app.add_middleware(RequestInstrumentationMiddleware)
-app.add_middleware(RequestBoundsMiddleware)
+app.add_middleware(RequestBoundsMiddleware, event_token_bytes=lambda: gateway.ledger.event_token.encode("ascii"))
 
 
 if __name__ == "__main__":

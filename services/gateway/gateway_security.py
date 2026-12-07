@@ -1,7 +1,10 @@
 """Bounded I/O and credential-safe responses for the run-scoped gateway."""
 from gateway_errors import recovery
+from gateway_usage import MAX_INTERNAL_EVENT_BYTES
 import asyncio
+from collections.abc import Callable
 from contextlib import suppress
+import hmac
 import json
 import re
 import uuid
@@ -108,10 +111,15 @@ def admission_error(code, status, *, retryable=False, **details):
                                  **({"retry-after": "1"} if info["retryable"] else {})})
 
 
+def event_token_header(headers) -> bytes:
+    return next((value for name, value in headers if name == b"x-dungeness-event-token"), b"")
+
+
 class RequestBoundsMiddleware:
     """Bound request bodies before Starlette buffers them, and active model calls."""
-    def __init__(self, app):
+    def __init__(self, app, event_token_bytes: Callable[[], bytes] | None = None):
         self.app = app
+        self.event_token_bytes = event_token_bytes
         self.active = 0
 
     async def __call__(self, scope, receive, send):
@@ -119,7 +127,13 @@ class RequestBoundsMiddleware:
             return await self.app(scope, receive, send)
         counted = scope["path"] not in {"/healthz", "/status", "/metrics"}
         limit = MAX_REQUEST_BYTES if counted else 1024
-        places = MAX_ACTIVE_REQUESTS + (EVALUATOR_REQUEST_PLACES if scope["path"] == "/internal/events" else 0)
+        places = MAX_ACTIVE_REQUESTS
+        if scope["path"] == "/internal/events":
+            limit = MAX_INTERNAL_EVENT_BYTES
+            if self.event_token_bytes is not None and hmac.compare_digest(
+                event_token_header(scope.get("headers", ())), self.event_token_bytes()
+            ):
+                places += EVALUATOR_REQUEST_PLACES
         if counted and self.active >= places:
             return await admission_error("gateway_capacity", 429, retryable=True)(scope, receive, send)
         # No await between checking and incrementing: atomic within the event loop.
@@ -133,9 +147,10 @@ class RequestBoundsMiddleware:
                         message = await receive()
                         if message["type"] == "http.disconnect":
                             return
-                        body.extend(message.get("body", b""))
-                        if len(body) > limit:
+                        chunk = message.get("body", b"")
+                        if len(body) + len(chunk) > limit:
                             return await admission_error("request_too_large", 413, limit=limit)(scope, receive, send)
+                        body.extend(chunk)
                         if not message.get("more_body", False):
                             break
             except TimeoutError:

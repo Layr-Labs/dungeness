@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -20,8 +21,8 @@ USAGE = "services/gateway/gateway_usage.py"
 RUNTIME = "services/gateway/gateway_runtime.py"
 # SHA-256 of each covered file as last read against the model.
 REVIEWED = {
-    USAGE: "0be34bb2a1f0a9c7a98403f6d489bad04ec177192244e22630aa93b6cf2ab3d6",
-    RUNTIME: "5b845a0c24c94152766a2217935d3ebc90f42b920a637feffdc44e12ea782581",
+    USAGE: "8439e3fec4463196c075af649c61afbe6451e1531bdecb5d2c898b2c0104836f",
+    RUNTIME: "8cdcbfe1f5d3aaf8d4bc5312cff3187b15b2c5667655feca11abcd7bfb57ae44",
 }
 TLA2TOOLS_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 REPLAY_ASSERTION_FAILED = 10
@@ -69,7 +70,7 @@ HOLD_LATCH = "if self.model_inflight:\n    self.model_accounting_incomplete = Tr
 RESTORED = {
     "counts", "usd_spent", "budget_usd_spent", "billed_usd_spent", "billed_usd_known",
     "model_inflight", "model_token_inflight", "model_accounting_incomplete",
-    "event_sequence", "admission", "evaluation", "external_event_ids",
+    "event_sequence", "admission", "evaluation", "external_event_ids", "zero_cost_model_requests",
 }
 
 
@@ -335,6 +336,7 @@ def expect(condition, message):
 
 def replay(parent, seeded=""):
     """Replay the ledger calls in an isolated interpreter and local directory."""
+    import gateway_usage
     from gateway_usage import ADMISSION_RULE, BudgetExceeded, UsageLedger
 
     cap = BOUNDS["Cap"]
@@ -516,17 +518,27 @@ def replay(parent, seeded=""):
     expect(snapshot(replaced)["model_requests"] == limit + 2, "funded run lost its request count")
     print(f"HOLDS funded run passes {limit} requests before and after restart")
 
-    os.environ["MAX_MODEL_USD"] = ""
-    ledger = new("request-limit")
-    for index in range(limit):
-        ledger.admit_model(f"free-{index}")
-        settle(ledger, f"free-{index}", 0)
-    reject(ledger, "request_budget_exhausted")
-    replaced = new("request-limit")
-    expect(snapshot(replaced)["model_requests"] == limit, "replacement reset the request count")
-    expect_spend(replaced, 0)
-    reject(replaced, "request_budget_exhausted")
+    with patch.dict(os.environ, {"MAX_MODEL_USD": ""}):
+        ledger = new("request-limit")
+        for index in range(limit):
+            ledger.admit_model(f"free-{index}")
+            settle(ledger, f"free-{index}", 0)
+        reject(ledger, "request_budget_exhausted")
+        replaced = new("request-limit")
+        expect(snapshot(replaced)["model_requests"] == limit, "replacement reset the request count")
+        expect_spend(replaced, 0)
+        reject(replaced, "request_budget_exhausted")
     print(f"HOLDS request limit at {limit}/{limit} with no dollar cap. Replacement keeps the count and rejects")
+
+    with patch.object(gateway_usage, "ZERO_COST_MODEL_CALLS", 1):
+        ledger = new("zero-cost-limit")
+        ledger.admit_model("free")
+        settle(ledger, "free", 0)
+        reject(ledger, "request_budget_exhausted")
+        replaced = new("zero-cost-limit")
+        expect_spend(replaced, 0)
+        reject(replaced, "request_budget_exhausted")
+    print("HOLDS replacement keeps the funded run's zero-cost call stop")
 
 
 def repro(root, seeded=""):

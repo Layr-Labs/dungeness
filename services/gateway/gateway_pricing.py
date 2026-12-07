@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
+from collections.abc import Iterable
+from decimal import ROUND_CEILING, Decimal
 import os
 import math
 from pathlib import Path
@@ -20,6 +21,7 @@ PRICING_RATE_FIELDS = (
     "cached_read_per_mtok",
     "output_per_mtok",
 )
+# The sizing follows the context and output limits named in SUPPORTED_BETAS.
 LARGEST_CALL_INPUT_TOKENS = 1_000_000
 LARGEST_CALL_OUTPUT_TOKENS = 128_000
 INPUT_RATE_FIELDS = ("input_per_mtok", "cached_read_per_mtok",
@@ -142,22 +144,35 @@ def request_pricing_rates(
     return pricing, "base"
 
 
-def dearest_call_usd(pricing: dict[str, Any]) -> float:
-    """List price at the admitted 1M context and 128k output sizing."""
+def _dearest_call_usd(pricing: dict[str, Any]) -> Decimal:
     tiers = [pricing]
     long_context = pricing.get("long_context")
     if long_context and LARGEST_CALL_INPUT_TOKENS > long_context["threshold_input_tokens"]:
         tiers.append(long_context)
     costs = []
     for tier in tiers:
-        input_rate = max(Decimal(str(tier.get(field, tier["input_per_mtok"]))) for field in INPUT_RATE_FIELDS)
+        input_rate = max(Decimal(str(rate if rate is not None else tier["input_per_mtok"]))
+                         for rate in (tier.get(field) for field in INPUT_RATE_FIELDS))
         output_rate = Decimal(str(tier["output_per_mtok"]))
         costs.append((LARGEST_CALL_INPUT_TOKENS * input_rate + LARGEST_CALL_OUTPUT_TOKENS * output_rate) / 1_000_000)
-    return float(round(max(costs), 6))
+    return max(costs)
 
 
-def headroom_usd(dearest_call: float, simultaneous_calls: int) -> float:
-    return float(round(Decimal(str(dearest_call)) * simultaneous_calls, 6))
+def admission_headroom_usd(
+    allowed_models: set[tuple[str, str]] | None,
+    simultaneous_calls: int,
+    pricing_entries: Iterable[dict[str, Any]] | None = None,
+) -> tuple[float | None, float | None]:
+    """Return the dearest allowed list price and headroom, rounded up for JSON."""
+    entries = MODEL_PRICING if pricing_entries is None else pricing_entries
+    dearest = max((_dearest_call_usd(entry) for entry in entries
+                   if allowed_models is None or any((entry["provider"], model) in allowed_models
+                                                    for model in entry["request_models"])), default=None)
+    if dearest is None:
+        return None, None
+    precision = Decimal("0.000001")
+    return (float(dearest.quantize(precision, rounding=ROUND_CEILING)),
+            float((dearest * simultaneous_calls).quantize(precision, rounding=ROUND_CEILING)))
 
 
 def input_token_buckets(usage: dict[str, int]) -> tuple[int, int, int]:

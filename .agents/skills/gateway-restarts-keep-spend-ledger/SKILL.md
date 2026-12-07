@@ -44,8 +44,8 @@ The SHA-256 pins cover every byte of both files. Any edit gives `DRIFT` and exit
 
 | Covered file | Reviewed SHA-256 |
 | --- | --- |
-| `gateway_usage.py` | `0be34bb2a1f0a9c7a98403f6d489bad04ec177192244e22630aa93b6cf2ab3d6` |
-| `gateway_runtime.py` | `5b845a0c24c94152766a2217935d3ebc90f42b920a637feffdc44e12ea782581` |
+| `gateway_usage.py` | `8439e3fec4463196c075af649c61afbe6451e1531bdecb5d2c898b2c0104836f` |
+| `gateway_runtime.py` | `8cdcbfe1f5d3aaf8d4bc5312cff3187b15b2c5667655feca11abcd7bfb57ae44` |
 
 The syntax-tree checks cover only the shapes below, ignoring comments and docstrings. They set the three code facts that TLC runs with.
 
@@ -58,15 +58,15 @@ The syntax-tree checks do not follow calls into other functions, and they do not
 
 | File and source | Model action or observed fact |
 | --- | --- |
-| `gateway_runtime.py:188–239`, `Gateway.__init__` | `Restart` constructs the ledger with the run ID and usage directory. The gateway validates access and the proxy, records admission, then logs model access. |
-| `gateway_usage.py:341–377`, `UsageLedger.__init__` | `ReloadsLedger=TRUE`. The constructor sets empty defaults, reloads, writes the event token and publishes the summary. |
-| `gateway_usage.py:379–553`, `_reload`, `_load_summary`, `_load_events` | `RecoveredLedger`. The summary restores exact spend, reservations and the incomplete flag. The event log restores accounting totals, evaluation state and the latest finite admission record. The ledger takes the greater saved totals and blocks on any recovered reservation or incomplete usage. It rejects damaged and foreign records. |
-| `gateway_usage.py:555–613`, snapshot and summary methods | `Snapshot` saves the exact USD counters, active request IDs and token holds in one atomic replace. It includes the latest admission record and recomputes overrun when the journal has an admission record. |
-| `gateway_runtime.py:261–344`, `Gateway.admit_model` and `wait_for_model_slot` | The gateway applies token sizing only with a token cap. Each waiting call rechecks settled spend before it uses `UsageLedger.admit_model`. |
-| `gateway_usage.py:769–852`, `reserve`, `available_model_usd`, `check_model_budget`, `admit_model` | `Admit` checks the incomplete flag, settled list-price spend, token caps and capacity. The request count limits runs without a dollar cap. The ledger saves the count and active request ID together and rolls both back on a write failure. |
-| `gateway_usage.py:884–910` and `gateway_runtime.py:458–464` | `WriteUsage` records list-price spend. A missing legacy budget debit sets the incomplete flag at this step. |
-| `gateway_usage.py:683–724` and `gateway_runtime.py:536–563` | `AppendAccounting` writes the usage receipt and charge fields to `events.jsonl` after the summary. |
-| `gateway_usage.py:854–860` and `gateway_runtime.py:587–588` | `ReleaseReservation` removes the active request ID and any token hold. Missing usage sets the incomplete flag. |
+| `gateway_runtime.py:189–248`, `Gateway.__init__` | `Restart` constructs the ledger with the run ID and usage directory. The gateway validates access and the proxy, records admission, then logs model access. |
+| `gateway_usage.py:343–383`, `UsageLedger.__init__` | `ReloadsLedger=TRUE`. The constructor sets empty defaults, reloads, writes the event token and publishes the summary. |
+| `gateway_usage.py:385–562`, `_reload`, `_load_summary`, `_load_events` | `RecoveredLedger`. The summary restores exact spend, reservations and the incomplete flag. The event log restores accounting totals, the count of zero-cost calls, evaluation state and the latest finite admission record. The ledger takes the greater saved totals and blocks on any recovered reservation or incomplete usage. It rejects damaged and foreign records. |
+| `gateway_usage.py:564–624`, snapshot and summary methods | `Snapshot` saves the exact USD counters, active request IDs and token holds in one atomic replace. It includes the latest admission record and recomputes overrun when the journal has an admission record. |
+| `gateway_runtime.py:257–339`, `Gateway.admit_model` and `wait_for_model_slot` | The gateway applies token sizing only with a token cap. Each waiting call rechecks settled spend before it uses `UsageLedger.admit_model`. |
+| `gateway_usage.py:780–870`, `reserve`, `available_model_usd`, `check_model_budget`, `admit_model` | `Admit` checks the incomplete flag, settled list-price spend, token caps and capacity. The request count limits runs without a dollar cap. Funded runs count settled zero-cost calls. The ledger saves the count and active request ID together and rolls both back on a write failure. |
+| `gateway_usage.py:902–930` and `gateway_runtime.py:454–460` | `WriteUsage` records list-price spend. A missing legacy budget debit sets the incomplete flag at this step. |
+| `gateway_usage.py:694–735` and `gateway_runtime.py:532–558` | `AppendAccounting` writes the usage receipt and charge fields to `events.jsonl` after the summary. |
+| `gateway_usage.py:872–878` and `gateway_runtime.py:583–584` | `ReleaseReservation` removes the active request ID and any token hold. Missing usage sets the incomplete flag. |
 
 ## Cases the model checks
 
@@ -99,7 +99,7 @@ when the summary or journal records incomplete accounting.
 The model uses intact summaries and one-unit charges. It leaves out zero-cost
 receipts, unequal normalized and budget debits, variable debits, token holds,
 request ID reuse, partial writes, overlapping processes and release of recovered
-requests. The replay checks the admission record and overrun on the real ledger.
+requests. The replay checks the admission record, overrun and zero-cost call stop on the real ledger.
 `services/gateway/tests/test_usage_ledger_restart.py` covers these recovery cases.
 
 - A missing or stale summary, which keeps the journaled totals and latches.
@@ -122,7 +122,7 @@ Recovery assumes crash-only loss: completed writes survive and nothing else edit
 
 ## What the check catches
 
-`--repro` calls the real ledger methods directly, without provider traffic. It checks eleven restart cases and prints twelve `HOLDS` lines because the first case prints two.
+`--repro` calls the real ledger methods directly, without provider traffic. It checks twelve restart cases and prints thirteen `HOLDS` lines because the first case prints two.
 
 1. It records $2 against a $2 cap, then constructs a replacement on the same directory. The replacement summary still shows $2 with the accounting events unchanged, and it rejects the next admission, so cumulative debits stay at $2.
 2. A debit written to the summary but not yet journaled survives.
@@ -135,6 +135,7 @@ Recovery assumes crash-only loss: completed writes survive and nothing else edit
 9. Running calls settle three units against a cap of two. The replacement keeps the overrun and rejects.
 10. A funded run passes its request count before and after replacement.
 11. Four free requests reach the count limit on a run without a dollar cap. The replacement keeps the count and rejects.
+12. A funded run reaches the zero-cost call ceiling. The replacement restores the count from the journal and rejects.
 
 `--prove` checks the replay, the three configurations and their reach guards.
 It deletes code in scratch twice. Each deletion changes the expected source
