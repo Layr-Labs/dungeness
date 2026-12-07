@@ -35,7 +35,7 @@ from gateway_models import (
 from gateway_provider_cost import openrouter_charge
 from gateway_stream import CompletionBarrier
 from gateway_google import NativeGoogleResponse, parse_path as google_path, upstream_request as google_upstream_request
-from gateway_reservations import prepare_generation, bounded_request
+from gateway_reservations import bounded_request
 from gateway_errors import GatewayPolicyError, recovery
 from gateway_security import SecretFilter, ResponseLimitExceeded, MAX_RESPONSE_BYTES, safe_provider_error
 import gateway_pricing
@@ -47,7 +47,10 @@ from gateway_pricing import (
 )
 from gateway_request_policy import validate_model_headers, validate_model_request, validate_model_transport
 from gateway_usage import (
+    ADMISSION_RULE,
     METRICS,
+    SIMULTANEOUS_MODEL_CALLS,
+    WAITING_MODEL_CALLS,
     UsageLedger,
     BudgetExceeded,
     bounded_model_name,
@@ -196,10 +199,8 @@ class Gateway:
             Path(os.environ.get("TESTBED_USAGE_DIR", "/var/lib/testbed/usage")),
         )
         self.model_waiters = []
-        self.model_queue_limit = 16
-        self.model_queue_timeout_seconds = 30.0
+        self.model_queue_limit = WAITING_MODEL_CALLS
         self.stopping = False
-        set_active_ledger(self.ledger)
         allowed = os.environ.get("DUNGENESS_ALLOWED_MODELS")
         pairs = json.loads(allowed) if allowed else None
         if pairs is not None and (not isinstance(pairs, list) or not pairs or any(
@@ -209,11 +210,34 @@ class Gateway:
         if os.environ.get("DUNGENESS_REQUIRE_MODEL_ALLOWLIST") == "1" and not pairs:
             raise ValueError("Hosted command gateway requires an explicit model allowlist")
         self.allowed_models = {tuple(pair) for pair in pairs} if pairs else None
+        access = None
         if ACCESS_SELECTION:
             if not pairs or set(ACCESS_SELECTION) - {provider for provider, _ in pairs}:
                 raise ValueError("Selected model access requires a matching model allowlist.")
-            log_event("model.access", **selection_evidence(DEFAULT_MODEL_ACCESS, ACCESS_SELECTION),
-                      models=sorted(pairs))
+            access = selection_evidence(DEFAULT_MODEL_ACCESS, ACCESS_SELECTION)
+        proxy = trusted_model_proxy()
+        dearest = max((
+            gateway_pricing.dearest_call_usd(entry) for entry in gateway_pricing.MODEL_PRICING
+            if self.allowed_models is None or any((entry["provider"], model) in self.allowed_models
+                                                  for model in entry["request_models"])
+        ), default=None)
+        spend_cap = self.ledger.usd_limit if math.isfinite(self.ledger.usd_limit) else None
+        self.ledger.record_admission({
+            "rule": ADMISSION_RULE,
+            "spend_cap_usd": spend_cap,
+            "token_cap": self.ledger.limits["model_tokens"],
+            "request_cap": self.ledger.limits["model_requests"],
+            "simultaneous_calls": SIMULTANEOUS_MODEL_CALLS,
+            "waiting_calls": WAITING_MODEL_CALLS,
+            "largest_call_tokens": {"input": gateway_pricing.LARGEST_CALL_INPUT_TOKENS,
+                                    "output": gateway_pricing.LARGEST_CALL_OUTPUT_TOKENS},
+            "dearest_call_usd": dearest,
+            "headroom_usd": None if dearest is None else gateway_pricing.headroom_usd(dearest, SIMULTANEOUS_MODEL_CALLS),
+            **({"overrun_usd": None} if spend_cap is None else {}),
+        })
+        set_active_ledger(self.ledger)
+        if access is not None:
+            log_event("model.access", **access, models=sorted(pairs))
         # OpenRouter can force account-default plugins even when a request
         # disables them. This assertion belongs to the trusted operator, never
         # a run spec or agent request. Leave the route closed until configured.
@@ -224,7 +248,7 @@ class Gateway:
         # A shorter read timeout would abandon slow reasoning before that limit.
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(600.0, connect=30.0, read=None), trust_env=False, follow_redirects=False,
-            proxy=trusted_model_proxy()
+            proxy=proxy,
         )
 
 
@@ -277,17 +301,9 @@ class Gateway:
                 "Model is not present in the trusted pricing policy; use an allowed priced model or contact the operator.") from error
         validate_declared_request(payload, request_pricing)
         openrouter_cache_ttl(provider, operation, payload, request_pricing)
-        # Preserve the existing opt-in output-limit policy. Neither this flag
-        # nor REQUEST_RESERVATION_USD restores pessimistic cost reservations.
         tokens = 0
-        if os.environ.get("DUNGENESS_BOUNDED_REQUESTS") == "1":
-            payload = prepare_generation(payload, operation,
-                maximum=int(os.environ.get("DUNGENESS_MAX_OUTPUT_TOKENS", "65536")))
-            if self.ledger.limits["model_tokens"] is not None:
-                # Only an explicitly configured token cap needs the legacy
-                # token bound. Never use the dollar estimate for admission.
-                _, tokens, _ = bounded_request(payload, operation, request_pricing,
-                    maximum=int(os.environ.get("DUNGENESS_MAX_OUTPUT_TOKENS", "65536")))
+        if self.ledger.limits["model_tokens"] is not None:
+            payload, tokens, _ = bounded_request(payload, operation, request_pricing)
         await self.wait_for_model_slot(request, tokens=tokens)
         log_event("model_request_admitted", request_id=request.state.request_id)
         return payload
@@ -300,9 +316,7 @@ class Gateway:
                 code="model_queue_full", retryable=True)
         ticket = object()
         self.model_waiters.append(ticket)
-        deadline = asyncio.get_running_loop().time() + self.model_queue_timeout_seconds
         waited = False
-        blocked = None
         try:
             while True:
                 if self.stopping:
@@ -321,17 +335,10 @@ class Gateway:
                         if (error.code not in {"model_concurrency_limit", "model_token_reservation_rejected"}
                                 or not error.details["retryable"]):
                             raise
-                        blocked = error
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    if blocked is not None:
-                        raise blocked
-                    raise BudgetExceeded("Timed out waiting for a simultaneous model request slot; retry with backoff.",
-                        code="model_concurrency_limit", retryable=True)
                 # Poll the synchronous ledger so direct settlement and accounting
                 # failures wake waiters too, without another lock/event protocol.
                 waited = True
-                await asyncio.sleep(min(0.1, remaining))
+                await asyncio.sleep(0.1)
         finally:
             self.model_waiters.remove(ticket)
 
@@ -448,7 +455,7 @@ class Gateway:
                     upstream_request_id, billed_usd, billing_source = upstream_generation_id, None, 'unavailable'
             if accounting_basis == "transport_not_sent":
                 billed_usd, billing_source = 0.0, "transport_not_sent"
-            budget_usd = billed_usd if provider == 'openrouter' else usd
+            budget_usd = usd
             self.ledger.add_model_usage(
                 billed_tokens=billed_tokens,
                 normalized_usd=usd,
@@ -577,13 +584,14 @@ class Gateway:
                 status=status,
                 usage=usage,
             )
-            self.ledger.finish_model(request_id, accounted=bool(usage) and budget_usd is not None)
+            accounted = bool(usage)
+            self.ledger.finish_model(request_id, accounted=accounted)
             if failure_category:
                 log_event("model_recovery_required", request_id=request_id,
                     code=failure_category, stage=failure_stage,
                     upstream_request_sent=getattr(request.state, "upstream_request_sent", None),
-                    accounting_complete=bool(usage) and budget_usd is not None,
-                    **recovery("provider_accounting_incomplete" if not usage or budget_usd is None
+                    accounting_complete=accounted,
+                    **recovery("provider_accounting_incomplete" if not accounted
                                else failure_category,
                                retryable=getattr(request.state, "transport_not_sent", False),
                                action=None if getattr(request.state, "transport_not_sent", False) else "inspect_partial_response"))

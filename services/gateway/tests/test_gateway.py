@@ -19,7 +19,7 @@ os.environ.update(
         "MAX_SEARCHES": "2",
         "MAX_FETCHES": "2",
         "MAX_MODEL_REQUESTS": "2",
-        "MAX_MODEL_TOKENS": "100",
+        "MAX_MODEL_TOKENS": "",
         "EXA_END_PUBLISHED_DATE": "2026-07-05T23:59:59.999Z",
         "TESTBED_USAGE_DIR": _IMPORT_USAGE.name,
         "EXA_API_KEY": "unused",
@@ -1335,7 +1335,7 @@ class UsageTests(unittest.TestCase):
                 ledger.reserve("searches")
 
     def test_status_reports_used_limits_and_remaining_budgets(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"MAX_MODEL_TOKENS": "100"}):
             ledger = UsageLedger("status-test", Path(directory))
             ledger.reserve("searches")
             ledger.reserve("model_requests")
@@ -1411,7 +1411,7 @@ class UsageTests(unittest.TestCase):
                 gateway.ledger = original_ledger
 
     def test_token_limit_blocks_the_next_model_request(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"MAX_MODEL_TOKENS": "100"}):
             ledger = UsageLedger("token-test", Path(directory))
             ledger.add_model_tokens(101)
             with self.assertRaises(BudgetExceeded):

@@ -195,17 +195,17 @@ class GoogleTransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(runtime.ledger.model_accounting_incomplete)
 
     async def test_native_budgets_and_model_allowlist_are_enforced(self):
-        with patch.dict(os.environ, {"DUNGENESS_BOUNDED_REQUESTS": "1"}):
-            async with google_harness() as (client, runtime, calls, _):
-                before = copy.deepcopy(runtime.ledger.counts)
-                for path, body in (
-                    (route(PROVIDER, "generateContent"), payload(generationConfig={"maxOutputTokens": 65537})),
-                    (f"/model/{PROVIDER}/v1beta/models/unapproved:generateContent", payload()),
-                ):
-                    response = await client.post(path, json=body)
-                    self.assertEqual(response.status_code, 400, response.text)
-                self.assertFalse(calls)
-                self.assertEqual(runtime.ledger.counts, before)
+        async with google_harness() as (client, runtime, calls, _):
+            runtime.ledger.limits["model_tokens"] = 1_000_000
+            before = copy.deepcopy(runtime.ledger.counts)
+            for path, body in (
+                (route(PROVIDER, "generateContent"), payload(generationConfig={"maxOutputTokens": 65537})),
+                (f"/model/{PROVIDER}/v1beta/models/unapproved:generateContent", payload()),
+            ):
+                response = await client.post(path, json=body)
+                self.assertEqual(response.status_code, 400, response.text)
+            self.assertFalse(calls)
+            self.assertEqual(runtime.ledger.counts, before)
 
 
 class GoogleUsageTests(unittest.TestCase):

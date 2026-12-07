@@ -20,24 +20,26 @@ USAGE = "services/gateway/gateway_usage.py"
 RUNTIME = "services/gateway/gateway_runtime.py"
 # SHA-256 of each covered file as last read against the model.
 REVIEWED = {
-    USAGE: "45d52015821d3da3d162a1c078d2b7362a5b82198364deb0092d14edeabce6d5",
-    RUNTIME: "f2ee158aa10cada87b4972f3eb2013411d870ac2733ea8fac089724b6b66b8eb",
+    USAGE: "0be34bb2a1f0a9c7a98403f6d489bad04ec177192244e22630aa93b6cf2ab3d6",
+    RUNTIME: "5b845a0c24c94152766a2217935d3ebc90f42b920a637feffdc44e12ea782581",
 }
 TLA2TOOLS_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 REPLAY_ASSERTION_FAILED = 10
 
-BOUNDS = {"Cap": 2, "MaxRequests": 3, "MaxParallel": 2}
+BOUNDS = {"Cap": 2, "MaxRequests": 4, "MaxParallel": 2}
+LATCH_RULE = "IncompleteLatchSurvivesRestart"
 RULES = (
-    "BudgetRespectsPriorDebits",
-    "IncompleteLatchSurvivesRestart",
+    "NoCallStartsOnceSpendReachesCap",
+    "OverrunStaysWithinHeadroom",
+    LATCH_RULE,
     "SummaryMatchesCumulativeEvents",
     "InFlightReservationsSurviveRestart",
     "RecoveredAccountingMatchesRun",
 )
-LATCH_RULE = RULES[1]
 REACH = (
     "ReachNoConcurrentReservations",
     "ReachNoBudgetCap",
+    "ReachNoOverrun",
     "ReachNoMissingBudgetLatch",
     "ReachNoMissingReceiptLatch",
 )
@@ -56,10 +58,10 @@ CONFIGS = {
     "request-limit": ({"MaxRestarts": 1, "MaxRequests": 1}, ("ReachNoRestartAtRequestLimit",)),
 }
 LOADERS = ("_load_summary", "_load_events")
-LATCH_METHODS = ("admit_model", "reserve")
+LATCH_METHODS = ("check_model_budget", "reserve")
 USAGE_METHODS = (
     "__init__", "_reload", *LOADERS, "_usage_snapshot_locked", "_write_summary_locked", "flush_summary",
-    "available_model_usd", "admit_model", "reserve", "add_model_usage", "finish_model",
+    "available_model_usd", "check_model_budget", "admit_model", "reserve", "add_model_usage", "finish_model",
     "record", "timeline", "emit", "_apply_event_state_locked",
 )
 RELOAD = "self._reload()"
@@ -67,7 +69,7 @@ HOLD_LATCH = "if self.model_inflight:\n    self.model_accounting_incomplete = Tr
 RESTORED = {
     "counts", "usd_spent", "budget_usd_spent", "billed_usd_spent", "billed_usd_known",
     "model_inflight", "model_token_inflight", "model_accounting_incomplete",
-    "event_sequence", "evaluation", "external_event_ids",
+    "event_sequence", "admission", "evaluation", "external_event_ids",
 }
 
 
@@ -143,8 +145,10 @@ def read_facts(root):
     admission_checks_incomplete, reserve_checks_incomplete = (
         guard is not None for guard in latch_guards(ledger).values())
     if admission_checks_incomplete != reserve_checks_incomplete:
-        raise OutOfSync("the admit_model and reserve latch checks must both be present or both be removed")
+        raise OutOfSync("the check_model_budget and reserve latch checks must both be present or both be removed")
     admit, save = methods["admit_model"], "self._write_summary_locked()"
+    if calls(admit, "self.check_model_budget") != 1:
+        raise OutOfSync("UsageLedger.admit_model must call self.check_model_budget exactly once")
     counted = [ast.unparse(node) for node in ast.walk(admit)
                if isinstance(node, ast.Call) and ast.unparse(node.func) == "self.reserve"]
     unsaved = [node for node in ast.walk(methods["reserve"])
@@ -279,6 +283,9 @@ REFUSED = {
         "        if self.model_inflight:\n            self.model_accounting_incomplete = True\n", ""),
     "latch checks that no longer reject": ('raise BudgetExceeded("model accounting is incomplete"',
                                            'print("model accounting is incomplete"'),
+    "the budget check sees incomplete accounting but admits": (
+        'raise BudgetExceeded("Model accounting is incomplete; no new calls can start."',
+        'print("Model accounting is incomplete; no new calls can start."'),
     "an admission that saves the count before its hold": ('self.reserve("model_requests", save=False)',
                                                           'self.reserve("model_requests")'),
 }
@@ -328,15 +335,18 @@ def expect(condition, message):
 
 def replay(parent, seeded=""):
     """Replay the ledger calls in an isolated interpreter and local directory."""
-    from gateway_usage import BudgetExceeded, UsageLedger
+    from gateway_usage import ADMISSION_RULE, BudgetExceeded, UsageLedger
 
     cap = BOUNDS["Cap"]
 
     def new(name):
         return UsageLedger("restart-repro", parent / name)
 
+    def summary(ledger):
+        return json.loads((ledger.directory / "summary.json").read_text())
+
     def snapshot(ledger):
-        return json.loads((ledger.directory / "summary.json").read_text())["usage"]
+        return summary(ledger)["usage"]
 
     def expect_spend(ledger, amount):
         usage = snapshot(ledger)
@@ -462,20 +472,51 @@ def replay(parent, seeded=""):
         for index in range(holds):
             ledger.admit_model(f"old-{index}")
         expect(snapshot(ledger)["model_accounting_state"] == "pending", "original summary did not show pending")
-        expect(ledger.available_model_usd() == cap - holds, "original reservations did not hold credits")
+        expect(ledger.available_model_usd() == cap, "an active call held credits")
         replaced = new(f"inflight-{holds}")
         expect(replaced.model_inflight == ledger.model_inflight
                and replaced.model_token_inflight == ledger.model_token_inflight,
                "replacement lost the active reservations")
-        expect(replaced.available_model_usd() == cap - holds, "replacement freed the reserved credits")
-        # A hold does not cap the provider. One cut call can have cost the whole limit.
+        expect(replaced.available_model_usd() == cap, "a recovered call held credits")
         expect(snapshot(replaced)["model_accounting_state"] == "incomplete",
                "replacement trusted a call that was cut before its receipt")
         reject(replaced, "model_accounting_incomplete")
-        print(f"HOLDS {holds} in-flight reservation(s) held {holds}/{cap} credits. Replacement keeps {holds} "
-              f"held and rejects with {cap - holds} unreserved, because the cut calls' cost is unknown")
+        print(f"HOLDS replacement keeps {holds} in-flight reservation(s) and rejects with {cap} credits "
+              "unspent because the cut calls' cost is unknown")
+
+    ledger = new("overrun")
+    admission = {"rule": ADMISSION_RULE, "spend_cap_usd": cap}
+    ledger.record_admission(admission)
+    for index in range(cap - 1):
+        request = f"old-{index}"
+        ledger.admit_model(request)
+        settle(ledger, request, 1)
+    ledger.admit_model("first-running")
+    ledger.admit_model("second-running")
+    settle(ledger, "first-running", 1)
+    reject(ledger, "model_budget_exhausted")
+    settle(ledger, "second-running", 1)
+    replaced = new("overrun")
+    expect_spend(replaced, cap + 1)
+    expect(event_debits(replaced) == cap + 1, "the journal lost the overrun")
+    expect(summary(replaced)["admission"] == {**admission, "overrun_usd": 1},
+           "replacement lost the admission record or overrun")
+    reject(replaced, "model_budget_exhausted")
+    print(f"HOLDS running calls settle {cap + 1}/{cap}. Replacement keeps the overrun and rejects")
 
     limit = BOUNDS["MaxRequests"]
+    ledger = new("funded-past-request-limit")
+    for index in range(limit + 1):
+        request = f"funded-{index}"
+        ledger.admit_model(request)
+        settle(ledger, request, 0)
+    replaced = new("funded-past-request-limit")
+    replaced.admit_model("funded-after-restart")
+    settle(replaced, "funded-after-restart", 0)
+    expect(snapshot(replaced)["model_requests"] == limit + 2, "funded run lost its request count")
+    print(f"HOLDS funded run passes {limit} requests before and after restart")
+
+    os.environ["MAX_MODEL_USD"] = ""
     ledger = new("request-limit")
     for index in range(limit):
         ledger.admit_model(f"free-{index}")
@@ -485,15 +526,14 @@ def replay(parent, seeded=""):
     expect(snapshot(replaced)["model_requests"] == limit, "replacement reset the request count")
     expect_spend(replaced, 0)
     reject(replaced, "request_budget_exhausted")
-    print(f"HOLDS request limit at {limit}/{limit} with 0/{cap} spent. Replacement keeps the count and rejects")
+    print(f"HOLDS request limit at {limit}/{limit} with no dollar cap. Replacement keeps the count and rejects")
 
 
 def repro(root, seeded=""):
     env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(HERE), str(root / "services/gateway"))),
                MAX_SEARCHES="1", MAX_FETCHES="1",
                MAX_MODEL_REQUESTS=str(BOUNDS["MaxRequests"]), MAX_MODEL_TOKENS="",
-               MAX_MODEL_USD=str(BOUNDS["Cap"]), DUNGENESS_MAX_PARALLEL_REQUESTS=str(BOUNDS["MaxParallel"]),
-               DUNGENESS_REQUEST_RESERVATION_USD="1")
+               MAX_MODEL_USD=str(BOUNDS["Cap"]))
     with tempfile.TemporaryDirectory(prefix="gateway-ledger-repro-") as directory:
         subprocess.run(
             [sys.executable, "-B", "-c",

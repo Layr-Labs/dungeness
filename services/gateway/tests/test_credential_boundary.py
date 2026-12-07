@@ -230,6 +230,13 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
                                      base_url="http://gateway") as client:
             model_path = "/model/openai/v1/responses"
             event_path = "/internal/events"
+
+            async def assert_at_capacity(path):
+                reply = await asyncio.wait_for(client.post(path), 3)
+                self.assertEqual(reply.status_code, 429, reply.text)
+                self.assertEqual(reply.json()["error"]["code"], "gateway_capacity")
+                self.assertEqual(reply.headers["retry-after"], "1")
+
             models = [asyncio.create_task(client.post(model_path)) for _ in range(24)]
             events = []
             try:
@@ -237,6 +244,7 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
                     for _ in models:
                         self.assertEqual(await entered.get(), model_path)
                 for _ in range(4):
+                    await assert_at_capacity(model_path)
                     event = asyncio.create_task(client.post(event_path))
                     events.append(event)
                     async with asyncio.timeout(3):
@@ -249,11 +257,7 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
                             self.fail(f"Evaluator event was refused: {event.result().text}")
                         self.assertEqual(waiter.result(), event_path)
                 self.assertEqual(middleware.active, 28)
-                for path in (model_path, event_path):
-                    reply = await client.post(path)
-                    self.assertEqual(reply.status_code, 429, reply.text)
-                    self.assertEqual(reply.json()["error"]["code"], "gateway_capacity")
-                    self.assertEqual(reply.headers["retry-after"], "1")
+                await assert_at_capacity(event_path)
             finally:
                 release.set()
                 replies = await asyncio.gather(*models, *events)

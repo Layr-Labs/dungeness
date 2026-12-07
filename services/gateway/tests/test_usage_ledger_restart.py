@@ -90,7 +90,7 @@ class UsageLedgerRestartTests(unittest.TestCase):
 
     def test_request_search_and_fetch_limits_survive_restart(self):
         limits = ("searches", "fetches", "model_requests")
-        with patch.dict(os.environ, {"MAX_MODEL_REQUESTS": "1"}):
+        with patch.dict(os.environ, {"MAX_MODEL_REQUESTS": "1", "MAX_MODEL_USD": ""}):
             ledger = self.ledger()
             for name in limits:
                 ledger.reserve(name)
@@ -227,23 +227,23 @@ class UsageLedgerRestartTests(unittest.TestCase):
         self.assertEqual(self.usage()["model_requests"], 1)
 
     def test_failed_summary_write_counts_and_holds_nothing_so_a_retry_is_admitted(self):
-        with patch.dict(os.environ, {"DUNGENESS_MAX_PARALLEL_REQUESTS": "1"}):
-            ledger = self.ledger()
-            before = self.saved()
-            with patch.object(ledger, "_write_summary_locked", side_effect=OSError("disk full")):
-                with self.assertRaises(OSError):
-                    ledger.admit_model("first")
-                with self.assertRaises(OSError):
-                    ledger.reserve("searches")
-            self.assertEqual((ledger.model_inflight, ledger.model_token_inflight), ({}, {}))
-            self.assertEqual((ledger.counts["model_requests"], ledger.counts["searches"]), (0, 0))
-            self.assertEqual(self.saved(), before)
+        ledger = self.ledger()
+        ledger.max_parallel_requests = 1
+        before = self.saved()
+        with patch.object(ledger, "_write_summary_locked", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                ledger.admit_model("first")
+            with self.assertRaises(OSError):
+                ledger.reserve("searches")
+        self.assertEqual((ledger.model_inflight, ledger.model_token_inflight), ({}, {}))
+        self.assertEqual((ledger.counts["model_requests"], ledger.counts["searches"]), (0, 0))
+        self.assertEqual(self.saved(), before)
 
-            ledger.admit_model("first")  # The only slot and the same ID are free again.
-            ledger.reserve("searches")  # So is the only search.
+        ledger.admit_model("first")  # The only slot and the same ID are free again.
+        ledger.reserve("searches")  # So is the only search.
 
-            self.assertEqual((self.usage()["model_requests"], self.usage()["searches"]), (1, 1))
-            self.assertEqual(self.saved()["reservations"], {"first": {"usd": 0.0, "tokens": 0}})
+        self.assertEqual((self.usage()["model_requests"], self.usage()["searches"]), (1, 1))
+        self.assertEqual(self.saved()["reservations"], {"first": {"usd": 0.0, "tokens": 0}})
 
     def test_no_crash_point_leaves_the_summary_behind_the_journal(self):
         for label, cut in (("admitted", {}), ("debited", {"journal": False, "finish": False}),

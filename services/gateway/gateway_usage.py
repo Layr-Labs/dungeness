@@ -325,6 +325,11 @@ class BudgetExceeded(RuntimeError):
         self.details = {**recovery(code, retryable=details.pop("retryable", False)), **details}
 
 
+ADMISSION_RULE = "actual-spend-admission-v2"
+SIMULTANEOUS_MODEL_CALLS = 4
+WAITING_MODEL_CALLS = 16
+
+
 class UsageLedger:
     """Thread-safe budget counters that outlive a gateway restart.
 
@@ -338,28 +343,26 @@ class UsageLedger:
         self.directory = directory
         private_directory(self.directory)
         self.lock = threading.RLock()
+        self.usd_limit = float(os.environ.get("MAX_MODEL_USD") or "inf")
         self.limits = {
             "searches": int(os.environ["MAX_SEARCHES"]),
             "fetches": int(os.environ["MAX_FETCHES"]),
-            "model_requests": int(os.environ["MAX_MODEL_REQUESTS"]),
+            "model_requests": None if math.isfinite(self.usd_limit)
+                              else int(os.environ["MAX_MODEL_REQUESTS"]),
             "model_tokens": (int(os.environ["MAX_MODEL_TOKENS"])
                              if os.environ.get("MAX_MODEL_TOKENS") else None),
         }
         self.counts = {name: 0 for name in self.limits}
-        # Optional USD cap on model spend (the fair, provider-neutral stopping
-        # criterion). Unset -> effectively no cap; USD is still recorded.
-        self.usd_limit = float(os.environ.get("MAX_MODEL_USD") or "inf")
         self.usd_spent = 0.0
         self.budget_usd_spent = 0.0
         self.model_inflight: dict[str, float] = {}
         self.model_token_inflight: dict[str, int] = {}
         self.model_accounting_incomplete = False
-        self.max_parallel_requests = int(os.environ.get("DUNGENESS_MAX_PARALLEL_REQUESTS", "4"))
-        if not 1 <= self.max_parallel_requests <= 64:
-            raise ValueError("Simultaneous model request limit must be 1..64.")
+        self.max_parallel_requests = SIMULTANEOUS_MODEL_CALLS
         self.billed_usd_spent = 0.0
         self.billed_usd_known = True
         self.event_sequence = 0
+        self.admission: dict[str, Any] | None = None
         self.evaluation = {
             "submissions_used": 0,
             "submissions_limit": None,
@@ -506,6 +509,9 @@ class UsageLedger:
                     if seen:
                         self.external_event_ids.add(seen)
                     self._apply_event_state_locked(source, kind, data)
+                if (source, kind) == ("gateway", "gateway.admission"):
+                    refuse_non_finite(data, label)
+                    self.admission = data
                 if (source, kind) != ("gateway", "model.accounting"):
                     continue
                 method = data.get("accounting_method")
@@ -562,9 +568,21 @@ class UsageLedger:
                                        else "pending" if self.model_inflight else "settled"),
         }
 
+    def record_admission(self, data: dict[str, Any]) -> None:
+        with self.lock:
+            if self.admission == data:
+                return
+            self.emit(source="gateway", kind="gateway.admission", data=data)
+            self.admission = dict(data)
+            self._write_summary_locked()
+
     def _write_summary_locked(self) -> None:
         # Replace the summary atomically so observers never see partial JSON.
         temporary = self.directory / ".summary.json.tmp"
+        admission = {}
+        if self.admission is not None:
+            overrun = round(max(0.0, self.usd_spent - self.usd_limit), 6) if math.isfinite(self.usd_limit) else None
+            admission["admission"] = {**self.admission, "overrun_usd": overrun}
         with private_file(temporary) as output:
             output.write(json.dumps(
                 {
@@ -582,6 +600,7 @@ class UsageLedger:
                         request_id: {"usd": usd, "tokens": self.model_token_inflight[request_id]}
                         for request_id, usd in self.model_inflight.items()
                     },
+                    **admission,
                 },
                 indent=2,
                 allow_nan=False,
@@ -619,7 +638,7 @@ class UsageLedger:
                         name: (None if self.limits[name] is None else max(0, self.limits[name] - self.counts[name]))
                         for name in self.limits
                     },
-                    "budget_usd": (None if usd_limit is None else round(max(0.0, usd_limit - self.budget_usd_spent), 9)),
+                    "budget_usd": (None if usd_limit is None else round(max(0.0, self.available_model_usd()), 9)),
                     "normalized_usd": (
                         None
                         if usd_limit is None
@@ -760,7 +779,7 @@ class UsageLedger:
                     raise BudgetExceeded("model token budget is exhausted", code="model_token_budget_exhausted")
                 if self.model_accounting_incomplete:
                     raise BudgetExceeded("model accounting is incomplete", code="model_accounting_incomplete", action="check_accounting")
-                if max(self.usd_spent, self.budget_usd_spent) >= self.usd_limit:
+                if self.usd_spent >= self.usd_limit:
                     raise BudgetExceeded("model USD budget is exhausted", code="model_budget_exhausted")
             self.counts[name] += 1
             try:
@@ -773,7 +792,7 @@ class UsageLedger:
     def available_model_usd(self):
         """Remaining accounted allowance; in-flight calls have unknown cost."""
         with self.lock:
-            return self.usd_limit - max(self.usd_spent, self.budget_usd_spent)
+            return self.usd_limit - self.usd_spent
 
     def check_model_budget(self):
         """Check accounted usage, including while a request waits for capacity."""

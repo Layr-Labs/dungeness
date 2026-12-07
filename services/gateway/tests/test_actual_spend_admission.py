@@ -69,12 +69,14 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(*jobs, return_exceptions=True)
             self.assertEqual([r.status_code for r in replies], [200]*10)
             self.assertEqual(maximum, 4)
-            self.assertAlmostEqual(runtime.ledger.budget_usd_spent, 10.931893)
+            self.assertAlmostEqual(runtime.ledger.usd_spent, 10.923481)
+            self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .897302)
+            self.assertEqual(runtime.ledger.budget_usd_spent, runtime.ledger.usd_spent)
             self.assertEqual(runtime.ledger.counts['model_requests'], 10)
             self.assertFalse(runtime.ledger.model_inflight)
             self.assertFalse(runtime.model_waiters)
             # The real run's last $0.59 could not fit its $0.607 estimate. It now
-            # admits a bounded call and accounts the receipt, not that estimate.
+            # admits the call and accounts the receipt.
             runtime.ledger.usd_spent = runtime.ledger.budget_usd_spent = 19.4098702
             reply = await client.post('/model/openrouter/v1/messages', json=body)
             self.assertEqual(reply.status_code, 200, reply.text)

@@ -72,7 +72,6 @@ class SettlementTests(unittest.IsolatedAsyncioTestCase):
         async with harness() as (client, runtime, calls):
             runtime.ledger.usd_limit = 1
             runtime.ledger.max_parallel_requests = 1
-            runtime.model_queue_timeout_seconds = .05
             entered, release = asyncio.Event(), asyncio.Event()
             async def delayed_charge(*args, **kwargs):
                 entered.set()
@@ -85,33 +84,35 @@ class SettlementTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await asyncio.wait_for(anext(response.body_iterator), 2), prefix)
                 await asyncio.wait_for(entered.wait(), 2)
                 waiting = asyncio.create_task(anext(response.body_iterator))
+                simultaneous = asyncio.create_task(client.post(route('openrouter', 'responses'),
+                    json=request_body('openrouter', 'responses')))
                 try:
-                    await asyncio.sleep(0)
+                    async with asyncio.timeout(2):
+                        while not runtime.model_waiters:
+                            await asyncio.sleep(.005)
                     self.assertFalse(waiting.done(), 'completion escaped before settlement')
                     self.assertIn('first', runtime.ledger.model_inflight)
-                    # A simultaneous call waits for the one configured slot.
-                    rejected = await client.post(route('openrouter', 'responses'), json=request_body('openrouter', 'responses'))
-                    self.assertEqual(rejected.status_code, 429)
-                    self.assertEqual(rejected.headers['x-should-retry'], 'true')
-                    self.assertEqual(rejected.headers['retry-after'], '1')
+                    self.assertFalse(simultaneous.done(), 'the next call did not wait for the slot')
+                    self.assertEqual(runtime.ledger.billed_usd_spent, 0)
                 finally:
                     release.set()
-                self.assertEqual(await asyncio.wait_for(waiting, 2), terminal)
+                    completed, queued_reply = await asyncio.wait_for(asyncio.gather(waiting, simultaneous), 2)
+                self.assertEqual(completed, terminal)
+                self.assertEqual(queued_reply.status_code, 200, queued_reply.text)
                 self.assertFalse(runtime.ledger.model_inflight)
-                self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .1)
+                self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .2)
                 # Start immediately on the terminal event, before consuming EOF.
                 second = await client.post(route('openrouter', 'responses'), json=request_body('openrouter', 'responses'))
                 self.assertEqual(second.status_code, 200, second.text)
-                self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .2)
+                self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .3)
                 async for _ in response.body_iterator:
                     pass
                 await asyncio.gather(*list(BACKGROUND_TASKS))
 
     async def test_unknown_or_exhausted_accounting_does_not_admit_next_turn(self):
         for usage, cost, expected_code in (
-            ({'input_tokens': 2, 'output_tokens': 1, 'total_tokens': 3}, 1., 'model_budget_exhausted'),
+            ({'input_tokens': 200000, 'output_tokens': 0, 'total_tokens': 200000}, .1, 'model_budget_exhausted'),
             (None, .1, 'model_accounting_incomplete'),
-            ({'input_tokens': 2, 'output_tokens': 1, 'total_tokens': 3}, None, 'model_accounting_incomplete'),
         ):
             async with harness() as (client, runtime, _):
                 runtime.ledger.usd_limit = 1
@@ -130,6 +131,20 @@ class SettlementTests(unittest.IsolatedAsyncioTestCase):
                         pass
                     await asyncio.gather(*list(BACKGROUND_TASKS))
 
+    async def test_missing_provider_bill_does_not_block_the_next_stream_turn(self):
+        async with harness() as (client, runtime, _):
+            with patch('gateway_runtime.openrouter_charge', return_value=('gen-fixture', None, 'unavailable')):
+                terminal = b'data: {"type":"response.completed","response":{"usage":{"input_tokens":2,"output_tokens":1}}}\n\n'
+                response = await self.response(runtime, [terminal])
+                self.assertEqual(await anext(response.body_iterator), terminal)
+                reply = await client.post(route('openrouter', 'responses'), json=request_body('openrouter', 'responses'))
+                self.assertEqual(reply.status_code, 200, reply.text)
+                self.assertFalse(runtime.ledger.model_accounting_incomplete)
+                self.assertIsNone(runtime.ledger.status()['usage']['billed_usd'])
+                async for _ in response.body_iterator:
+                    pass
+                await asyncio.gather(*list(BACKGROUND_TASKS))
+
     async def test_disconnect_still_settles_without_replaying_inference(self):
         async with harness() as (_, runtime, __):
             entered, release = asyncio.Event(), asyncio.Event()
@@ -147,7 +162,7 @@ class SettlementTests(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 await asyncio.wait_for(asyncio.gather(*list(BACKGROUND_TASKS)), 2)
                 self.assertFalse(runtime.ledger.model_inflight)
-                self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .1)
+                self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .1)
                 self.assertEqual(runtime.ledger.counts['model_requests'], 1)
 
     async def test_interruption_does_not_invent_completion_or_free_unknown_spend(self):

@@ -11,6 +11,7 @@ from unittest.mock import patch
 import gateway_pricing as pricing
 import gateway_runtime
 import gateway_usage as usage
+from gateway_request_policy import validate_model_request
 from test_request_policy import harness, request_body, route
 from test_usage_ledger_restart import USAGE_KEYS
 
@@ -146,6 +147,32 @@ class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("actual-spend-admission-v1", capabilities)
         self.assertEqual(usage.ADMISSION_RULE, RULE)
 
+    def test_restart_uses_normalized_spend_when_the_old_budget_used_the_provider_bill(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"MAX_MODEL_USD": "1"}):
+            path = Path(directory)
+            ledger = usage.UsageLedger("legacy-budget", path)
+            ledger.admit_model("first")
+            ledger.add_model_usage(billed_tokens=3, normalized_usd=.001, billed_usd=1.01, budget_usd=1.01)
+            ledger.finish_model("first", accounted=True)
+            replaced = usage.UsageLedger("legacy-budget", path)
+            self.assertEqual(replaced.budget_usd_spent, 1.01)
+            self.assertEqual(replaced.available_model_usd(), .999)
+            self.assertEqual(replaced.status()["remaining"]["budget_usd"], .999)
+            replaced.admit_model("second")
+            replaced.finish_model("second", accounted=True)
+
+    def test_restart_refuses_non_finite_amounts_in_the_admission_event(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            ledger = usage.UsageLedger("damaged-admission", path)
+            ledger.record_admission({"spend_cap_usd": 1.0, "headroom_usd": 4.0})
+            journal = path / "events.jsonl"
+            damaged = json.loads(journal.read_text())
+            damaged["data"]["headroom_usd"] = float("inf")
+            journal.write_text(json.dumps(damaged) + "\n")
+            with self.assertRaisesRegex(ValueError, "events.jsonl line 1"):
+                usage.UsageLedger(ledger.run_id, path)
+
     def test_a_request_count_does_not_stop_a_run_that_has_a_dollar_budget(self):
         for funded, request_cap in ((True, None), (True, ""), (True, "1"), (False, "1")):
             with self.subTest(funded=funded, request_cap=request_cap), tempfile.TemporaryDirectory() as directory, patch.dict(
@@ -210,7 +237,9 @@ class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
                                 before = len(calls)
                                 reply = await client.post(url, json={**body, key: value})
                                 self.assertEqual(reply.status_code, 400, reply.text)
-                                self.assertIn("one generated completion", reply.text)
+                                self.assertEqual(reply.json()["diagnostic"]["code"], "request_policy_rejected")
+                                with self.assertRaisesRegex(ValueError, "one generated completion"):
+                                    validate_model_request("openrouter", operation, {**body, key: value})
                                 self.assertEqual(len(calls), before)
 
     def test_go_or_refuse_decisions_match_the_recorded_trace_for_this_rule_name(self):

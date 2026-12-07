@@ -14,10 +14,10 @@ additive changes do not require an envelope version change.
 | Capability | Guaranteed behavior |
 | --- | --- |
 | `command-harness-v1` | A `dungeness-command-v1` agent executes its entrypoint in the sandbox; submitted code cannot select host Python imports. |
-| `run-model-access-v1` | The run spec selects the permitted model set and gateway model limits and concurrency policy. |
+| `run-model-access-v1` | The run spec selects the permitted model set. Legacy concurrency and output settings still parse. The gateway uses its own admission limits. |
 | `priced-model-requests-v1` | Requests are validated against declared models and trusted price configuration. |
-| `actual-spend-admission-v1` | Shared actual-spend admission cutoff with bounded simultaneous requests and a bounded wait queue; completed in-flight calls may overshoot. Existing bounded-mode token admission, opt-in output limits and unresolved-usage blocking remain enforced. |
-| `bounded-token-admission-v1` | When bounded mode and an explicit token cap are enabled, admission retains conservative in-flight token holds independently of dollar spending. |
+| `actual-spend-admission-v2` | The gateway admits against settled list-price spend, with four active calls and sixteen waiting calls. It records the rule, headroom and observed overrun. |
+| `bounded-token-admission-v1` | An explicit token cap enables conservative in-flight token holds and output limits independently of dollar spending. |
 | `cache-duration-accounting-v1` | Native Messages usage distinguishes five-minute and one-hour cache writes; missing duration evidence blocks settlement. |
 | `command-exit-status-v1` | The command adapter uses Harbor's `return_code`; unsuccessful harness exits cannot silently become success. |
 | `rejected-request-accounting-v1` | Recognized pre-generation rejection responses settle with zero tokens and release simultaneous request slots; ambiguous failures are not treated as free success. |
@@ -94,8 +94,8 @@ Those tests compile synthetic inputs without Docker, credentials or paid model
 calls. They complement rather than replace a container execution smoke test
 when the execution, isolation or rendering boundaries change.
 
-`actual-spend-admission-v1` replaces `bounded-model-admission-v1`. Consumers
-requiring the old reservation guarantee must explicitly migrate before updating
-the runtime pin. Legacy run-spec fields still parse, but cannot restore dollar
-reservations. Preserve actual overrun in accounting and communicate the admission
-cutoff to users; see [request policy](gateway-request-policy.md#shared-model-spending-and-simultaneous-requests).
+`actual-spend-admission-v2` replaces `actual-spend-admission-v1`. Consumers
+must migrate before pinning the new runtime. Use the capability name to identify
+the admission rule for a result. Read the `admission` block in `summary.json`
+for the effective limits, headroom and overrun. See the
+[gateway request policy](gateway-request-policy.md#shared-model-spending-and-simultaneous-requests).

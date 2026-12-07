@@ -23,6 +23,9 @@ jobs:
           python-version: ${{ matrix.python }}
           enable-cache: true
       - run: make check-core
+      - name: Gateway restarts keep the spend ledger
+        if: matrix.python == '3.12'
+        run: uv run --locked --isolated --python 3.12 --group gateway python .agents/skills/gateway-restarts-keep-spend-ledger/check.py --repro --allow-drift
       - name: Native Google SDK contract
         if: matrix.python == '3.12'
         run: >-

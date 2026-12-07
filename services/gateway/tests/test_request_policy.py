@@ -157,22 +157,21 @@ class RequestBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(calls), count)
 
     async def test_output_limit_rejection_records_reason_without_sending_request(self):
-        with patch.dict(os.environ, {'DUNGENESS_BOUNDED_REQUESTS': '1'}):
-            async with harness() as (client, runtime, calls):
-                payload = {**request_body('anthropic', 'messages'), 'max_tokens': 128000}
-                reply = await client.post(route('anthropic', 'messages'), json=payload)
-                self.assertEqual(reply.status_code, 400)
-                self.assertIn('65536', reply.text)
-                self.assertEqual(calls, [])
-                self.assertEqual(runtime.ledger.counts['model_requests'], 0)
-                events = [json.loads(line) for line in (runtime.ledger.directory/'events.jsonl').read_text().splitlines()]
-                rejected = next(e for e in events if e['kind'] == 'gateway.model_request_rejected')
-                self.assertEqual(rejected['data']['code'], 'output_token_limit')
-                self.assertEqual(rejected['data']['maximum'], 65536)
-                self.assertNotIn('solve locally', json.dumps(rejected))
-                reply = await client.post(route('anthropic', 'messages'), json={**payload, 'max_tokens': 64000})
-                self.assertEqual(reply.status_code, 200, reply.text)
-                self.assertEqual(len(calls), 1)
+        async with harness(token_cap=1_000_000) as (client, runtime, calls):
+            payload = {**request_body('anthropic', 'messages'), 'max_tokens': 128000}
+            reply = await client.post(route('anthropic', 'messages'), json=payload)
+            self.assertEqual(reply.status_code, 400)
+            self.assertIn('65536', reply.text)
+            self.assertEqual(calls, [])
+            self.assertEqual(runtime.ledger.counts['model_requests'], 0)
+            events = [json.loads(line) for line in (runtime.ledger.directory/'events.jsonl').read_text().splitlines()]
+            rejected = next(e for e in events if e['kind'] == 'gateway.model_request_rejected')
+            self.assertEqual(rejected['data']['code'], 'output_token_limit')
+            self.assertEqual(rejected['data']['maximum'], 65536)
+            self.assertNotIn('solve locally', json.dumps(rejected))
+            reply = await client.post(route('anthropic', 'messages'), json={**payload, 'max_tokens': 64000})
+            self.assertEqual(reply.status_code, 200, reply.text)
+            self.assertEqual(len(calls), 1)
 
     async def test_text_only_quote_excludes_media_and_counts_reasoning_once(self):
         reference = {

@@ -8,9 +8,9 @@ ASSUME MaxRestarts \in 0..1
 
 \* See SKILL.md for source locations. Only accounting events are kept here.
 \* Comments name ledger methods, not line numbers, so they outlive edits.
-VARIABLES requests, released, events, restartAt, ledger, summary, admittedAfterIncomplete
+VARIABLES requests, released, events, restartAt, ledger, summary, admittedAfterIncomplete, startedAtCap
 
-vars == <<requests, released, events, restartAt, ledger, summary, admittedAfterIncomplete>>
+vars == <<requests, released, events, restartAt, ledger, summary, admittedAfterIncomplete, startedAtCap>>
 Ids == 1..Len(requests)
 Old == 1..restartAt
 Current == Ids \ Old
@@ -61,6 +61,7 @@ Init ==
     /\ restartAt = -1
     /\ ledger = EmptyLedger /\ summary = Snapshot(EmptyLedger)
     /\ admittedAfterIncomplete = FALSE
+    /\ startedAtCap = FALSE
 
 TypeOK ==
     /\ \A r \in Ids : requests[r] \in Results
@@ -79,21 +80,22 @@ TypeOK ==
                     savedReservations : SUBSET Ids,
                     state : {"incomplete", "pending", "settled"}]
     /\ admittedAfterIncomplete \in BOOLEAN
+    /\ startedAtCap \in BOOLEAN
 
 \* UsageLedger.admit_model holds the lock across availability, the request count
-\* and the hold, and saves them in one summary write. Each modeled admission
-\* reserves one dollar unit.
+\* and the active request ID, and saves them in one summary write.
 Admit ==
     /\ Settling = {}
     /\ ledger.requests < MaxRequests
     /\ (~(AdmissionChecksIncomplete \/ ReserveChecksIncomplete) \/ ~ledger.incomplete)
     /\ Cardinality(ledger.reservations) < MaxParallel
-    /\ ledger.spent + Cardinality(ledger.reservations) < Cap
+    /\ ledger.spent < Cap
     /\ requests' = Append(requests, "active")
     /\ ledger' = [ledger EXCEPT !.requests = @ + 1,
                                  !.reservations = @ \cup {Len(requests')}]
     /\ summary' = Snapshot(ledger')
     /\ admittedAfterIncomplete' = (admittedAfterIncomplete \/ IncompleteIn(Ids))
+    /\ startedAtCap' = (startedAtCap \/ CumulativeDebits >= Cap)
     /\ UNCHANGED <<released, events, restartAt>>
 
 \* The finalizer in Gateway.proxy_model writes the summary before appending
@@ -110,7 +112,7 @@ WriteUsage ==
                          !.spent = @ + IF result = "charged" THEN 1 ELSE 0,
                          !.incomplete = @ \/ result = "no_budget"]
         /\ summary' = Snapshot(ledger')
-        /\ UNCHANGED <<released, events, restartAt, admittedAfterIncomplete>>
+        /\ UNCHANGED <<released, events, restartAt, admittedAfterIncomplete, startedAtCap>>
 
 AppendAccounting ==
     \E r \in Current :
@@ -121,7 +123,7 @@ AppendAccounting ==
               budgetUsd |-> CASE requests[r] = "charged" -> 1
                               [] requests[r] = "no_budget" -> -1
                               [] OTHER -> 0])
-        /\ UNCHANGED <<requests, released, restartAt, ledger, summary, admittedAfterIncomplete>>
+        /\ UNCHANGED <<requests, released, restartAt, ledger, summary, admittedAfterIncomplete, startedAtCap>>
 
 ReleaseReservation ==
     \E r \in Current :
@@ -130,7 +132,7 @@ ReleaseReservation ==
         /\ ledger' = [ledger EXCEPT !.reservations = @ \ {r},
                                      !.incomplete = @ \/ requests[r] # "charged"]
         /\ summary' = Snapshot(ledger')
-        /\ UNCHANGED <<requests, events, restartAt, admittedAfterIncomplete>>
+        /\ UNCHANGED <<requests, events, restartAt, admittedAfterIncomplete, startedAtCap>>
 
 \* Gateway.__init__ constructs a UsageLedger on the same directory, and
 \* UsageLedger.__init__ reloads before it rewrites the summary.
@@ -141,7 +143,7 @@ Restart ==
     /\ restartAt' = Len(requests)
     /\ ledger' = IF ReloadsLedger THEN RecoveredLedger ELSE EmptyLedger
     /\ summary' = Snapshot(ledger')
-    /\ UNCHANGED <<requests, released, events, admittedAfterIncomplete>>
+    /\ UNCHANGED <<requests, released, events, admittedAfterIncomplete, startedAtCap>>
 
 \* An idle, blocked gateway can stay idle; a stranded current request cannot.
 Idle ==
@@ -150,13 +152,14 @@ Idle ==
     /\ \/ ledger.requests >= MaxRequests
        \/ (AdmissionChecksIncomplete \/ ReserveChecksIncomplete) /\ ledger.incomplete
        \/ Cardinality(ledger.reservations) >= MaxParallel
-       \/ ledger.spent + Cardinality(ledger.reservations) >= Cap
+       \/ ledger.spent >= Cap
     /\ UNCHANGED vars
 
 Next == Admit \/ WriteUsage \/ AppendAccounting \/ ReleaseReservation \/ Restart \/ Idle
 Spec == Init /\ [][Next]_vars
 
-BudgetRespectsPriorDebits == CumulativeDebits <= Cap
+NoCallStartsOnceSpendReachesCap == ~startedAtCap
+OverrunStaysWithinHeadroom == CumulativeDebits < Cap + MaxParallel
 IncompleteLatchSurvivesRestart == ~admittedAfterIncomplete
 SummaryMatchesCumulativeEvents == summary.spent >= EventDebits
 InFlightReservationsSurviveRestart == Outstanding = ledger.reservations
@@ -168,6 +171,7 @@ RecoveredAccountingMatchesRun ==
 \* Check each negated witness separately. A violation proves reachability.
 ReachNoConcurrentReservations == Cardinality(ledger.reservations) < MaxParallel
 ReachNoBudgetCap == EventDebits < Cap
+ReachNoOverrun == CumulativeDebits <= Cap
 ReachNoMissingBudgetLatch == ~\E r \in Ids : requests[r] = "no_budget"
 ReachNoMissingReceiptLatch == ~\E r \in released : requests[r] = "no_receipt"
 ReachNoRestartWithJournaledDebit ==
@@ -183,5 +187,5 @@ ReachNoRestartWithJournaledMissingReceipt ==
 ReachNoRestartAtRequestLimit ==
     ~(/\ Old # {} /\ ledger.requests = MaxRequests /\ ~ledger.incomplete
       /\ Cardinality(ledger.reservations) < MaxParallel
-      /\ ledger.spent + Cardinality(ledger.reservations) < Cap)
+      /\ ledger.spent < Cap)
 =============================================================================

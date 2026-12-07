@@ -12,8 +12,8 @@ from starlette.responses import JSONResponse
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 # Includes waiting HTTP requests, not simultaneous upstream model calls.
-# Leave room for four active calls, sixteen queued calls and evaluator traffic.
 MAX_ACTIVE_REQUESTS = 24
+EVALUATOR_REQUEST_PLACES = 4
 REQUEST_BODY_TIMEOUT_SECONDS = 30
 
 
@@ -119,7 +119,8 @@ class RequestBoundsMiddleware:
             return await self.app(scope, receive, send)
         counted = scope["path"] not in {"/healthz", "/status", "/metrics"}
         limit = MAX_REQUEST_BYTES if counted else 1024
-        if counted and self.active >= MAX_ACTIVE_REQUESTS:
+        places = MAX_ACTIVE_REQUESTS + (EVALUATOR_REQUEST_PLACES if scope["path"] == "/internal/events" else 0)
+        if counted and self.active >= places:
             return await admission_error("gateway_capacity", 429, retryable=True)(scope, receive, send)
         # No await between checking and incrementing: atomic within the event loop.
         if counted:

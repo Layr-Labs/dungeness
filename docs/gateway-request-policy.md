@@ -7,14 +7,13 @@ to the corresponding chat/generation APIs.
 
 ## Offline checks and output limits
 
-With `model_access.bounded_requests: true`, the gateway's default maximum is
-**65,536 output tokens per generation request**, separately from the run's spending limit. Oversized
-explicit limits are rejected before generation, not silently truncated. Claude
-Code harnesses should set `CLAUDE_CODE_MAX_OUTPUT_TOKENS=64000`. This is a gateway
-policy, not the provider model's maximum output capacity. With `bounded_requests: false`
-(or absent), the gateway does not insert an output limit or impose this ceiling;
-the provider's own limits apply. Capability checks and actual-spend admission
-remain enforced in either mode.
+An explicit model token cap enables conservative token holds and a ceiling of
+**65,536 output tokens per generation request**. The gateway fills an omitted
+generation limit with 16,384 tokens and rejects an explicit limit above the
+ceiling before dispatch. Claude Code harnesses on token-capped runs should set
+`CLAUDE_CODE_MAX_OUTPUT_TOKENS=64000`. A run without a token cap forwards
+generation limits as supplied and leaves omissions to the provider.
+The gateway accepts one completion per call in either mode.
 
 Check request fields and output limits without making calls:
 
@@ -27,7 +26,8 @@ The JSON request must include the selected model. The tool defaults to the
 bundled YAML pricing schedule; use `--pricing PATH` for the exact JSON or YAML
 schedule installed by your caller. It checks the registered route/operation,
 body fields and output limits. Legacy `reservation_tokens` and `reservation_usd`
-output fields are estimates for compatibility, not live admission requirements. It does not validate
+output fields estimate token use and list-price cost. Only a run with a token cap
+uses the token estimate for live admission. The tool does not validate
 credentials, live balance, provider eligibility, transport headers or actual
 upstream behavior. A strict mock can import `validate_generation` from
 `services/gateway/gateway_reservations.py`. Rejected live requests emit a safe
@@ -227,9 +227,9 @@ drains after a client disconnect or stall. Cleanup allows up to five additional
 seconds to close upstream and twenty seconds to reconcile OpenRouter charges.
 Expiry records `upstream_request_deadline_exceeded` in the safe failure category;
 if streaming headers were already sent, consult retained accounting diagnostics.
-Complete usage already received is preserved and settled once. Missing usage or
-charges remain unknown and block further model admissions; a timeout is never
-assumed to mean free inference. The gateway does not restart research or retry
+The gateway settles complete usage once. Missing usage blocks further model calls.
+A missing OpenRouter bill leaves billed spend unknown. The gateway does not
+restart research or retry
 paid inference automatically. Stopping the local connection cannot guarantee
 that a provider stops computation or billing immediately.
 
@@ -250,52 +250,44 @@ code runs locally and in hosted evaluations. Charges come from response
 shared-key balance deltas are never used for attribution. Lookup credentials stay
 inside the gateway, and the generation endpoint is not exposed to the harness.
 
-A missing charge remains unknown and blocks further model admissions. Actual
-charges and the existing normalized ceiling both constrain the run; in-flight
-requests can still exceed a cap. Other provider routes keep their existing
-accounting. Cost records are not proof that a solver-authored local trace is genuine.
+When the bill lookup fails, `billed_usd` stays unknown. A call with a complete usage
+receipt still settles at list price and counts toward the gateway's cutoff.
+OpenRouter checks key limits before dispatch. Calls already in flight can settle
+past the key limit, so hosted funding needs per-run keys and a headroom check
+before launch. [OpenRouter limits](https://openrouter.ai/docs/api_reference/limits)
 
 ### Shared model spending and simultaneous requests
 
-Every agent and subagent in a run shares one spending ledger. By default, at most
-**four model requests are simultaneous**, across all providers and models. The
-trusted run spec sets `model_access.max_parallel_requests`; this limits upstream
-calls, not the number of agents or local computations.
+Each run shares one spending ledger and **four active model calls** across all
+agents, providers and models. The gateway uses settled spend at normalized list
+prices. Once it reaches the dollar cap, new and waiting calls stop. Running calls
+finish and settle in full. A request count applies only when the run has no
+dollar cap. Missing usage blocks new calls. Spending and pending call IDs survive
+gateway restarts.
 
-Admission uses actual accounted spending, not estimated input bytes, cache prices
-or maximum completion cost. When spending reaches the run budget, no new model
-calls start. Already-running calls finish and their complete usage is recorded.
-**The budget is an admission cutoff, not a guaranteed maximum provider bill:**
-multiple in-flight calls can produce an overrun. With `bounded_requests: true`,
-an explicit token cap retains conservative token admission (including in-flight
-token holds); it does not reserve dollars. Temporary token pressure queues, while
-a request larger than the remaining token allowance is correctable. Without a
-token cap, there are no token holds. Missing or unresolved accounting blocks new calls. The ledger persists
-spending and pending request IDs across restarts; restarting cannot reset a budget
-or erase an unknown charge.
+When slots are busy, up to **sixteen calls** wait in arrival order. The gateway
+rechecks spending before dispatch. A queued call can leave when it starts, the
+run reaches its budget or loses accounting, the caller cancels or disconnects,
+or the gateway stops. Temporary token pressure uses the same queue. A request
+that exceeds the remaining token allowance can be corrected and resubmitted.
 
-When slots are busy, up to 16 requests wait in FIFO order for at most 30 seconds.
-The gateway rechecks spending before dispatch. Queue overflow or wait timeout
-returns HTTP 429 with `Retry-After: 1`, `x-should-retry: true`,
-`retryable: true`, `run_action: continue`, and `action: retry_with_backoff`.
-A queued request that is cancelled or disconnects is removed. Waiting/rejected
-requests incur no provider charge and do not consume the model-request count.
-The gateway does not replay paid requests automatically.
+A full queue returns HTTP 429 with `Retry-After: 1`, `x-should-retry: true`,
+`retryable: true`, `run_action: continue` and `action: retry_with_backoff`.
+Waiting and rejected calls use no provider budget or request count. Evaluator
+event uploads have four extra HTTP places.
 
-Model/tool/network restrictions, request-size and duration bounds remain enforced.
-Output limits remain opt-in through `model_access.bounded_requests: true`:
-`max_output_tokens` defaults to 65,536, and omitted generation limits become up to
-16,384. Explicit limits are preserved or rejected, not silently reduced. With
-`bounded_requests: false` or absent, neither a default limit nor this ceiling is added. Signed/encrypted history is preserved. Typed System One
-calls do not acquire unsupported output-token fields or exclusive dollar holds.
+The first event in a fresh run is `gateway.admission`. It records the rule and
+effective limits. A restart adds another event only if those settings change.
+The `admission` block in `summary.json` records the latest settings and observed
+overrun. Published headroom covers four calls at the dearest allowed list price
+for a call with one million input tokens and 128,000 output tokens. Headroom is
+an allowance for calls within those sizes. Larger calls or provider bills can
+exceed it. An unset dollar cap or an unpriced allowlist uses `null` for the
+amounts that cannot be computed.
 
-Older specs may retain `bounded_requests` and `request_reservation_usd`. These
-fields remain parseable but no longer select cost reservations in this runtime.
-`bounded_requests` still controls the opt-in generation limits described above.
-Update the actual execution runtime to get this behavior; a documentation or
-client-only update does not change an older deployed gateway. Consumers must
-account for recorded overrun rather than assuming a strict cash cap. A strict
-provider bill limit requires a separate provider-enforced control.
+The gateway ignores older spec settings for parallel calls, bounded mode, the
+output ceiling and per-request dollar reservations. Older specs can still
+include those fields. Upgrade the runtime to apply this rule.
 
 `messages/count_tokens` is rejected before admission with
 `model_operation_unsupported`, `run_action: continue` and `upstream_request_sent: false`.
@@ -314,12 +306,12 @@ HTTP status alone. Existing error envelopes remain compatible.
 | Case | `run_action` | `retryable` | Harness action |
 | --- | --- | --- | --- |
 | Invalid history, unsupported input or tool, unauthorized model, excessive output limit | `continue` | `false` | Correct the request, then continue the same run. |
-| Simultaneous model request wait timed out (`model_concurrency_limit`), queue full (`model_queue_full`), or HTTP capacity full | `continue` | `true` | Honor `Retry-After`; retry with bounded backoff. These refusals were not sent upstream. |
-| Connection/pool failure known to occur before dispatch | `continue` | `true` | Retry with bounded backoff. The failed attempt still counts toward the request limit. |
+| Queue full (`model_queue_full`) or HTTP capacity full | `continue` | `true` | Honor `Retry-After`; retry with bounded backoff. These refusals were not sent upstream. |
+| Connection/pool failure known to occur before dispatch | `continue` | `true` | Retry with bounded backoff. The failed attempt still counts toward any request limit. |
 | Provider rate limit or transient failure with settled accounting | `continue` | `true` | Retry with bounded backoff. |
 | Actual request/token/spend limit exhausted | `stop` | `false` | Stop inference; save and verify the best candidate. |
 | Credentials unavailable, authentication/access denied, or required operator configuration missing | `stop` | `false` | Preserve work and report the safe error/request ID. |
-| Unknown charges after dispatch, incomplete accounting, or cancellation | `stop` | `false` | Preserve work; inspect accounting/status. Do not start a paid replacement automatically. |
+| Missing usage after dispatch, incomplete accounting, or cancellation | `stop` | `false` | Preserve work; inspect accounting/status. Do not start a paid replacement automatically. |
 | Interrupted response with complete accounting | `continue` | `false` | Inspect the partial response; do not replay incomplete history or assume the operation completed. |
 
 `error_schema_version: 1`, `category`, `action`, and `request_id` accompany these

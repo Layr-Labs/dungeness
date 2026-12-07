@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 import os
 import math
 from pathlib import Path
@@ -19,6 +20,10 @@ PRICING_RATE_FIELDS = (
     "cached_read_per_mtok",
     "output_per_mtok",
 )
+LARGEST_CALL_INPUT_TOKENS = 1_000_000
+LARGEST_CALL_OUTPUT_TOKENS = 128_000
+INPUT_RATE_FIELDS = ("input_per_mtok", "cached_read_per_mtok",
+                     "cache_write_per_mtok", "cache_write_1h_per_mtok")
 _CACHED_TOKEN_WEIGHT_OVERRIDE = os.environ.get("CACHED_TOKEN_WEIGHT")
 CACHED_TOKEN_WEIGHT = float(_CACHED_TOKEN_WEIGHT_OVERRIDE or "0.1")
 
@@ -135,6 +140,24 @@ def request_pricing_rates(
     ):
         return long_context, "long_context"
     return pricing, "base"
+
+
+def dearest_call_usd(pricing: dict[str, Any]) -> float:
+    """List price at the admitted 1M context and 128k output sizing."""
+    tiers = [pricing]
+    long_context = pricing.get("long_context")
+    if long_context and LARGEST_CALL_INPUT_TOKENS > long_context["threshold_input_tokens"]:
+        tiers.append(long_context)
+    costs = []
+    for tier in tiers:
+        input_rate = max(Decimal(str(tier.get(field, tier["input_per_mtok"]))) for field in INPUT_RATE_FIELDS)
+        output_rate = Decimal(str(tier["output_per_mtok"]))
+        costs.append((LARGEST_CALL_INPUT_TOKENS * input_rate + LARGEST_CALL_OUTPUT_TOKENS * output_rate) / 1_000_000)
+    return float(round(max(costs), 6))
+
+
+def headroom_usd(dearest_call: float, simultaneous_calls: int) -> float:
+    return float(round(Decimal(str(dearest_call)) * simultaneous_calls, 6))
 
 
 def input_token_buckets(usage: dict[str, int]) -> tuple[int, int, int]:

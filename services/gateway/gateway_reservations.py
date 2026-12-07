@@ -33,9 +33,6 @@ def prepare_generation(payload, operation, *, maximum=65536):
         raise ValueError('This operation has no bounded generation contract; use explicit text generation.')
     if type(maximum) is not int or not 1 <= maximum <= 1048576:
         raise ValueError('Invalid trusted per-request output limit')
-    for key in ('n', 'best_of'):
-        if payload.get(key, 1) != 1 or isinstance(payload.get(key), bool):
-            raise ValueError('Budgeted inference permits only one generated completion per request')
     if payload.get('previous_response_id') or payload.get('conversation'):
         raise ValueError('Send explicit local history for bounded inference')
     google = operation in {'generateContent', 'streamGenerateContent'}
@@ -62,7 +59,7 @@ def prepare_generation(payload, operation, *, maximum=65536):
 
 
 def bounded_request(payload, operation, pricing, *, maximum=65536, available_usd=None):
-    """Legacy offline estimate, retained for callers; never used for admission."""
+    """Bound generation and estimate tokens for token caps, plus offline USD cost."""
     result = prepare_generation(payload, operation, maximum=maximum)
     if operation in {'systemone', 'embeddings', 'responses/compact'}:
         return result, None, None

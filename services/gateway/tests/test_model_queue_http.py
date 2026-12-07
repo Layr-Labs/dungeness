@@ -44,7 +44,6 @@ class ModelQueueHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def test_disconnected_waiter_never_reaches_provider_and_live_waiter_continues(self):
         async with harness() as (_, runtime, __):
             runtime.ledger.max_parallel_requests = 1
-            runtime.model_queue_timeout_seconds = 3
             entered = []
             release = asyncio.Event()
 
@@ -84,7 +83,7 @@ class ModelQueueHTTPTests(unittest.IsolatedAsyncioTestCase):
                     await until(lambda: not runtime.model_waiters and not runtime.ledger.model_inflight)
                     self.assertEqual(entered, ['active', 'live'])
                     self.assertEqual(runtime.ledger.counts['model_requests'], 2)
-                    self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .2)
+                    self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .2)
                 finally:
                     release.set()
                     if writer is not None:
@@ -126,7 +125,7 @@ class ModelQueueHTTPTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(calls), 1)
                     self.assertFalse(runtime.ledger.model_accounting_incomplete)
                     self.assertEqual(runtime.ledger.counts['model_tokens'], 3)
-                    self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .1)
+                    self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .1)
                 finally:
                     release.set()
                     writer.close()

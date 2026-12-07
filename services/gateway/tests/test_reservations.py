@@ -65,9 +65,12 @@ class ReservationTests(unittest.TestCase):
                 self.assertEqual(usd, 16384*output/1e6)
 
     def test_limit_and_explicit_history_required(self):
-        for payload in ({'max_output_tokens': 65537}, {'max_output_tokens': True}, {'n': 2},
-                        {'max_tokens': 8},
-                        {'max_tokens': 8, 'max_completion_tokens': 9}):
+        from gateway_reservations import validate_generation
+        with self.assertRaisesRegex(ValueError, 'one generated completion'):
+            validate_generation('openrouter', 'chat/completions',
+                                {'model': 'example', 'messages': [], 'n': 2}, RATES)
+        for payload in ({'max_output_tokens': 65537}, {'max_output_tokens': True},
+                        {'max_tokens': 8}, {'max_tokens': 8, 'max_completion_tokens': 9}):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 bounded_request({'model': 'example', **payload}, 'responses', RATES)
         body, tokens, usd = bounded_request({'model': 'example', 'input': 'hello'}, 'responses', RATES)
@@ -94,14 +97,13 @@ class ReservationTests(unittest.TestCase):
 
     def test_guard_preserves_codex_reasoning_history_through_http(self):
         async def run():
-            with patch.dict(os.environ, {'DUNGENESS_BOUNDED_REQUESTS': '1'}):
-                async with harness() as (client, runtime, calls):
-                    body = request_body('openrouter', 'responses')
-                    body['input'] = [{'type':'message', 'role':'user', 'content':body['input']},
-                                     {'type':'reasoning', 'id':'r', 'summary':[], 'encrypted_content':'opaque'}]
-                    reply = await client.post(route('openrouter', 'responses'), json=body)
-                    self.assertEqual(reply.status_code, 200, reply.text)
-                    self.assertEqual(calls[0][1]['input'], body['input'])
+            async with harness(token_cap=1_000_000) as (client, runtime, calls):
+                body = request_body('openrouter', 'responses')
+                body['input'] = [{'type':'message', 'role':'user', 'content':body['input']},
+                                 {'type':'reasoning', 'id':'r', 'summary':[], 'encrypted_content':'opaque'}]
+                reply = await client.post(route('openrouter', 'responses'), json=body)
+                self.assertEqual(reply.status_code, 200, reply.text)
+                self.assertEqual(calls[0][1]['input'], body['input'])
         asyncio.run(run())
 
     def test_concurrent_requests_share_slots_and_accounting(self):
@@ -126,17 +128,16 @@ class ReservationTests(unittest.TestCase):
 
     def test_guard_injects_output_limit_and_rejects_before_network(self):
         async def run():
-            with patch.dict(os.environ, {'DUNGENESS_BOUNDED_REQUESTS': '1'}):
-                async with harness() as (client, runtime, calls):
-                    body = request_body('openrouter', 'responses')
-                    body['max_output_tokens'] = 65537
-                    reply = await client.post(route('openrouter', 'responses'), json=body)
-                    self.assertEqual(reply.status_code, 400)
-                    self.assertFalse(calls)
-                    del body['max_output_tokens']
-                    reply = await client.post(route('openrouter', 'responses'), json=body)
-                    self.assertEqual(reply.status_code, 200, reply.text)
-                    self.assertEqual(calls[0][1]['max_output_tokens'], 16384)
+            async with harness(token_cap=1_000_000) as (client, runtime, calls):
+                body = request_body('openrouter', 'responses')
+                body['max_output_tokens'] = 65537
+                reply = await client.post(route('openrouter', 'responses'), json=body)
+                self.assertEqual(reply.status_code, 400)
+                self.assertFalse(calls)
+                del body['max_output_tokens']
+                reply = await client.post(route('openrouter', 'responses'), json=body)
+                self.assertEqual(reply.status_code, 200, reply.text)
+                self.assertEqual(calls[0][1]['max_output_tokens'], 16384)
         asyncio.run(run())
 
     def test_only_reachable_context_rates_are_reserved(self):
@@ -162,15 +163,14 @@ class ReservationTests(unittest.TestCase):
 
     def test_small_budget_does_not_shrink_or_reject_explicit_output_limits(self):
         async def run():
-            with patch.dict(os.environ, {'DUNGENESS_BOUNDED_REQUESTS':'1'}):
-                async with harness() as (client, runtime, calls):
-                    runtime.ledger.usd_limit = .05
-                    body = request_body('openrouter', 'responses')
-                    reply = await client.post(route('openrouter', 'responses'), json=body)
-                    self.assertEqual(reply.status_code, 200, reply.text)
-                    self.assertEqual(calls[0][1]['max_output_tokens'], 16384)
-                    body['max_output_tokens'] = 65536
-                    reply = await client.post(route('openrouter', 'responses'), json=body)
-                    self.assertEqual(reply.status_code, 200, reply.text)
-                    self.assertEqual(calls[1][1]['max_output_tokens'], 65536)
+            async with harness(token_cap=1_000_000) as (client, runtime, calls):
+                runtime.ledger.usd_limit = .05
+                body = request_body('openrouter', 'responses')
+                reply = await client.post(route('openrouter', 'responses'), json=body)
+                self.assertEqual(reply.status_code, 200, reply.text)
+                self.assertEqual(calls[0][1]['max_output_tokens'], 16384)
+                body['max_output_tokens'] = 65536
+                reply = await client.post(route('openrouter', 'responses'), json=body)
+                self.assertEqual(reply.status_code, 200, reply.text)
+                self.assertEqual(calls[1][1]['max_output_tokens'], 65536)
         asyncio.run(run())
