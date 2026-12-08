@@ -602,7 +602,7 @@ class UsageLedger:
         admission = {}
         if self.admission is not None:
             cap = finite_number(self.admission.get("spend_cap_usd"))
-            overrun = round(max(0.0, self.usd_spent - cap), 6) if cap is not None else None
+            overrun = round(max(0.0, self.model_spend_usd() - cap), 6) if cap is not None else None
             admission["admission"] = {**self.admission, "overrun_usd": overrun}
         with private_file(temporary) as output:
             output.write(json.dumps(
@@ -804,10 +804,14 @@ class UsageLedger:
                 self.counts[name] -= 1  # An attempt that was never saved is not counted.
                 raise
 
+    def model_spend_usd(self) -> float:
+        """Accounted spend total that gates admission and overrun reporting."""
+        with self.lock:
+            return max(self.usd_spent, self.budget_usd_spent)
+
     def available_model_usd(self):
         """Remaining accounted allowance; in-flight calls have unknown cost."""
-        with self.lock:
-            return self.usd_limit - max(self.usd_spent, self.budget_usd_spent)
+        return self.usd_limit - self.model_spend_usd()
 
     def check_model_budget(self):
         """Check accounted usage, including while a request waits for capacity."""

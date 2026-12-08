@@ -290,8 +290,9 @@ unsupported output-token fields or exclusive dollar holds.
 The first event in a fresh run is `gateway.admission`. It records the rule and
 effective limits. A restart adds another event only if those settings change.
 The `admission` block in `summary.json` records the latest settings and how far
-settled list-price spending went over the cap. The recorded allowance covers
-four calls at the highest list-price cost among allowed models. Each call in
+the higher of list-price spending and known OpenRouter bills went over the cap.
+The recorded allowance covers four calls at the highest list-price cost among
+allowed models. Each call in
 that estimate has one million input tokens and 128,000 output tokens. Larger
 calls or provider bills can exceed that allowance. If the run has no dollar cap
 or the allowed models lack list prices, unavailable amounts appear as `null`.

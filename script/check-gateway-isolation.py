@@ -305,6 +305,8 @@ else: raise AssertionError('VERIFY: a known provider bill above budget did not s
 events=[json.loads(line) for line in Path('/var/lib/testbed/usage/events.jsonl').read_text().splitlines()]
 accounting=[event['data'] for event in events if event['kind']=='model.accounting']
 assert len(accounting)==1 and accounting[0]['billed_usd']==accounting[0]['budget_usd']==2.0
+saved=json.loads(Path('/var/lib/testbed/usage/summary.json').read_text())
+assert saved['admission']['overrun_usd']==1.0, 'VERIFY: run summary ignored known provider bill overrun'
 print('An OpenRouter bill over budget stops the next call.')
 ''')
             run('exec',names[1],'python','-c','''from pathlib import Path

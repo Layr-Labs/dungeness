@@ -74,11 +74,11 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reply.status_code, 200, reply.text)
 
     async def test_queued_requests_recheck_spend_and_record_all_inflight_overrun(self):
-        for input_tokens, list_price_spend, list_price_overrun in ((200, .004, 0), (20000, .4, .15)):
+        for input_tokens, list_price_spend in ((200, .004), (20000, .4)):
             with self.subTest(input_tokens=input_tokens):
-                await self.check_queued_requests_after_spend_cap(input_tokens, list_price_spend, list_price_overrun)
+                await self.check_queued_requests_after_spend_cap(input_tokens, list_price_spend)
 
-    async def check_queued_requests_after_spend_cap(self, input_tokens, list_price_spend, list_price_overrun):
+    async def check_queued_requests_after_spend_cap(self, input_tokens, list_price_spend):
         async with harness(max_usd=".25") as (client, runtime, _):
             release = asyncio.Event()
             entered = []
@@ -115,7 +115,7 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
             summary = runtime.ledger.directory / 'summary.json'
             admission = json.loads(summary.read_text())['admission']
             self.assertEqual(admission['spend_cap_usd'], .25)
-            self.assertEqual(admission['overrun_usd'], list_price_overrun)
+            self.assertEqual(admission['overrun_usd'], .15)
             replaced = UsageLedger(runtime.run_id, runtime.ledger.directory)
             self.assertAlmostEqual(replaced.usd_spent, list_price_spend)
             self.assertAlmostEqual(replaced.budget_usd_spent, .4)

@@ -16,7 +16,7 @@ additive changes do not require an envelope version change.
 | `command-harness-v1` | A `dungeness-command-v1` agent executes its entrypoint in the sandbox; submitted code cannot select host Python imports. |
 | `run-model-access-v1` | The run spec selects the permitted model set. Legacy concurrency and output settings still parse. The gateway uses its own admission limits. |
 | `priced-model-requests-v1` | Requests are validated against declared models and trusted price configuration. |
-| `actual-spend-admission-v2` | The gateway checks settled list-price spend and uses known OpenRouter bills if they put the total higher. If a bill lookup fails, it uses list price for that call. It records the rule, the list-price allowance for four active calls, and any spending above the cap at list prices. |
+| `actual-spend-admission-v2` | The gateway checks settled list-price spend and uses known OpenRouter bills if they put the total higher. If a bill lookup fails, it uses list price for that call. It records the rule, the list-price allowance for four active calls, and any spending above the cap using the same total that governs admission. |
 | `bounded-token-admission-v1` | An explicit token cap enables conservative in-flight token holds and output limits independently of dollar spending. |
 | `cache-duration-accounting-v1` | Native Messages usage distinguishes five-minute and one-hour cache writes; missing duration evidence blocks settlement. |
 | `command-exit-status-v1` | The command adapter uses Harbor's `return_code`; unsuccessful harness exits cannot silently become success. |
@@ -97,9 +97,10 @@ when the execution, isolation or rendering boundaries change.
 `actual-spend-admission-v2` replaces `actual-spend-admission-v1`. Consumers
 must migrate before pinning the new runtime. Use the capability name to identify
 the admission rule for a result. The `admission` block in `summary.json` records
-the rule, the limits, the list-price allowance for four active calls, and how
-far settled list-price spending went over the cap. On funded runs, `/status`
-reports `limits.model_requests` and `remaining.model_requests` as `null`.
+the rule, the limits, the list-price allowance for four active calls, and how far
+the higher of list-price spending and known OpenRouter bills went over the cap.
+On funded runs, `/status` reports `limits.model_requests` and
+`remaining.model_requests` as `null`.
 The `remaining.budget_usd` field subtracts the higher of two totals. One uses
 list prices for every call. The other uses known OpenRouter bills and falls
 back to list prices for the rest. See the
