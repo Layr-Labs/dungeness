@@ -1436,8 +1436,7 @@ def build_compose(
     if candidate_path is not None:
         main_environment["CANDIDATE_PATH"] = candidate_path
     if dev_scorer is not None:
-        main_depends["dev-scorer"] = {"condition": "service_healthy"}
-        main_environment["DEV_SCORER_URL"] = f"http://dev-scorer:{dev_scorer['port']}"
+        main_environment["DEV_SCORER_URL"] = "http://gateway:8080/evaluator"
 
     if provider == "openai-chatgpt" and command_policy is None:
         raise ValueError("ChatGPT access requires command model_access; native subscription agents are retired.")
@@ -1585,22 +1584,27 @@ def build_compose(
             main_environment["ANTHROPIC_API_KEY"] = "testbed"
             main_environment["ANTHROPIC_BASE_URL"] = "http://gateway:8080/model/anthropic"
     if dev_scorer is not None:
-        # The grader image in serve mode, on the internal network only (no
-        # egress). The sidecar runs the full trusted benchmark and returns
-        # feedback without exposing the verifier workspace.
+        parallel_evaluations = int(
+            dev_scorer.get(
+                "max_parallel_evaluations",
+                budget.get("evaluation", {}).get("max_parallel", 1),
+            )
+        )
+        if type(dev_scorer.get("max_parallel_evaluations", 1)) is bool or not 1 <= parallel_evaluations <= 3:
+            raise ValueError("Parallel evaluation limit must be 1..3")
+        if metric_direction not in {"minimize", "maximize"}:
+            raise ValueError("Metric direction must be minimize or maximize")
+        document["networks"].setdefault("problem_internal", isolated_internal_network())
+        # The stateless grader image in serve mode, reachable only from the
+        # gateway over problem_internal (no usage mount, event token or egress).
         environment = {
             "TESTBED_RUN_ID": run_id,
-            "MAX_SUBMISSIONS": str(dev_scorer["submissions"]),
             "DEV_SCORER_PORT": str(dev_scorer["port"]),
-            "TESTBED_USAGE_DIR": "/var/lib/testbed/usage",
-            "DUNGENESS_EVENT_URL": "http://gateway:8080/internal/events",
+            "MAX_PARALLEL_EVALUATIONS": str(parallel_evaluations),
         }
         sidecar_service: dict[str, Any] = {
             "build": {"context": f"./{dev_scorer['context']}"},
             "command": ["python3", "/tests/serve.py"],
-            "depends_on": {
-                "gateway": {"condition": "service_healthy"},
-            },
             "environment": environment,
             "healthcheck": {
                 "test": [
@@ -1614,18 +1618,29 @@ def build_compose(
                 "retries": 15,
                 "start_period": "5s",
             },
-            # Sends evaluator events to the gateway's canonical collector. The
-            # shared usage mount carries the collector token and fallback log.
-            "volumes": [
-                usage_mount
-            ],
-            "networks": ["agent_internal"],
+            "networks": ["problem_internal"],
         }
         # Heavy sidecars declare their own memory cap here; they are Compose-only
         # services, so Harbor's task.toml does not size them.
         if dev_scorer.get("memory_mb"):
             sidecar_service["mem_limit"] = f"{dev_scorer['memory_mb']}m"
         document["services"]["dev-scorer"] = sidecar_service
+        assigned_gateway = document["services"]["gateway"]
+        if "problem_internal" not in assigned_gateway["networks"]:
+            assigned_gateway["networks"].append("problem_internal")
+        assigned_gateway.setdefault("depends_on", {})["dev-scorer"] = {
+            "condition": "service_healthy"
+        }
+        assigned_gateway["environment"].update({
+            "DUNGENESS_EVALUATOR_PORT": str(dev_scorer["port"]),
+            "DUNGENESS_MAX_SUBMISSIONS": str(dev_scorer["submissions"]),
+            "DUNGENESS_MAX_PARALLEL_EVALUATIONS": str(parallel_evaluations),
+            "DUNGENESS_EVALUATOR_DIRECTION": metric_direction,
+        })
+        if dev_scorer.get("timeout_sec"):
+            assigned_gateway["environment"]["DUNGENESS_EVALUATOR_TIMEOUT_SECONDS"] = str(
+                dev_scorer["timeout_sec"]
+            )
     # Keep credential *names* in the trusted render, never their values in
     # Docker Config.Env. The launcher resolves these into a private bind file.
     gateway = document["services"]["gateway"]
@@ -2404,16 +2419,25 @@ def build_task(
         )
         shutil.copytree(GATEWAY_ROOT, task_root / "environment/gateway")
         submissions = budget_policy.get("evaluation", {}).get("submissions", 200)
+        max_parallel_evals = budget_policy.get("evaluation", {}).get("max_parallel", 1)
         dev_scorer_cfg = None
         if sidecar_mode == "full-benchmark":
             # Full-benchmark sidecar: the verifier grader in serve
             # mode, sized to the same memory envelope as the selected verifier
             # interface.
+            scorer_timeout = max(
+                1800,
+                int(verifier_res.get("build_timeout_sec", 0))
+                + int(verifier_res.get("timeout_sec", 0))
+                + 60,
+            )
             dev_scorer_cfg = {
                 "context": "eval-sidecar",
                 "submissions": submissions,
+                "max_parallel_evaluations": max_parallel_evals,
                 "port": 8090,
                 "memory_mb": verifier_res["memory_mb"],
+                "timeout_sec": scorer_timeout,
             }
         candidate_env_path = (
             f"{WORKSPACE_ROOT}/{candidate_paths[0].as_posix()}"

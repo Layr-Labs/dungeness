@@ -37,6 +37,7 @@ from gateway_stream import CompletionBarrier
 from gateway_google import NativeGoogleResponse, parse_path as google_path, upstream_request as google_upstream_request
 from gateway_reservations import prepare_generation, bounded_request
 from gateway_errors import GatewayPolicyError, recovery
+from gateway_evaluator import EvaluatorProxy, parse_evaluator_settings
 from gateway_security import SecretFilter, ResponseLimitExceeded, MAX_RESPONSE_BYTES, safe_provider_error
 import gateway_pricing
 from gateway_pricing import (
@@ -184,6 +185,7 @@ class Gateway:
 
     def __init__(self) -> None:
         validate_upstream_settings(os.environ)
+        evaluator_settings = parse_evaluator_settings(os.environ)
         try:
             self.request_timeout_seconds = float(os.environ.get("DUNGENESS_MODEL_REQUEST_TIMEOUT_SECONDS", "3600"))
             if not math.isfinite(self.request_timeout_seconds) or self.request_timeout_seconds <= 0:
@@ -195,6 +197,7 @@ class Gateway:
             self.run_id,
             Path(os.environ.get("TESTBED_USAGE_DIR", "/var/lib/testbed/usage")),
         )
+        self.evaluator = EvaluatorProxy(self, evaluator_settings)
         self.model_waiters = []
         self.model_queue_limit = 16
         self.model_queue_timeout_seconds = 30.0

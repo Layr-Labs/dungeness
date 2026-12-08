@@ -7,7 +7,6 @@ mode: mediated
 agent:
   allowed_services:
     - gateway
-    - dev-scorer
   public_egress: false
 
 verifier:

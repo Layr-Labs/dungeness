@@ -117,7 +117,7 @@ class RequestBoundsMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        counted = scope["path"] not in {"/healthz", "/status", "/metrics"}
+        counted = scope["path"] not in {"/healthz", "/status", "/metrics", "/evaluator/status"}
         limit = MAX_REQUEST_BYTES if counted else 1024
         if counted and self.active >= MAX_ACTIVE_REQUESTS:
             return await admission_error("gateway_capacity", 429, retryable=True)(scope, receive, send)

@@ -1,0 +1,433 @@
+"""Gateway-mediated stateless evaluator tests: isolation, concurrency, budgets, retention."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import httpx
+import test_gateway  # noqa: F401 - sets default offline gateway environment
+import gateway
+from gateway_runtime import Gateway
+from gateway_usage import UsageLedger
+
+
+def candidate_digest(files: dict[str, str]) -> str:
+    checksum = hashlib.sha256()
+    for name, text in sorted(files.items()):
+        checksum.update(name.encode("utf-8") + b"\0" + text.encode("utf-8") + b"\0")
+    return checksum.hexdigest()
+
+
+class EvaluatorSettingsTests(unittest.TestCase):
+    def test_invalid_evaluator_settings_fail_before_opening_resources(self) -> None:
+        bad_envs = [
+            {"DUNGENESS_EVALUATOR_PORT": "http://attacker.invalid:8090"},
+            {"DUNGENESS_EVALUATOR_PORT": "0"},
+            {"DUNGENESS_EVALUATOR_PORT": "70000"},
+            {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_MAX_SUBMISSIONS": "-1"},
+            {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_MAX_PARALLEL_EVALUATIONS": "0"},
+            {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_MAX_PARALLEL_EVALUATIONS": "4"},
+            {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_EVALUATOR_DIRECTION": "sideways"},
+            {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_EVALUATOR_TIMEOUT_SECONDS": "nan"},
+            {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_EVALUATOR_MAX_SOURCE_BYTES": "0"},
+        ]
+        for overrides in bad_envs:
+            with self.subTest(overrides=overrides), patch.dict(os.environ, overrides), \
+                    patch("gateway_runtime.UsageLedger") as ledger, \
+                    patch("gateway_runtime.httpx.AsyncClient") as client:
+                with self.assertRaises(ValueError):
+                    Gateway()
+                ledger.assert_not_called()
+                client.assert_not_called()
+
+
+class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unconfigured_evaluator_returns_404(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ, {"TESTBED_USAGE_DIR": folder, "DUNGENESS_EVALUATOR_PORT": ""}
+        ):
+            runtime = Gateway()
+            try:
+                with patch.object(gateway, "gateway", runtime):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=gateway.app),
+                        base_url="http://gateway",
+                    ) as client:
+                        self.assertEqual((await client.get("/evaluator/status")).status_code, 404)
+                        self.assertEqual(
+                            (await client.post("/evaluator/score", content=b"abc")).status_code,
+                            404,
+                        )
+            finally:
+                await runtime.evaluator.aclose()
+                await runtime.client.aclose()
+
+    async def test_opaque_forwarding_strips_credentials_retains_snapshots_and_orders_events(
+        self,
+    ) -> None:
+        files = {"mod.rs": "pub fn point_add() {}\n", "helper/sub.rs": "pub const K: u32 = 7;\n"}
+        c_digest = candidate_digest(files)
+        seen_requests: list[httpx.Request] = []
+
+        def scorer_transport(request: httpx.Request) -> httpx.Response:
+            seen_requests.append(request)
+            self.assertEqual(str(request.url), "http://dev-scorer:8090/score")
+            self.assertNotIn("authorization", request.headers)
+            self.assertNotIn("cookie", request.headers)
+            body = request.read()
+            if body == b"malformed-tar":
+                return httpx.Response(400, json={"error": "invalid candidate archive"})
+            if body == b"compile-fail":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "compile_error",
+                        "score": 1e18,
+                        "avg_toffoli": None,
+                        "peak_qubits": None,
+                        "candidate_sha256": "b" * 64,
+                        "detail": "stderr:\ncannot find value `x`",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "score": 1200,
+                    "avg_toffoli": 120,
+                    "peak_qubits": 10,
+                    "note": "real objective",
+                    "candidate_sha256": c_digest,
+                    "retained_candidate": {
+                        "schema_version": 1,
+                        "candidate_sha256": c_digest,
+                        "files": files,
+                    },
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ,
+            {
+                "TESTBED_RUN_ID": "mediated-eval-run",
+                "TESTBED_USAGE_DIR": folder,
+                "DUNGENESS_EVALUATOR_PORT": "8090",
+                "DUNGENESS_MAX_SUBMISSIONS": "2",
+                "DUNGENESS_MAX_PARALLEL_EVALUATIONS": "1",
+                "DUNGENESS_EVALUATOR_DIRECTION": "minimize",
+                "DUNGENESS_EVALUATOR_MAX_SOURCE_BYTES": "1024",
+            },
+        ):
+            runtime = Gateway()
+            await runtime.evaluator.aclose()
+            runtime.evaluator.client = httpx.AsyncClient(
+                transport=httpx.MockTransport(scorer_transport),
+                follow_redirects=False,
+            )
+            try:
+                with patch.object(gateway, "gateway", runtime):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=gateway.app),
+                        base_url="http://gateway",
+                    ) as client:
+                        initial = await client.get("/evaluator/status")
+                        self.assertEqual(
+                            initial.json(),
+                            {
+                                "submissions_used": 0,
+                                "submissions_limit": 2,
+                                "submissions_remaining": 2,
+                                "best_score": None,
+                            },
+                        )
+
+                        # Transport rejections consume zero submissions and never hit dev-scorer.
+                        self.assertEqual(
+                            (await client.post("/evaluator/score?x=1", content=b"ok")).status_code,
+                            400,
+                        )
+                        self.assertEqual(
+                            (await client.post("/evaluator/score", content=b"")).status_code,
+                            400,
+                        )
+                        self.assertEqual(
+                            (
+                                await client.post(
+                                    "/evaluator/score", content=b"x" * 1025
+                                )
+                            ).status_code,
+                            400,
+                        )
+                        self.assertEqual(
+                            (
+                                await client.post(
+                                    "/evaluator/score",
+                                    content=b"ok",
+                                    headers={"content-type": "application/json"},
+                                )
+                            ).status_code,
+                            400,
+                        )
+                        self.assertEqual(len(seen_requests), 0)
+
+                        # Malformed archive (400 from dev-scorer) refunds the submission.
+                        bad = await client.post(
+                            "/evaluator/score",
+                            content=b"malformed-tar",
+                            headers={
+                                "content-type": "application/x-tar",
+                                "authorization": "Bearer secret-must-not-leak",
+                            },
+                        )
+                        self.assertEqual(bad.status_code, 400)
+                        self.assertEqual(
+                            (await client.get("/evaluator/status")).json()["submissions_used"],
+                            0,
+                        )
+
+                        # Valid passing evaluation commits event + passing-candidates snapshot.
+                        raw_tar = b"tar-bytes-for-valid-candidate"
+                        ok = await client.post(
+                            "/evaluator/score",
+                            content=raw_tar,
+                            headers={
+                                "content-type": "application/x-tar",
+                                "authorization": "Bearer secret-must-not-leak",
+                            },
+                        )
+                        self.assertEqual(ok.status_code, 200, ok.text)
+                        ok_json = ok.json()
+                        self.assertNotIn("retained_candidate", ok_json)
+                        self.assertEqual(ok_json["status"], "ok")
+                        self.assertEqual(ok_json["score"], 1200)
+                        self.assertEqual(ok_json["evaluation_id"], "evaluation:2")
+                        self.assertEqual(ok_json["run_id"], "mediated-eval-run")
+                        self.assertEqual(ok_json["submissions_remaining"], 1)
+                        self.assertEqual(
+                            ok_json["source_sha256"], hashlib.sha256(raw_tar).hexdigest()
+                        )
+                        self.assertEqual(ok_json["candidate_sha256"], c_digest)
+
+                        retained_file = Path(folder) / "passing-candidates" / f"{c_digest}.json"
+                        self.assertTrue(retained_file.is_file())
+                        self.assertEqual(retained_file.stat().st_mode & 0o777, 0o600)
+                        self.assertEqual(
+                            json.loads(retained_file.read_text()),
+                            {
+                                "schema_version": 1,
+                                "candidate_sha256": c_digest,
+                                "files": files,
+                            },
+                        )
+
+                        # Compile error consumes the 2nd submission, keeps best_score=1200, includes detail.
+                        failed = await client.post(
+                            "/evaluator/score",
+                            content=b"compile-fail",
+                            headers={"content-type": "application/x-tar"},
+                        )
+                        self.assertEqual(failed.status_code, 200)
+                        self.assertEqual(failed.json()["status"], "compile_error")
+                        self.assertIn("cannot find value", failed.json()["detail"])
+                        self.assertEqual(failed.json()["submissions_remaining"], 0)
+
+                        # 3rd submission hits budget cap (429) without calling dev-scorer again.
+                        before_calls = len(seen_requests)
+                        exhausted = await client.post(
+                            "/evaluator/score",
+                            content=b"extra-attempt",
+                            headers={"content-type": "application/x-tar"},
+                        )
+                        self.assertEqual(exhausted.status_code, 429)
+                        self.assertEqual(len(seen_requests), before_calls)
+
+                        status_after = (await client.get("/evaluator/status")).json()
+                        self.assertEqual(
+                            status_after,
+                            {
+                                "submissions_used": 2,
+                                "submissions_limit": 2,
+                                "submissions_remaining": 0,
+                                "best_score": 1200,
+                            },
+                        )
+
+                # Verify canonical gateway event ledger has monotonic integer sequences and usage snapshots.
+                events = [
+                    json.loads(line)
+                    for line in (Path(folder) / "events.jsonl").read_text().splitlines()
+                    if line.strip()
+                ]
+                eval_events = [
+                    e
+                    for e in events
+                    if e.get("source") == "evaluator"
+                    and e.get("kind") == "evaluation.completed"
+                ]
+                self.assertEqual(
+                    [e["data"]["status"] for e in eval_events],
+                    ["ok", "compile_error", "budget_rejected"],
+                )
+                self.assertTrue(all(type(e["sequence"]) is int for e in eval_events))
+                self.assertEqual(
+                    [e["sequence"] for e in eval_events],
+                    sorted(e["sequence"] for e in eval_events),
+                )
+                self.assertIn("usage", eval_events[0])
+
+                # Reloading UsageLedger after a restart preserves counts, best_score and next ID.
+                reloaded = UsageLedger("mediated-eval-run", Path(folder))
+                self.assertEqual(reloaded.evaluation["submissions_used"], 2)
+                self.assertEqual(reloaded.evaluation["submissions_limit"], 2)
+                self.assertEqual(reloaded.evaluation["best_score"], 1200)
+                self.assertGreaterEqual(reloaded.evaluation_next_id, 2)
+            finally:
+                await runtime.evaluator.aclose()
+                await runtime.client.aclose()
+
+    async def test_parallel_slots_allow_three_concurrent_and_queue_fourth_out_of_order(
+        self,
+    ) -> None:
+        active = 0
+        peak_active = 0
+        three_entered = asyncio.Event()
+        release_slow = asyncio.Event()
+
+        async def async_scorer(request: httpx.Request) -> httpx.Response:
+            nonlocal active, peak_active
+            idx = int(request.read().decode())
+            active += 1
+            peak_active = max(peak_active, active)
+            if peak_active >= 3:
+                three_entered.set()
+            try:
+                if idx in (1, 2):
+                    await release_slow.wait()
+                else:
+                    await three_entered.wait()
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "score": idx * 10,
+                        "candidate_sha256": f"{idx:064x}",
+                    },
+                )
+            finally:
+                active -= 1
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ,
+            {
+                "TESTBED_RUN_ID": "parallel-eval-run",
+                "TESTBED_USAGE_DIR": folder,
+                "DUNGENESS_EVALUATOR_PORT": "8090",
+                "DUNGENESS_MAX_SUBMISSIONS": "10",
+                "DUNGENESS_MAX_PARALLEL_EVALUATIONS": "3",
+                "DUNGENESS_EVALUATOR_DIRECTION": "maximize",
+            },
+        ):
+            runtime = Gateway()
+            await runtime.evaluator.aclose()
+            runtime.evaluator.client = httpx.AsyncClient(
+                transport=httpx.MockTransport(async_scorer),
+                follow_redirects=False,
+            )
+            try:
+                with patch.object(gateway, "gateway", runtime):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=gateway.app),
+                        base_url="http://gateway",
+                    ) as client:
+                        t1 = asyncio.create_task(client.post("/evaluator/score", content=b"1"))
+                        t2 = asyncio.create_task(client.post("/evaluator/score", content=b"2"))
+                        t3 = asyncio.create_task(client.post("/evaluator/score", content=b"3"))
+                        await asyncio.wait_for(three_entered.wait(), timeout=3)
+                        t4 = asyncio.create_task(client.post("/evaluator/score", content=b"4"))
+                        # Request 3 finishes out-of-order while 1 and 2 are still running!
+                        r3 = await asyncio.wait_for(t3, timeout=3)
+                        self.assertEqual(r3.json()["score"], 30)
+                        # Slot freed by 3 lets 4 finish while 1 and 2 still block!
+                        r4 = await asyncio.wait_for(t4, timeout=3)
+                        self.assertEqual(r4.json()["score"], 40)
+                        release_slow.set()
+                        r1, r2 = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=3)
+                        self.assertEqual(r1.json()["score"], 10)
+                        self.assertEqual(r2.json()["score"], 20)
+                        self.assertEqual(peak_active, 3)
+                        # Direction is maximize, so best_score must be 40!
+                        status = (await client.get("/evaluator/status")).json()
+                        self.assertEqual(status["best_score"], 40)
+                        self.assertEqual(status["submissions_used"], 4)
+            finally:
+                await runtime.evaluator.aclose()
+                await runtime.client.aclose()
+
+    async def test_tampered_retained_candidate_fails_closed_without_writing_snapshot(
+        self,
+    ) -> None:
+        bad_cases = [
+            # Digest mismatch
+            {
+                "status": "ok",
+                "score": 1,
+                "candidate_sha256": "a" * 64,
+                "retained_candidate": {
+                    "schema_version": 1,
+                    "candidate_sha256": "a" * 64,
+                    "files": {"mod.rs": "tampered"},
+                },
+            },
+            # Path traversal
+            {
+                "status": "ok",
+                "score": 1,
+                "candidate_sha256": candidate_digest({"../escape.rs": "bad"}),
+                "retained_candidate": {
+                    "schema_version": 1,
+                    "candidate_sha256": candidate_digest({"../escape.rs": "bad"}),
+                    "files": {"../escape.rs": "bad"},
+                },
+            },
+        ]
+        for bad_payload in bad_cases:
+            with self.subTest(bad_payload=bad_payload), tempfile.TemporaryDirectory() as folder, patch.dict(
+                os.environ,
+                {
+                    "TESTBED_RUN_ID": "tamper-test",
+                    "TESTBED_USAGE_DIR": folder,
+                    "DUNGENESS_EVALUATOR_PORT": "8090",
+                    "DUNGENESS_MAX_SUBMISSIONS": "5",
+                },
+            ):
+                runtime = Gateway()
+                await runtime.evaluator.aclose()
+                runtime.evaluator.client = httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        lambda _req, p=bad_payload: httpx.Response(200, json=p)
+                    ),
+                    follow_redirects=False,
+                )
+                try:
+                    with patch.object(gateway, "gateway", runtime):
+                        async with httpx.AsyncClient(
+                            transport=httpx.ASGITransport(app=gateway.app),
+                            base_url="http://gateway",
+                        ) as client:
+                            resp = await client.post("/evaluator/score", content=b"candidate")
+                            self.assertEqual(resp.status_code, 502)
+                            self.assertFalse((Path(folder) / "passing-candidates").exists())
+                finally:
+                    await runtime.evaluator.aclose()
+                    await runtime.client.aclose()
+
+
+if __name__ == "__main__":
+    unittest.main()

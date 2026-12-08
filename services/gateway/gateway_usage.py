@@ -360,13 +360,25 @@ class UsageLedger:
         self.billed_usd_spent = 0.0
         self.billed_usd_known = True
         self.event_sequence = 0
+        configured_submissions = os.environ.get("DUNGENESS_MAX_SUBMISSIONS", "").strip()
+        submissions_limit: int | None = None
+        if configured_submissions:
+            submissions_limit = int(configured_submissions)
+            if submissions_limit < 0:
+                raise ValueError("DUNGENESS_MAX_SUBMISSIONS must be non-negative.")
         self.evaluation = {
             "submissions_used": 0,
-            "submissions_limit": None,
+            "submissions_limit": submissions_limit,
             "best_score": None,
         }
+        self.evaluation_next_id = 0
         self.external_event_ids: set[tuple[str, str]] = set()
         self._reload()
+        if submissions_limit is not None:
+            self.evaluation["submissions_limit"] = submissions_limit
+        self.evaluation_next_id = max(
+            self.evaluation_next_id, int(self.evaluation["submissions_used"])
+        )
         self.event_token = secrets.token_urlsafe(32)
         token_path = self.directory / EVENT_TOKEN_FILENAME
         with private_file(token_path) as output:
@@ -501,6 +513,10 @@ class UsageLedger:
                 # ingest drops an event ID it has seen, so a copy that a sidecar appended itself
                 # is not applied again: an older copy would put back an older best_score.
                 event_id = event.get("event_id")
+                if isinstance(event_id, str) and event_id.startswith("evaluation:"):
+                    suffix = event_id.removeprefix("evaluation:")
+                    if suffix.isdecimal():
+                        self.evaluation_next_id = max(self.evaluation_next_id, int(suffix))
                 seen = (source, str(event_id)) if event_id else None  # The key that ingest builds.
                 if seen not in self.external_event_ids:
                     if seen:
@@ -922,6 +938,107 @@ class UsageLedger:
             request_id=str(request_id) if request_id else None,
             event_id=str(event_id) if event_id else None,
         )
+
+    def evaluation_status(self) -> dict[str, Any]:
+        with self.lock:
+            used = int(self.evaluation["submissions_used"])
+            limit = self.evaluation["submissions_limit"]
+            remaining = None if limit is None else max(0, int(limit) - used)
+            return {
+                "submissions_used": used,
+                "submissions_limit": limit,
+                "submissions_remaining": remaining,
+                "best_score": self.evaluation["best_score"],
+            }
+
+    def admit_evaluation(
+        self, *, source_sha256: str, request_id: str | None = None
+    ) -> str | None:
+        """Atomically reserve one evaluation submission or record budget exhaustion."""
+        import time
+
+        with self.lock:
+            used = int(self.evaluation["submissions_used"])
+            limit = self.evaluation["submissions_limit"]
+            if limit is not None and used >= int(limit):
+                self.ingest(
+                    {
+                        "source": "evaluator",
+                        "kind": "evaluation.completed",
+                        "event_id": f"evaluation:budget:{time.time_ns()}",
+                        "request_id": request_id,
+                        "data": {
+                            "operation": "score",
+                            "status": "budget_rejected",
+                            "source_sha256": source_sha256,
+                            "submissions_used": used,
+                            "submissions_limit": limit,
+                            "best_score": self.evaluation["best_score"],
+                        },
+                    }
+                )
+                return None
+            self.evaluation["submissions_used"] = used + 1
+            self.evaluation_next_id += 1
+            event_id = f"evaluation:{self.evaluation_next_id}"
+            try:
+                self._write_summary_locked()
+            except BaseException:
+                self.evaluation["submissions_used"] = used
+                self.evaluation_next_id -= 1
+                raise
+            return event_id
+
+    def refund_evaluation(self) -> None:
+        """Refund a reserved submission when malformed input prevented grading."""
+        with self.lock:
+            self.evaluation["submissions_used"] = max(
+                0, int(self.evaluation["submissions_used"]) - 1
+            )
+            self._write_summary_locked()
+
+    def complete_evaluation(
+        self,
+        *,
+        event_id: str,
+        request_id: str | None,
+        data: dict[str, Any],
+        direction: str = "minimize",
+    ) -> dict[str, Any]:
+        """Update best_score and append an authoritative evaluation.completed event."""
+        with self.lock:
+            used = int(self.evaluation["submissions_used"])
+            limit = self.evaluation["submissions_limit"]
+            remaining = None if limit is None else max(0, int(limit) - used)
+            best = self.evaluation["best_score"]
+            score = finite_number(data.get("score"))
+            if data.get("status") in {"ok", "valid"} and score is not None:
+                if best is None or (
+                    score > best if direction == "maximize" else score < best
+                ):
+                    best = data["score"]
+            payload = {
+                **data,
+                "submissions_used": used,
+                "submissions_limit": limit,
+                "submissions_remaining": remaining,
+                "best_score": best,
+            }
+            self.ingest(
+                {
+                    "source": "evaluator",
+                    "kind": "evaluation.completed",
+                    "event_id": event_id,
+                    "request_id": request_id,
+                    "data": payload,
+                }
+            )
+            return {
+                "submissions_used": used,
+                "submissions_limit": limit,
+                "submissions_remaining": remaining,
+                "best_score": best,
+            }
 
     def close(self) -> None:
         try:

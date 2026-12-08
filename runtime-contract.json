@@ -16,6 +16,7 @@
     "model-provider-registry-v1",
     "model-credential-inputs-v1",
     "validated-access-selection-v1",
-    "google-native-protocol-v1"
+    "google-native-protocol-v1",
+    "gateway-mediated-evaluator-v1"
   ]
 }

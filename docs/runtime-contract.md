@@ -22,6 +22,7 @@ additive changes do not require an envelope version change.
 | `command-exit-status-v1` | The command adapter uses Harbor's `return_code`; unsuccessful harness exits cannot silently become success. |
 | `rejected-request-accounting-v1` | Recognized pre-generation rejection responses settle with zero tokens and release simultaneous request slots; ambiguous failures are not treated as free success. |
 | `assigned-problem-service-v1` | A pinned read-only task service and declared attachments/resources are accessible through the gateway; attachment integrity and path constraints are checked during compilation. |
+| `gateway-mediated-evaluator-v1` | The development scorer runs statelessly on `problem_internal` without the `usage` mount or event token; the gateway mediates `/evaluator/status` and `/evaluator/score`, enforcing submission and concurrency caps and committing ordered evaluation events and retained passing candidates. |
 | `optional-model-token-limit-v1` | An explicit null model-token cap disables that ceiling while preserving USD and execution limits and token accounting. |
 | `declarative-scaffolds-v2` | Trusted schema-v2 scaffolds declare candidate files, support files and checked text edits without problem-specific compiler code or executable host hooks. |
 | `model-provider-registry-v1` | `dungeness providers` reports access-route IDs from the gateway's actual registry, including trusted runtime extensions, without credentials or model calls. The command and capability names remain unchanged. |

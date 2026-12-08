@@ -95,6 +95,8 @@ def instrumentation_route(path: str) -> str:
     if path in {
         "/healthz",
         "/status",
+        "/evaluator/status",
+        "/evaluator/score",
         "/task",
         "/metrics",
         "/internal/events",
@@ -290,6 +292,14 @@ async def status(_request: Request) -> Response:
     return JSONResponse(gateway.ledger.status())
 
 
+async def evaluator_status(request: Request) -> Response:
+    return gateway.evaluator.status_response(request)
+
+
+async def evaluator_score(request: Request) -> Response:
+    return await gateway.evaluator.score_response(request)
+
+
 async def metrics(_request: Request) -> Response:
     return PlainTextResponse(
         METRICS.render(gateway.ledger), media_type="text/plain; version=0.0.4"
@@ -474,6 +484,7 @@ async def lifespan(_app: Starlette):
             await drain_background_tasks()
         finally:
             gateway.ledger.flush_summary()
+            await gateway.evaluator.aclose()
             await gateway.client.aclose()
             log_event("gateway_stopped", run_id=gateway.run_id)
             gateway.ledger.close()
@@ -484,6 +495,8 @@ app = Starlette(
     routes=[
         Route("/healthz", health, methods=["GET"]),
         Route("/status", status, methods=["GET"]),
+        Route("/evaluator/status", evaluator_status, methods=["GET"]),
+        Route("/evaluator/score", evaluator_score, methods=["POST"]),
         Route("/task", assigned_task, methods=["GET"]),
         Route("/task/files/{name}", assigned_file, methods=["GET"]),
         Route("/{problem_slug}/{release}/description", assigned_resource, methods=["GET"]),
