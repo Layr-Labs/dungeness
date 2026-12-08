@@ -319,6 +319,7 @@ class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
 
                 directory = runtime.ledger.directory
                 events = journal_events(directory)
+                self.assertEqual(events[0]["data"]["zero_cost_call_cap"], 2)
                 self.assertEqual([event["data"]["normalized_usd"] for event in events
                                   if event["kind"] == "model.accounting"], [0, 0])
                 replaced = usage.UsageLedger(runtime.run_id, directory)

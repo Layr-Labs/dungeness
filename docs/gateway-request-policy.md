@@ -287,6 +287,15 @@ Model/tool/network restrictions, request-size and duration bounds remain enforce
 Signed/encrypted history is preserved. Typed System One calls do not acquire
 unsupported output-token fields or exclusive dollar holds.
 
+The first event in a fresh run is `gateway.admission`. It records the rule and
+effective limits. A restart adds another event only if those settings change.
+The `admission` block in `summary.json` records the latest settings and observed
+overrun. Published headroom covers four calls at the dearest allowed list price
+for a call with one million input tokens and 128,000 output tokens. Headroom is
+an allowance for calls within those sizes. Larger calls or provider bills can
+exceed it. An unset dollar cap or an unpriced allowlist uses `null` for the
+amounts that cannot be computed.
+
 The gateway ignores older spec settings for parallel calls, bounded mode, the
 output ceiling and per-request dollar reservations. Older specs can still
 include those fields. Upgrade the runtime to apply this rule.

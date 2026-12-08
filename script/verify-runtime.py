@@ -761,6 +761,10 @@ def seed(root, name):
         replace(root, "services/gateway/gateway_usage.py",
                 "            return self.usd_limit - self.usd_spent",
                 "            return self.usd_limit - max(self.usd_spent, self.budget_usd_spent)")
+    elif name == "missing-admission-summary":
+        replace(root, "services/gateway/gateway_usage.py",
+                "        if self.admission is not None:",
+                "        if False:")
     else:
         raise ValueError(name)
 
@@ -779,6 +783,7 @@ FAULTS = {
     "unguarded-finalization": "AssertionError: VERIFY: interrupted finalization left the run without a terminal status",
     "request-count-stops-funded-run": "AssertionError: VERIFY: a request count stopped a run with money left",
     "provider-bill-stops-funded-run": "AssertionError: VERIFY: a provider bill stopped a run with list-price money left",
+    "missing-admission-summary": "AssertionError: VERIFY: run summary missed the admission record",
 }
 
 

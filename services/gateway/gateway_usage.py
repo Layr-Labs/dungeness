@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import copy
 from datetime import datetime, timezone
 from gateway_errors import recovery
 import fcntl
@@ -325,6 +326,7 @@ class BudgetExceeded(RuntimeError):
         self.details = {**recovery(code, retryable=details.pop("retryable", False)), **details}
 
 
+ADMISSION_RULE = "actual-spend-admission-v2"
 SIMULTANEOUS_MODEL_CALLS = 4
 WAITING_MODEL_CALLS = 16
 ZERO_COST_MODEL_CALLS = 1000
@@ -365,6 +367,7 @@ class UsageLedger:
         self.billed_usd_spent = 0.0
         self.billed_usd_known = True
         self.event_sequence = 0
+        self.admission: dict[str, Any] | None = None
         self.evaluation = {
             "submissions_used": 0,
             "submissions_limit": None,
@@ -512,6 +515,9 @@ class UsageLedger:
                     if seen:
                         self.external_event_ids.add(seen)
                     self._apply_event_state_locked(source, kind, data)
+                if (source, kind) == ("gateway", "gateway.admission"):
+                    refuse_non_finite(data, label)
+                    self.admission = data
                 if (source, kind) != ("gateway", "model.accounting"):
                     continue
                 method = data.get("accounting_method")
@@ -571,9 +577,23 @@ class UsageLedger:
                                        else "pending" if self.model_inflight else "settled"),
         }
 
+    def record_admission(self, data: dict[str, Any]) -> None:
+        with self.lock:
+            data = copy.deepcopy(data)
+            refuse_non_finite(data, "gateway.admission")
+            if self.admission == data:
+                return
+            self.emit(source="gateway", kind="gateway.admission", data=data)
+            self.admission = data
+            self._write_summary_locked()
+
     def _write_summary_locked(self) -> None:
         # Replace the summary atomically so observers never see partial JSON.
         temporary = self.directory / ".summary.json.tmp"
+        admission = {}
+        if self.admission is not None:
+            overrun = round(max(0.0, self.usd_spent - self.usd_limit), 6) if math.isfinite(self.usd_limit) else None
+            admission["admission"] = {**self.admission, "overrun_usd": overrun}
         with private_file(temporary) as output:
             output.write(json.dumps(
                 {
@@ -591,6 +611,7 @@ class UsageLedger:
                         request_id: {"usd": usd, "tokens": self.model_token_inflight[request_id]}
                         for request_id, usd in self.model_inflight.items()
                     },
+                    **admission,
                 },
                 indent=2,
                 allow_nan=False,

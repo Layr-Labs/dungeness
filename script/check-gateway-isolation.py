@@ -223,10 +223,17 @@ assert body.count('[REDACTED]')==1,body
 assert json.loads(body)['answers']['q']['noul']==0.99
 from pathlib import Path
 summary=Path('/var/lib/testbed/usage/summary.json')
-usage=json.loads(summary.read_text())['usage']
+saved=json.loads(summary.read_text())
+usage=saved['usage']
 assert usage['model_accounting_state']=='settled' and usage['model_requests']==9
 assert usage['normalized_usd']>0
 events=[json.loads(line) for line in Path('/var/lib/testbed/usage/events.jsonl').read_text().splitlines()]
+admission_events=[event for event in events if event['kind']=='gateway.admission']
+assert len(admission_events)==1 and admission_events[0]['sequence']==1, 'VERIFY: run summary missed the admission record'
+admission=saved.get('admission')
+assert (admission and admission['rule']=='actual-spend-admission-v2'
+        and admission['simultaneous_calls']==4 and admission['request_cap'] is None
+        and admission['headroom_usd']>0 and admission['overrun_usd']==0), 'VERIFY: run summary missed the admission record'
 openrouter=[event['data'] for event in events if event['kind']=='model.accounting'
             and event['data']['provider']=='openrouter']
 assert len(openrouter)==1 and openrouter[0]['billed_usd']==2.0 and openrouter[0]['normalized_usd']<0.01

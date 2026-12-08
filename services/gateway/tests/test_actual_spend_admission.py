@@ -107,9 +107,14 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(reply.headers['x-should-retry'], 'false')
                 self.assertFalse(reply.json()['diagnostic']['upstream_request_sent'])
             self.assertFalse(runtime.ledger.model_inflight)
+            summary = runtime.ledger.directory / 'summary.json'
+            admission = json.loads(summary.read_text())['admission']
+            self.assertEqual(admission['spend_cap_usd'], .25)
+            self.assertEqual(admission['overrun_usd'], .15)
             replaced = UsageLedger(runtime.run_id, runtime.ledger.directory)
             self.assertAlmostEqual(replaced.usd_spent, .4)
             self.assertAlmostEqual(replaced.budget_usd_spent, .4)
+            self.assertEqual(json.loads(summary.read_text())['admission'], admission)
             with self.assertRaises(BudgetExceeded) as stop:
                 replaced.admit_model('after-restart')
             self.assertEqual(stop.exception.code, 'model_budget_exhausted')
