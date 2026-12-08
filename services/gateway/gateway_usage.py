@@ -776,7 +776,7 @@ class UsageLedger:
     def available_model_usd(self):
         """Remaining accounted allowance; in-flight calls have unknown cost."""
         with self.lock:
-            return self.usd_limit - self.usd_spent
+            return self.usd_limit - max(self.usd_spent, self.budget_usd_spent)
 
     def check_model_budget(self):
         """Check accounted usage, including while a request waits for capacity."""

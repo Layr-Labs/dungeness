@@ -250,8 +250,8 @@ code runs locally and in hosted evaluations. Charges come from response
 shared-key balance deltas are never used for attribution. Lookup credentials stay
 inside the gateway, and the generation endpoint is not exposed to the harness.
 
-When the bill lookup fails, `billed_usd` stays unknown. A call with a complete usage
-receipt still settles at list price and counts toward the gateway's cutoff.
+When the bill lookup fails, `billed_usd` stays unknown. If the response includes
+usage, the gateway counts the call at list price and can keep taking requests.
 Other provider routes keep their existing accounting. Cost records are not proof
 that a solver-authored local trace is genuine.
 
@@ -260,15 +260,14 @@ that a solver-authored local trace is genuine.
 Each run shares one spending ledger and **four active model calls** across all
 agents, providers and models.
 
-The gateway uses settled spend at normalized list prices. Once it reaches the
-dollar cap, new and waiting calls stop. Running calls finish and settle in full.
-**The budget is an admission cutoff, not a guaranteed maximum provider bill:**
-multiple in-flight calls can produce an overrun. An explicit token cap retains
-conservative token admission (including in-flight token holds); it does not
-reserve dollars. Temporary token pressure queues, while
-a request larger than the remaining token allowance is correctable. Without a
-token cap, there are no token holds. Missing usage blocks new calls. Spending
-and pending call IDs survive gateway restarts.
+The gateway tracks two spending totals. One uses list prices for every call.
+The other uses known OpenRouter bills and list prices for all other calls.
+When either total reaches the dollar cap, new and waiting calls stop. Running
+calls finish, and their final charges can take spending over the cap. An explicit
+token cap sets aside tokens for active calls. Requests can wait for those tokens
+to become available. If a request exceeds the remaining token allowance, the
+agent can make it smaller and retry. The dollar cap uses settled spending.
+Missing usage blocks new calls. Spending and pending calls survive restarts.
 
 A request count applies only when the run has no dollar cap. On a funded run,
 the gateway stops starting calls after 1,000 calls settle at zero list-price

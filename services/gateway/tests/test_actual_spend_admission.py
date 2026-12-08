@@ -63,7 +63,7 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(maximum, 4)
             self.assertAlmostEqual(runtime.ledger.usd_spent, 10.923481)
             self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .897302)
-            self.assertEqual(runtime.ledger.budget_usd_spent, runtime.ledger.usd_spent)
+            self.assertAlmostEqual(runtime.ledger.budget_usd_spent, 10.034591 + .897302)
             self.assertEqual(runtime.ledger.counts['model_requests'], 10)
             self.assertFalse(runtime.ledger.model_inflight)
             self.assertFalse(runtime.model_waiters)
@@ -82,7 +82,7 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 entered.append(request)
                 await release.wait()
                 return httpx.Response(200, json={'id': 'gen-synthetic', 'output': [],
-                    'usage': {'input_tokens': 20000, 'cost': .1}})
+                    'usage': {'input_tokens': 200, 'cost': .1}})
 
             await self.mock(runtime, upstream)
             body = request_body('openrouter', 'responses')
@@ -96,7 +96,7 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(*jobs, return_exceptions=True)
             self.assertEqual(len(entered), 4)
             self.assertEqual([reply.status_code for reply in replies[:4]], [200] * 4)
-            self.assertAlmostEqual(runtime.ledger.usd_spent, .4)
+            self.assertAlmostEqual(runtime.ledger.usd_spent, .004)
             self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .4)
             self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .4)
             for reply in replies[4:]:
@@ -108,7 +108,7 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(reply.json()['diagnostic']['upstream_request_sent'])
             self.assertFalse(runtime.ledger.model_inflight)
             replaced = UsageLedger(runtime.run_id, runtime.ledger.directory)
-            self.assertAlmostEqual(replaced.usd_spent, .4)
+            self.assertAlmostEqual(replaced.usd_spent, .004)
             self.assertAlmostEqual(replaced.budget_usd_spent, .4)
             with self.assertRaises(BudgetExceeded) as stop:
                 replaced.admit_model('after-restart')

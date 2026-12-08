@@ -82,12 +82,14 @@ class RequestDeadlineTests(unittest.IsolatedAsyncioTestCase):
                 if b'response.completed' in chunk:
                     self.assertFalse(runtime.ledger.model_inflight)
                     self.assertAlmostEqual(runtime.ledger.billed_usd_spent,.1)
+                    self.assertAlmostEqual(runtime.ledger.budget_usd_spent,.1)
                 output+=chunk
             await asyncio.gather(*list(BACKGROUND_TASKS))
             self.assertIn(COMPLETE,output)
             self.assertEqual(runtime.ledger.counts['model_requests'],1)
             self.assertFalse(runtime.ledger.model_accounting_incomplete)
             self.assertAlmostEqual(runtime.ledger.billed_usd_spent,.1)
+            self.assertAlmostEqual(runtime.ledger.budget_usd_spent,.1)
 
     async def test_headers_and_nonstreaming_share_one_deadline(self):
         from gateway_runtime import RequestDeadlineExceeded
@@ -130,6 +132,7 @@ class RequestDeadlineTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(runtime.ledger.model_accounting_incomplete)
             self.assertFalse(runtime.ledger.billed_usd_known)
             self.assertGreater(runtime.ledger.usd_spent, 0)
+            self.assertEqual(runtime.ledger.budget_usd_spent, runtime.ledger.usd_spent)
             self.assertEqual(runtime.ledger.counts['model_tokens'],3)
             self.assertFalse(runtime.ledger.model_inflight)
 

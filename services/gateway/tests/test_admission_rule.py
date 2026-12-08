@@ -21,22 +21,27 @@ def journal_events(directory):
 
 
 class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
-    def test_restart_uses_normalized_spend_when_the_old_budget_used_the_provider_bill(self):
+    def test_restart_keeps_a_provider_bill_from_an_older_ledger(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"MAX_MODEL_USD": "1"}):
             path = Path(directory)
             ledger = usage.UsageLedger("legacy-budget", path)
             ledger.admit_model("first")
             ledger.add_model_usage(billed_tokens=3, normalized_usd=.001, billed_usd=1.01, budget_usd=1.01)
+            ledger.emit(source="gateway", kind="model.accounting", data={
+                "billed_tokens": 3, "normalized_usd": .001, "billed_usd": 1.01,
+                "budget_usd": 1.01, "accounting_method": "gateway",
+            })
             ledger.finish_model("first", accounted=True)
             replaced = usage.UsageLedger("legacy-budget", path)
             self.assertEqual(replaced.budget_usd_spent, 1.01)
-            self.assertEqual(replaced.available_model_usd(), .999)
-            self.assertEqual(replaced.status()["remaining"]["budget_usd"], .999)
-            replaced.admit_model("second")
-            replaced.finish_model("second", accounted=True)
+            self.assertAlmostEqual(replaced.available_model_usd(), -.01)
+            self.assertEqual(replaced.status()["remaining"]["budget_usd"], 0.0)
+            with self.assertRaises(usage.BudgetExceeded) as stop:
+                replaced.admit_model("second")
+            self.assertEqual(stop.exception.code, "model_budget_exhausted")
 
     async def test_a_missing_provider_bill_is_recorded_and_the_run_continues(self):
-        async with harness() as (client, runtime, calls):
+        async with harness(max_usd="1") as (client, runtime, calls):
             url = route("openrouter", "responses")
             body = request_body("openrouter", "responses")
             with patch("gateway_runtime.openrouter_charge", return_value=("gen-fixture", None, "unavailable")):
@@ -53,7 +58,9 @@ class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
                        if event["kind"] == "model.accounting"]
             self.assertEqual([(entry["billed_usd"], entry["billing_source"], entry["upstream_request_id"])
                               for entry in entries], [(None, "unavailable", "gen-fixture")] * 2)
+            self.assertTrue(all(entry["budget_usd"] == entry["normalized_usd"] > 0 for entry in entries))
             replaced = usage.UsageLedger(runtime.run_id, runtime.ledger.directory)
+            self.assertEqual(replaced.status()["usage"], runtime.ledger.status()["usage"])
             replaced.admit_model("after-restart")
             replaced.finish_model("after-restart", accounted=True)
 

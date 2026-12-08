@@ -85,6 +85,7 @@ class ModelQueueHTTPTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(entered, ['active', 'live'])
                     self.assertEqual(runtime.ledger.counts['model_requests'], 2)
                     self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .2)
+                    self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .2)
                 finally:
                     release.set()
                     if writer is not None:
@@ -127,6 +128,7 @@ class ModelQueueHTTPTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(runtime.ledger.model_accounting_incomplete)
                     self.assertEqual(runtime.ledger.counts['model_tokens'], 3)
                     self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .1)
+                    self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .1)
                 finally:
                     release.set()
                     writer.close()

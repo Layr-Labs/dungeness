@@ -59,7 +59,7 @@ def main():
     docker = (['sudo', '-n'] if args.sudo else []) + ['docker']
     tag = 'gateway-isolation-' + uuid.uuid4().hex[:12]
     image = args.image or tag
-    names = [tag + '-mock', tag + '-gateway', tag + '-uid-probe']
+    names = [tag + '-mock', tag + '-gateway', tag + '-bill-gateway', tag + '-uid-probe']
 
     def run(*cmd, timeout=90, **kwargs):
         return subprocess.run([*docker, *cmd], check=True, text=True, timeout=timeout, **kwargs)
@@ -71,6 +71,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix='gateway-isolation-') as tmp:
         root = Path(tmp)
         usage = root / 'usage'; usage.mkdir()
+        usage2 = root / 'usage2'
+        usage2.mkdir()
         auth = root / 'auth.json'
         auth.write_text(json.dumps({'tokens': {'access_token': SECRET,
             'account_id': ACCOUNT, 'id_token': ID_TOKEN}})); auth.chmod(0o600)
@@ -122,7 +124,9 @@ class Handler(BaseHTTPRequestHandler):
           'usage':{'input_tokens':120,'output_tokens':12},'diagnostic':echo}
   elif access == SECRETS['OPENROUTER_API_KEY']:
    reply={'id':'gen-fixture','choices':[{'message':{'role':'assistant','content':echo}}],
-          'usage':{'prompt_tokens':100,'completion_tokens':10,'cost':2.0}}
+          'usage':{'prompt_tokens':100,'completion_tokens':10}}
+   if 'provider' in request:
+    reply['usage']['cost']=2.0
   elif 'generateContent' in self.path:
    if access == SECRETS['VERTEX_ACCESS_TOKEN']:
     assert '/projects/sample-project/locations/global/publishers/google/' in self.path
@@ -156,7 +160,7 @@ ThreadingHTTPServer(('0.0.0.0',8081),Handler).serve_forever()
             run('run', '--pull=never', '-d', '--name', names[0], '--network', tag, '--network-alias', 'mock', '--network-alias', 'problem',
                 *hardening, '--mount', f'type=bind,src={mock},dst=/mock.py,readonly',
                 image, 'python', '/mock.py', stdout=subprocess.DEVNULL)
-            env = {'TESTBED_RUN_ID': 'synthetic-isolation', 'TESTBED_USAGE_DIR':'/var/lib/testbed/usage',
+            env = {'TESTBED_USAGE_DIR':'/var/lib/testbed/usage',
                    'MAX_SEARCHES':'0','MAX_FETCHES':'0','MAX_MODEL_REQUESTS':'1',
                    'MAX_MODEL_TOKENS':'','MAX_MODEL_USD':'1',
                    'DUNGENESS_MAX_PARALLEL_REQUESTS':'1',
@@ -167,14 +171,27 @@ ThreadingHTTPServer(('0.0.0.0',8081),Handler).serve_forever()
                    'DUNGENESS_OPENROUTER_INFERENCE_ONLY':'1',
                    'DUNGENESS_CREDENTIALS_FILE':'/run/dungeness/credentials.json',
                    'DUNGENESS_CHATGPT_AUTH_FILE':'/run/dungeness/auth.json'}
-            command = ['run','--pull=never','-d','--name',names[1],'--network',tag,*hardening,
-                       '--user',args.bind_owner,
-                       '--mount',f'type=bind,src={usage},dst=/var/lib/testbed/usage',
-                       '--mount',f'type=bind,src={auth},dst=/run/dungeness/auth.json,readonly',
-                       '--mount',f'type=bind,src={gateway_fixture},dst=/app/gateway_fixture.py,readonly',
-                       '--mount',f'type=bind,src={credentials},dst=/run/dungeness/credentials.json,readonly']
-            for key,value in env.items(): command += ['-e',key+'='+value]
-            run(*command,image,'python','/app/gateway_fixture.py',stdout=subprocess.DEVNULL)
+            def start_gateway(name, usage_dir, run_id):
+                command = ['run','--pull=never','-d','--name',name,'--network',tag,*hardening,
+                           '--user',args.bind_owner,
+                           '--mount',f'type=bind,src={usage_dir},dst=/var/lib/testbed/usage',
+                           '--mount',f'type=bind,src={auth},dst=/run/dungeness/auth.json,readonly',
+                           '--mount',f'type=bind,src={gateway_fixture},dst=/app/gateway_fixture.py,readonly',
+                           '--mount',f'type=bind,src={credentials},dst=/run/dungeness/credentials.json,readonly']
+                for key, value in {**env, 'TESTBED_RUN_ID': run_id}.items():
+                    command += ['-e', key+'='+value]
+                run(*command,image,'python','/app/gateway_fixture.py',stdout=subprocess.DEVNULL)
+                for _ in range(60):
+                    probe = subprocess.run([*docker,'exec',name,'python','-c',
+                        "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz')"],
+                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+                    if probe.returncode == 0:
+                        return
+                    time.sleep(1)
+                subprocess.run([*docker, 'logs', name], timeout=15, check=False)
+                raise RuntimeError('Gateway failed to become healthy')
+
+            start_gateway(names[1], usage, 'synthetic-isolation')
             inspection=json.loads(run('inspect',names[1],capture_output=True).stdout)[0]
             config_env=json.dumps(inspection['Config']['Env'])
             for value in (SECRET,ID_TOKEN,ACCOUNT,*SECRETS.values()): assert value not in config_env
@@ -210,15 +227,18 @@ for route in ('google','google-vertex'):
  try: body=urllib.request.urlopen(r).read().decode()
  except urllib.error.HTTPError as error:
   body=error.read().decode()
-  assert 'model_budget_exhausted' not in body, 'VERIFY: a provider bill stopped a run with list-price money left'
+  assert 'model_accounting_incomplete' not in body, 'VERIFY: a missing provider bill lookup stopped a funded run'
   raise AssertionError(route+': '+body) from error
  assert body.count('[REDACTED]')==1,body
 request=urllib.request.Request('http://localhost:8080/model/typesafe/v1/systemone',
  data=json.dumps({'model':'jev-1.14.0','state':'Candidate: 42',
                   'questions':{'q':{'type':'noul','instructions':'Is the answer forty-two?'}}}).encode(),
  headers={'Content-Type':'application/json','Authorization':'Bearer testbed'})
-with urllib.request.urlopen(request) as response:
- body=response.read().decode()
+try: body=urllib.request.urlopen(request).read().decode()
+except urllib.error.HTTPError as error:
+ body=error.read().decode()
+ assert 'model_accounting_incomplete' not in body, 'VERIFY: a missing provider bill lookup stopped a funded run'
+ raise AssertionError('typesafe: '+body) from error
 assert body.count('[REDACTED]')==1,body
 assert json.loads(body)['answers']['q']['noul']==0.99
 from pathlib import Path
@@ -229,7 +249,8 @@ assert usage['normalized_usd']>0
 events=[json.loads(line) for line in Path('/var/lib/testbed/usage/events.jsonl').read_text().splitlines()]
 openrouter=[event['data'] for event in events if event['kind']=='model.accounting'
             and event['data']['provider']=='openrouter']
-assert len(openrouter)==1 and openrouter[0]['billed_usd']==2.0 and openrouter[0]['normalized_usd']<0.01
+assert len(openrouter)==1 and openrouter[0]['billed_usd'] is None
+assert openrouter[0]['budget_usd']==openrouter[0]['normalized_usd']>0
 jev=[event['data'] for event in events if event['kind']=='model.accounting'
      and event['data']['provider']=='typesafe']
 assert len(jev)==1 and abs(jev[0]['normalized_usd']-0.00000504)<1e-12
@@ -258,16 +279,27 @@ else: raise AssertionError('VERIFY: replay after ambiguous dispatch reached infe
 assert json.loads(summary.read_text())['usage']['model_requests']==10
 print('Inference, accounting and a resource download that spills to temporary disk work; credentials redacted.')
 '''
-            for attempt in range(60):
-                probe = subprocess.run([*docker,'exec',names[1],'python','-c',
-                    "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz')"],
-                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
-                if probe.returncode == 0: break
-                time.sleep(1)
-            else:
-                subprocess.run([*docker, 'logs', names[1]], timeout=15, check=False)
-                raise RuntimeError('Gateway failed to become healthy')
             run('exec',names[1],'python','-c',request_code)
+            start_gateway(names[2], usage2, 'synthetic-openrouter-bill')
+            run('exec',names[2],'python','-c','''from pathlib import Path
+import json, urllib.request, urllib.error
+payload={'model':'openai/gpt-5.6-sol','messages':[{'role':'user','content':'fixture'}],
+         'provider':{'only':['priciest'],'allow_fallbacks':False}}
+request=urllib.request.Request('http://localhost:8080/model/openrouter/v1/chat/completions',
+ data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'})
+with urllib.request.urlopen(request) as response:
+ assert response.status==200
+ response.read()
+try:
+ with urllib.request.urlopen(request): pass
+except urllib.error.HTTPError as error:
+ assert error.code==429 and json.loads(error.read())['code']=='model_budget_exhausted'
+else: raise AssertionError('VERIFY: a known provider bill above budget did not stop the run')
+events=[json.loads(line) for line in Path('/var/lib/testbed/usage/events.jsonl').read_text().splitlines()]
+accounting=[event['data'] for event in events if event['kind']=='model.accounting']
+assert len(accounting)==1 and accounting[0]['billed_usd']==accounting[0]['budget_usd']==2.0
+print('An OpenRouter bill over budget stops the next call.')
+''')
             run('exec',names[1],'python','-c','''from pathlib import Path
 import errno
 try: Path('/app/should-not-write').write_text('no')
@@ -289,7 +321,7 @@ print('Root and credential mount read-only; temporary writes work; no capabiliti
             # Even an accidental read-only mount does not make accounting
             # readable by a different, unprivileged candidate UID.
             denied_uid = 10002 if args.bind_owner.split(':')[0] == '10001' else 10001
-            run('run', '--pull=never', '--rm', '--name', names[2], '--network', 'none',
+            run('run', '--pull=never', '--rm', '--name', names[3], '--network', 'none',
                 '--user', f'{denied_uid}:{denied_uid}',
                 *hardening, '--mount', f'type=bind,src={usage},dst=/usage,readonly',
                 '--mount', f'type=bind,src={credentials},dst=/credentials.json,readonly',
