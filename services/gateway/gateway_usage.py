@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections import defaultdict
-import copy
 from datetime import datetime, timezone
 from gateway_errors import recovery
 import fcntl
@@ -293,7 +292,7 @@ def refuse_non_finite(document: Any, label: str) -> None:
         value = pending.pop()
         if isinstance(value, float) and not math.isfinite(value):
             raise ValueError(f"{label} has a number that is not finite.")
-        if isinstance(value, (dict, list, tuple)):
+        if isinstance(value, (dict, list)):
             pending.extend(value.values() if isinstance(value, dict) else value)
 
 
@@ -340,7 +339,8 @@ class UsageLedger:
     The summary's usage fields are rounded for readers; exact_usd keeps the balance.
     """
 
-    def __init__(self, run_id: str, directory: Path, *, admission_pricing: dict[str, Any] | None = None):
+    def __init__(self, run_id: str, directory: Path, *,
+                 admission_pricing: tuple[int, int, float | None, float | None] | None = None):
         self.run_id = run_id
         self.directory = directory
         self.lock = threading.RLock()
@@ -376,11 +376,16 @@ class UsageLedger:
         self.external_event_ids: set[tuple[str, str]] = set()
         admission_record = None
         if admission_pricing is not None:
+            largest_input, largest_output, dearest_call_usd, headroom_usd = admission_pricing
             spend_cap = self.usd_limit if math.isfinite(self.usd_limit) else None
-            admission_record = {**copy.deepcopy(admission_pricing), "rule": ADMISSION_RULE, "spend_cap_usd": spend_cap,
-                                "token_cap": self.limits["model_tokens"], "request_cap": self.limits["model_requests"],
-                                "zero_cost_call_cap": ZERO_COST_MODEL_CALLS if spend_cap is not None else None,
-                                "simultaneous_calls": SIMULTANEOUS_MODEL_CALLS, "waiting_calls": WAITING_MODEL_CALLS}
+            admission_record = {
+                "rule": ADMISSION_RULE, "spend_cap_usd": spend_cap,
+                "token_cap": self.limits["model_tokens"], "request_cap": self.limits["model_requests"],
+                "zero_cost_call_cap": ZERO_COST_MODEL_CALLS if spend_cap is not None else None,
+                "simultaneous_calls": SIMULTANEOUS_MODEL_CALLS, "waiting_calls": WAITING_MODEL_CALLS,
+                "largest_call_tokens": {"input": largest_input, "output": largest_output},
+                "dearest_call_usd": dearest_call_usd, "headroom_usd": headroom_usd,
+            }
             refuse_non_finite(admission_record, "gateway.admission")
         private_directory(self.directory)
         self._reload()
@@ -529,6 +534,8 @@ class UsageLedger:
                     self._apply_event_state_locked(source, kind, data)
                 if (source, kind) == ("gateway", "gateway.admission"):
                     refuse_non_finite(data, label)
+                    if data.get("spend_cap_usd") is not None:
+                        saved_usd(data["spend_cap_usd"], f"spend_cap_usd on {label}")
                     self.admission = data
                 if (source, kind) != ("gateway", "model.accounting"):
                     continue
@@ -589,23 +596,13 @@ class UsageLedger:
                                        else "pending" if self.model_inflight else "settled"),
         }
 
-    def record_admission(self, data: dict[str, Any]) -> None:
-        with self.lock:
-            data = copy.deepcopy(data)
-            refuse_non_finite(data, "gateway.admission")
-            if self.admission == data:
-                return
-            self.emit(source="gateway", kind="gateway.admission", data=data)
-            self.admission = data
-            self._write_summary_locked()
-
     def _write_summary_locked(self) -> None:
         # Replace the summary atomically so observers never see partial JSON.
         temporary = self.directory / ".summary.json.tmp"
         admission = {}
         if self.admission is not None:
-            cap = self.admission.get("spend_cap_usd")
-            overrun = round(max(0.0, self.usd_spent - cap), 6) if type(cap) in (int, float) else None
+            cap = finite_number(self.admission.get("spend_cap_usd"))
+            overrun = round(max(0.0, self.usd_spent - cap), 6) if cap is not None else None
             admission["admission"] = {**self.admission, "overrun_usd": overrun}
         with private_file(temporary) as output:
             output.write(json.dumps(

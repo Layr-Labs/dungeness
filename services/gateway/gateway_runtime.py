@@ -216,11 +216,8 @@ class Gateway:
         self.ledger = UsageLedger(
             self.run_id,
             Path(os.environ.get("TESTBED_USAGE_DIR", "/var/lib/testbed/usage")),
-            admission_pricing={
-                "largest_call_tokens": {"input": gateway_pricing.LARGEST_CALL_INPUT_TOKENS,
-                                        "output": gateway_pricing.LARGEST_CALL_OUTPUT_TOKENS},
-                "dearest_call_usd": dearest, "headroom_usd": headroom,
-            },
+            admission_pricing=(gateway_pricing.LARGEST_CALL_INPUT_TOKENS, gateway_pricing.LARGEST_CALL_OUTPUT_TOKENS,
+                               dearest, headroom),
         )
         set_active_ledger(self.ledger)
         if selection:

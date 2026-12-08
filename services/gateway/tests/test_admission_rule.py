@@ -275,39 +275,44 @@ class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ledger.usd_spent, 0)
             self.assertEqual(ledger.zero_cost_model_requests, 1)
 
-    def test_restart_refuses_non_finite_amounts_in_the_admission_event(self):
+    def test_restart_refuses_invalid_amounts_in_the_admission_event(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
-            ledger = usage.UsageLedger("damaged-admission", path)
-            ledger.record_admission({"spend_cap_usd": 1.0, "headroom_usd": 4.0})
+            ledger = usage.UsageLedger(
+                "damaged-admission", path, admission_pricing=(1_000_000, 128_000, 1., 4.))
             journal = path / "events.jsonl"
             damaged = json.loads(journal.read_text())
-            damaged["data"]["headroom_usd"] = float("inf")
-            journal.write_text(json.dumps(damaged) + "\n")
-            with self.assertRaisesRegex(ValueError, "events.jsonl line 1"):
-                usage.UsageLedger(ledger.run_id, path)
+            for field, value in (("headroom_usd", float("inf")), ("spend_cap_usd", 10**400)):
+                with self.subTest(field=field):
+                    event = {**damaged, "data": {**damaged["data"], field: value}}
+                    journal.write_text(json.dumps(event) + "\n")
+                    with self.assertRaisesRegex(ValueError, r"events\.jsonl line 1"):
+                        usage.UsageLedger(ledger.run_id, path)
 
-    def test_non_finite_admission_is_refused_before_writing_and_valid_data_is_copied(self):
+    def test_non_finite_admission_pricing_is_refused_before_creating_usage_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "usage"
+            for dearest, headroom in ((float("nan"), 4.), (1., float("inf"))):
+                with self.subTest(dearest=dearest, headroom=headroom):
+                    with self.assertRaisesRegex(ValueError, "gateway.admission"):
+                        usage.UsageLedger(
+                            "invalid-pricing", path, admission_pricing=(1_000_000, 128_000, dearest, headroom))
+                    self.assertFalse(path.exists())
+
+    def test_restart_recreates_admission_event_after_summary_write(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
-            ledger = usage.UsageLedger("admission-values", path)
-            with self.assertRaisesRegex(ValueError, "gateway.admission"):
-                ledger.record_admission({"largest_call_tokens": {"input": float("nan")}})
-            with self.assertRaisesRegex(ValueError, "gateway.admission"):
-                ledger.record_admission({"largest_call_tokens": (float("nan"),)})
-            self.assertIsNone(ledger.admission)
-            self.assertFalse((path / "events.jsonl").exists())
-            unused = path / "unused"
-            with self.assertRaisesRegex(ValueError, "gateway.admission"):
-                usage.UsageLedger(ledger.run_id, unused, admission_pricing={"headroom_usd": (float("nan"),)})
-            self.assertFalse(unused.exists())
-            record = {"largest_call_tokens": {"input": 1_000_000}}
-            ledger.record_admission(record)
-            record["largest_call_tokens"]["input"] = 1
-            ledger.flush_summary()
-            summary = json.loads((path / "summary.json").read_text())
-            self.assertEqual(summary["admission"]["largest_call_tokens"]["input"], 1_000_000)
-            self.assertEqual(journal_events(path)[0]["sequence"], 1)
+            admission_pricing = (1_000_000, 128_000, 1., 4.)
+            usage.UsageLedger("admission-interrupted", path, admission_pricing=admission_pricing)
+            events = journal_events(path)
+            (path / "events.jsonl").unlink()
+
+            usage.UsageLedger("admission-interrupted", path, admission_pricing=admission_pricing)
+
+            restored = journal_events(path)
+            self.assertEqual([(event["sequence"], event["kind"]) for event in restored],
+                             [(1, "gateway.admission")])
+            self.assertEqual(restored[0]["data"], events[0]["data"])
 
     def test_invalid_dollar_caps_are_refused_before_writing_usage(self):
         with tempfile.TemporaryDirectory() as directory:
