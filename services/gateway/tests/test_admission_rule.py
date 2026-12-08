@@ -21,6 +21,42 @@ def journal_events(directory):
 
 
 class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
+    def test_restart_uses_normalized_spend_when_the_old_budget_used_the_provider_bill(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"MAX_MODEL_USD": "1"}):
+            path = Path(directory)
+            ledger = usage.UsageLedger("legacy-budget", path)
+            ledger.admit_model("first")
+            ledger.add_model_usage(billed_tokens=3, normalized_usd=.001, billed_usd=1.01, budget_usd=1.01)
+            ledger.finish_model("first", accounted=True)
+            replaced = usage.UsageLedger("legacy-budget", path)
+            self.assertEqual(replaced.budget_usd_spent, 1.01)
+            self.assertEqual(replaced.available_model_usd(), .999)
+            self.assertEqual(replaced.status()["remaining"]["budget_usd"], .999)
+            replaced.admit_model("second")
+            replaced.finish_model("second", accounted=True)
+
+    async def test_a_missing_provider_bill_is_recorded_and_the_run_continues(self):
+        async with harness() as (client, runtime, calls):
+            url = route("openrouter", "responses")
+            body = request_body("openrouter", "responses")
+            with patch("gateway_runtime.openrouter_charge", return_value=("gen-fixture", None, "unavailable")):
+                first = await client.post(url, json=body)
+                self.assertEqual(first.status_code, 200, first.text)
+                second = await client.post(url, json=body)
+                self.assertEqual(second.status_code, 200, second.text)
+            self.assertEqual(len(calls), 2)
+            self.assertFalse(runtime.ledger.model_accounting_incomplete)
+            self.assertIsNone(runtime.ledger.status()["usage"]["billed_usd"])
+            self.assertGreater(runtime.ledger.usd_spent, 0)
+            self.assertEqual(runtime.ledger.budget_usd_spent, runtime.ledger.usd_spent)
+            entries = [event["data"] for event in journal_events(runtime.ledger.directory)
+                       if event["kind"] == "model.accounting"]
+            self.assertEqual([(entry["billed_usd"], entry["billing_source"], entry["upstream_request_id"])
+                              for entry in entries], [(None, "unavailable", "gen-fixture")] * 2)
+            replaced = usage.UsageLedger(runtime.run_id, runtime.ledger.directory)
+            replaced.admit_model("after-restart")
+            replaced.finish_model("after-restart", accounted=True)
+
     def test_invalid_model_allowlist_is_refused_before_writing_usage(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
             "TESTBED_USAGE_DIR": directory,

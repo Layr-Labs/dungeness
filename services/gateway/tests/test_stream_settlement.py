@@ -130,6 +130,20 @@ class SettlementTests(unittest.IsolatedAsyncioTestCase):
                         pass
                     await asyncio.gather(*list(BACKGROUND_TASKS))
 
+    async def test_missing_provider_bill_does_not_block_the_next_stream_turn(self):
+        async with harness() as (client, runtime, _):
+            with patch('gateway_runtime.openrouter_charge', return_value=('gen-fixture', None, 'unavailable')):
+                terminal = b'data: {"type":"response.completed","response":{"usage":{"input_tokens":2,"output_tokens":1}}}\n\n'
+                response = await self.response(runtime, [terminal])
+                self.assertEqual(await anext(response.body_iterator), terminal)
+                reply = await client.post(route('openrouter', 'responses'), json=request_body('openrouter', 'responses'))
+                self.assertEqual(reply.status_code, 200, reply.text)
+                self.assertFalse(runtime.ledger.model_accounting_incomplete)
+                self.assertIsNone(runtime.ledger.status()['usage']['billed_usd'])
+                async for _ in response.body_iterator:
+                    pass
+                await asyncio.gather(*list(BACKGROUND_TASKS))
+
     async def test_disconnect_still_settles_without_replaying_inference(self):
         async with harness() as (_, runtime, __):
             entered, release = asyncio.Event(), asyncio.Event()
