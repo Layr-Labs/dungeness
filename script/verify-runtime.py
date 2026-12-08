@@ -727,11 +727,6 @@ def seed(root, name):
                 '    permanent = not error.details["retryable"]')
     elif name == "replay-after-cut":
         replace(root, "services/gateway/gateway_usage.py",
-                '                if self.model_accounting_incomplete:\n'
-                '                    raise BudgetExceeded("model accounting is incomplete",'
-                ' code="model_accounting_incomplete", action="check_accounting")\n',
-                '')
-        replace(root, "services/gateway/gateway_usage.py",
                 '            if self.model_accounting_incomplete:\n'
                 '                raise BudgetExceeded("Model accounting is incomplete; no new calls can start.",\n'
                 '                    code="model_accounting_incomplete", action="check_accounting")\n',

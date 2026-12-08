@@ -11,6 +11,7 @@ import httpx
 
 import gateway_usage as usage
 from gateway_request_policy import validate_model_request
+from gateway_runtime import Gateway
 from test_request_policy import harness, request_body, route
 
 
@@ -20,6 +21,38 @@ def journal_events(directory):
 
 
 class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
+    def test_invalid_model_allowlist_is_refused_before_writing_usage(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "TESTBED_USAGE_DIR": directory,
+            "DUNGENESS_ALLOWED_MODELS": "{}",
+        }):
+            with self.assertRaisesRegex(ValueError, "Invalid model allowlist"):
+                Gateway()
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_incomplete_accounting_takes_precedence_over_other_limits(self):
+        for limit, max_usd, max_tokens in (
+            ("model_tokens", "1", "2"),
+            ("model_requests", "", ""),
+        ):
+            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as directory, patch.dict(
+                os.environ, {"MAX_MODEL_USD": max_usd, "MAX_MODEL_TOKENS": max_tokens, "MAX_MODEL_REQUESTS": "1"},
+            ):
+                ledger = usage.UsageLedger("incomplete-accounting", Path(directory))
+                ledger.reserve("model_requests")
+                ledger.add_model_usage(billed_tokens=2, normalized_usd=0, budget_usd=None)
+                self.assertEqual(ledger.counts[limit], ledger.limits[limit])
+                with self.assertRaises(usage.BudgetExceeded) as stop:
+                    ledger.reserve("model_requests")
+                self.assertEqual(stop.exception.code, "model_accounting_incomplete")
+
+    def test_negative_normalized_cost_counts_as_zero_cost(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"MAX_MODEL_USD": "1"}):
+            ledger = usage.UsageLedger("negative-cost", Path(directory))
+            ledger.add_model_usage(billed_tokens=1, normalized_usd=-0.01)
+            self.assertEqual(ledger.usd_spent, 0)
+            self.assertEqual(ledger.zero_cost_model_requests, 1)
+
     def test_invalid_dollar_caps_are_refused_before_writing_usage(self):
         with tempfile.TemporaryDirectory() as directory:
             for amount in ("nan", "inf", "-inf", "-1"):

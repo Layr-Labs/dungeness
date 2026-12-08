@@ -256,7 +256,6 @@ class CommandGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_parallel_models_are_authorized_and_share_admission_and_actual_usage(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
             "TESTBED_USAGE_DIR": temp, "MAX_MODEL_REQUESTS": "20", "MAX_MODEL_TOKENS": "100000",
-            "DUNGENESS_MAX_PARALLEL_REQUESTS": "2", "DUNGENESS_REQUEST_RESERVATION_USD": ".5",
             "DUNGENESS_ALLOWED_MODELS": json.dumps([
                 ["openai", "gpt-5.6-sol"], ["openai", "gpt-6-astra"]]),
         }):

@@ -341,7 +341,7 @@ is forwarded without shortening it. Honor that cooldown within the run deadline.
 An explicit provider `enforced_spend_limit_reached` returns
 `provider_usage_limit_reached`, `retryable: false`, and `check_provider_limits`;
 waiting a few seconds will not restore that provider allowance. Failed attempts
-still count toward the request limit. Already reported usage is always retained.
+still count toward any request limit. Already reported usage is always retained.
 See [Anthropic errors](https://platform.claude.com/docs/en/api/errors) and
 [rate limits](https://platform.claude.com/docs/en/api/rate-limits).
 

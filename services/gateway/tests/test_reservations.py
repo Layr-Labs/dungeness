@@ -183,3 +183,19 @@ class ReservationTests(unittest.TestCase):
                 self.assertEqual(reply.status_code, 200, reply.text)
                 self.assertEqual(calls[1][1]['max_output_tokens'], 65536)
         asyncio.run(run())
+
+    def test_token_capped_run_ignores_launcher_output_limit(self):
+        async def run():
+            for ceiling in ('1', '131072'):
+                with self.subTest(ceiling=ceiling), patch.dict(os.environ, {'DUNGENESS_MAX_OUTPUT_TOKENS': ceiling}):
+                    async with harness(token_cap=1_000_000) as (client, _, calls):
+                        url = route('openrouter', 'responses')
+                        body = request_body('openrouter', 'responses')
+                        reply = await client.post(url, json={**body, 'max_output_tokens': 65_536})
+                        self.assertEqual(reply.status_code, 200, reply.text)
+                        self.assertEqual(calls[0][1]['max_output_tokens'], 65_536)
+                        reply = await client.post(url, json={**body, 'max_output_tokens': 65_537})
+                        self.assertEqual(reply.status_code, 400, reply.text)
+                        self.assertIn('65536', reply.text)
+                        self.assertEqual(len(calls), 1)
+        asyncio.run(run())

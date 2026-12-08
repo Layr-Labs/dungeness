@@ -48,7 +48,6 @@ from gateway_pricing import (
 from gateway_request_policy import validate_model_headers, validate_model_request, validate_model_transport
 from gateway_usage import (
     METRICS,
-    SIMULTANEOUS_MODEL_CALLS,
     WAITING_MODEL_CALLS,
     UsageLedger,
     BudgetExceeded,
