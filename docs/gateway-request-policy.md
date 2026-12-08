@@ -7,14 +7,13 @@ to the corresponding chat/generation APIs.
 
 ## Offline checks and output limits
 
-With `model_access.bounded_requests: true`, the gateway's default maximum is
-**65,536 output tokens per generation request**, separately from the run's spending limit. Oversized
-explicit limits are rejected before generation, not silently truncated. Claude
-Code harnesses should set `CLAUDE_CODE_MAX_OUTPUT_TOKENS=64000`. This is a gateway
-policy, not the provider model's maximum output capacity. With `bounded_requests: false`
-(or absent), the gateway does not insert an output limit or impose this ceiling;
-the provider's own limits apply. Capability checks and actual-spend admission
-remain enforced in either mode.
+An explicit model token cap enables conservative token holds and a ceiling of
+**65,536 output tokens per generation request**. The gateway fills an omitted
+generation limit with 16,384 tokens and rejects an explicit limit above the
+ceiling before dispatch. Claude Code harnesses on token-capped runs should set
+`CLAUDE_CODE_MAX_OUTPUT_TOKENS=64000`. A run without a token cap forwards
+generation limits as supplied and leaves omissions to the provider.
+The gateway accepts one completion per call in either mode.
 
 Check request fields and output limits without making calls:
 
@@ -27,7 +26,8 @@ The JSON request must include the selected model. The tool defaults to the
 bundled YAML pricing schedule; use `--pricing PATH` for the exact JSON or YAML
 schedule installed by your caller. It checks the registered route/operation,
 body fields and output limits. Legacy `reservation_tokens` and `reservation_usd`
-output fields are estimates for compatibility, not live admission requirements. It does not validate
+output fields estimate token use and list-price cost. Only a run with a token cap
+uses the token estimate for live admission. The tool does not validate
 credentials, live balance, provider eligibility, transport headers or actual
 upstream behavior. A strict mock can import `validate_generation` from
 `services/gateway/gateway_reservations.py`. Rejected live requests emit a safe
@@ -257,22 +257,25 @@ accounting. Cost records are not proof that a solver-authored local trace is gen
 
 ### Shared model spending and simultaneous requests
 
-Every agent and subagent in a run shares one spending ledger. By default, at most
-**four model requests are simultaneous**, across all providers and models. The
-trusted run spec sets `model_access.max_parallel_requests`; this limits upstream
-calls, not the number of agents or local computations.
+Each run shares one spending ledger and **four active model calls** across all
+agents, providers and models.
 
 Admission uses actual accounted spending, not estimated input bytes, cache prices
 or maximum completion cost. When spending reaches the run budget, no new model
 calls start. Already-running calls finish and their complete usage is recorded.
 **The budget is an admission cutoff, not a guaranteed maximum provider bill:**
-multiple in-flight calls can produce an overrun. With `bounded_requests: true`,
-an explicit token cap retains conservative token admission (including in-flight
-token holds); it does not reserve dollars. Temporary token pressure queues, while
+multiple in-flight calls can produce an overrun. An explicit token cap retains
+conservative token admission (including in-flight token holds); it does not
+reserve dollars. Temporary token pressure queues, while
 a request larger than the remaining token allowance is correctable. Without a
 token cap, there are no token holds. Missing or unresolved accounting blocks new calls. The ledger persists
 spending and pending request IDs across restarts; restarting cannot reset a budget
 or erase an unknown charge.
+
+A request count applies only when the run has no dollar cap. On a funded run,
+the gateway stops starting calls after 1,000 calls settle at zero list-price
+cost. Paid calls do not increase that count.
+The zero-cost count survives gateway restarts.
 
 When slots are busy, up to 16 requests wait in FIFO order for at most 30 seconds.
 The gateway rechecks spending before dispatch. Queue overflow or wait timeout
@@ -283,19 +286,15 @@ requests incur no provider charge and do not consume the model-request count.
 The gateway does not replay paid requests automatically.
 
 Model/tool/network restrictions, request-size and duration bounds remain enforced.
-Output limits remain opt-in through `model_access.bounded_requests: true`:
-`max_output_tokens` defaults to 65,536, and omitted generation limits become up to
-16,384. Explicit limits are preserved or rejected, not silently reduced. With
-`bounded_requests: false` or absent, neither a default limit nor this ceiling is added. Signed/encrypted history is preserved. Typed System One
-calls do not acquire unsupported output-token fields or exclusive dollar holds.
+Signed/encrypted history is preserved. Typed System One calls do not acquire
+unsupported output-token fields or exclusive dollar holds.
 
-Older specs may retain `bounded_requests` and `request_reservation_usd`. These
-fields remain parseable but no longer select cost reservations in this runtime.
-`bounded_requests` still controls the opt-in generation limits described above.
-Update the actual execution runtime to get this behavior; a documentation or
-client-only update does not change an older deployed gateway. Consumers must
-account for recorded overrun rather than assuming a strict cash cap. A strict
-provider bill limit requires a separate provider-enforced control.
+The gateway ignores older spec settings for parallel calls, bounded mode, the
+output ceiling and per-request dollar reservations. Older specs can still
+include those fields. Upgrade the runtime to apply this rule.
+
+Consumers must account for recorded overrun. A strict provider bill limit requires
+a separate provider-enforced control.
 
 `messages/count_tokens` is rejected before admission with
 `model_operation_unsupported`, `run_action: continue` and `upstream_request_sent: false`.
@@ -315,7 +314,7 @@ HTTP status alone. Existing error envelopes remain compatible.
 | --- | --- | --- | --- |
 | Invalid history, unsupported input or tool, unauthorized model, excessive output limit | `continue` | `false` | Correct the request, then continue the same run. |
 | Simultaneous model request wait timed out (`model_concurrency_limit`), queue full (`model_queue_full`), or HTTP capacity full | `continue` | `true` | Honor `Retry-After`; retry with bounded backoff. These refusals were not sent upstream. |
-| Connection/pool failure known to occur before dispatch | `continue` | `true` | Retry with bounded backoff. The failed attempt still counts toward the request limit. |
+| Connection/pool failure known to occur before dispatch | `continue` | `true` | Retry with bounded backoff. The failed attempt still counts toward any request limit. |
 | Provider rate limit or transient failure with settled accounting | `continue` | `true` | Retry with bounded backoff. |
 | Actual request/token/spend limit exhausted | `stop` | `false` | Stop inference; save and verify the best candidate. |
 | Credentials unavailable, authentication/access denied, or required operator configuration missing | `stop` | `false` | Preserve work and report the safe error/request ID. |

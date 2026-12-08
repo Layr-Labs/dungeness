@@ -117,7 +117,7 @@ class HistoryRoundTripTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(accounting['accounting_basis'], 'unavailable')
 
     async def test_metadata_cannot_enable_capabilities_or_bypass_budget(self):
-        async with harness() as (client, runtime, calls):
+        async with harness(max_usd="") as (client, runtime, calls):
             base = {**request_body('openrouter','responses'), 'input': [REASONING]}
             for extra in ({'model':'unauthorized/model'}, {'tools':[{'type':'web_search'}]},
                           {'plugins':[{'id':'web'}]}, {'previous_response_id':'hidden'},
@@ -127,7 +127,8 @@ class HistoryRoundTripTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls, [])
             runtime.ledger.counts['model_requests'] = 100
             result = await client.post(route('openrouter','responses'), json=base)
-            self.assertIn(result.status_code, (400, 429), result.text)
+            self.assertEqual(result.status_code, 429, result.text)
+            self.assertEqual(result.json()['code'], 'request_budget_exhausted')
             self.assertEqual(calls, [])
 
 

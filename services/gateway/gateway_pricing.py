@@ -19,6 +19,8 @@ PRICING_RATE_FIELDS = (
     "cached_read_per_mtok",
     "output_per_mtok",
 )
+INPUT_RATE_FIELDS = ("input_per_mtok", "cached_read_per_mtok",
+                     "cache_write_per_mtok", "cache_write_1h_per_mtok")
 _CACHED_TOKEN_WEIGHT_OVERRIDE = os.environ.get("CACHED_TOKEN_WEIGHT")
 CACHED_TOKEN_WEIGHT = float(_CACHED_TOKEN_WEIGHT_OVERRIDE or "0.1")
 

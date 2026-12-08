@@ -27,14 +27,7 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
             'input_tokens': 2, 'output_tokens': 1, 'total_tokens': 3, 'cost': cost}})
 
     async def test_ten_agents_share_four_simultaneous_calls_without_false_budget_refusals(self):
-        with patch.dict('os.environ', {'DUNGENESS_BOUNDED_REQUESTS':'1'}):
-            await self.ten_agents()
-
-    async def ten_agents(self):
-        async with harness() as (client, runtime, _):
-            runtime.ledger.limits['model_tokens'] = None
-            runtime.ledger.max_parallel_requests = 4
-            runtime.ledger.usd_limit = 20
+        async with harness(max_usd="20") as (client, runtime, _):
             runtime.ledger.usd_spent = runtime.ledger.budget_usd_spent = 10.034591
             runtime.allowed_models.add(('openrouter', 'anthropic/claude-opus-5.5'))
             body = {'model': 'anthropic/claude-opus-5.5', 'max_tokens': 32000,
@@ -78,7 +71,7 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(runtime.ledger.model_inflight)
             self.assertFalse(runtime.model_waiters)
             # The real run's last $0.59 could not fit its $0.607 estimate. It now
-            # admits a bounded call and accounts the receipt, not that estimate.
+            # admits the call and accounts the receipt.
             runtime.ledger.usd_spent = runtime.ledger.budget_usd_spent = 19.4098702
             reply = await client.post('/model/openrouter/v1/messages', json=body)
             self.assertEqual(reply.status_code, 200, reply.text)

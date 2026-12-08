@@ -726,12 +726,16 @@ def seed(root, name):
                 '        error.details.update(retryable=True, run_action="continue")\n'
                 '    permanent = not error.details["retryable"]')
     elif name == "replay-after-cut":
-        for indent in (" " * 16, " " * 12):
-            replace(root, "services/gateway/gateway_usage.py",
-                    f'\n{indent}if self.model_accounting_incomplete:\n'
-                    f'{indent}    raise BudgetExceeded("model accounting is incomplete",'
-                    ' code="model_accounting_incomplete", action="check_accounting")',
-                    '')
+        replace(root, "services/gateway/gateway_usage.py",
+                '                if self.model_accounting_incomplete:\n'
+                '                    raise BudgetExceeded("model accounting is incomplete",'
+                ' code="model_accounting_incomplete", action="check_accounting")\n',
+                '')
+        replace(root, "services/gateway/gateway_usage.py",
+                '            if self.model_accounting_incomplete:\n'
+                '                raise BudgetExceeded("Model accounting is incomplete; no new calls can start.",\n'
+                '                    code="model_accounting_incomplete", action="check_accounting")\n',
+                '')
     elif name == "wrong-policy-digest":
         replace(root, "src/dungeness/contracts.py", '"sha256": policy_digest(registry)', '"sha256": "0" * 64')
     elif name == "failed-run-boundary":
@@ -750,6 +754,11 @@ def seed(root, name):
         replace(root, "src/dungeness/records.py",
                 '        raise\n    finally:\n        data["status"] = status',
                 '        raise\n    else:\n        data["status"] = status')
+    elif name == "request-count-stops-funded-run":
+        replace(root, "services/gateway/gateway_usage.py",
+                '            "model_requests": None if math.isfinite(self.usd_limit)\n'
+                '                              else int(os.environ["MAX_MODEL_REQUESTS"]),',
+                '            "model_requests": int(os.environ["MAX_MODEL_REQUESTS"]),')
     else:
         raise ValueError(name)
 
@@ -766,6 +775,7 @@ FAULTS = {
     "failed-run-boundary": "AssertionError: Unexpected reachability: host",
     "fragile-run-reader": "AssertionError: VERIFY: finalization raised on damaged run files",
     "unguarded-finalization": "AssertionError: VERIFY: interrupted finalization left the run without a terminal status",
+    "request-count-stops-funded-run": "AssertionError: VERIFY: a request count stopped a run with money left",
 }
 
 

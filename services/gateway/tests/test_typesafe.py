@@ -52,7 +52,6 @@ async def mixed_gateway(responder=None, *, credential=True):
             "TESTBED_RUN_ID": "mixed-jev-test", "TESTBED_USAGE_DIR": str(root),
             "DUNGENESS_CREDENTIALS_FILE": str(credentials), "DUNGENESS_CHATGPT_AUTH_FILE": str(auth),
             "DUNGENESS_ALLOWED_MODELS": json.dumps([["typesafe", MODEL], ["openai-chatgpt", "gpt-6-astra"]]),
-            "DUNGENESS_BOUNDED_REQUESTS": "1", "DUNGENESS_MAX_PARALLEL_REQUESTS": "4",
             "MAX_MODEL_USD": "1", "MAX_MODEL_TOKENS": "100000", "MAX_MODEL_REQUESTS": "20",
             "MAX_SEARCHES": "0", "MAX_FETCHES": "0",
         }, clear=True):

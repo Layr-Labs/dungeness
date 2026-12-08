@@ -1,6 +1,5 @@
 """A token-count probe must not poison shared inference accounting."""
 import unittest
-from unittest.mock import patch
 
 import httpx
 
@@ -9,11 +8,10 @@ from test_request_policy import harness, request_body, route
 
 class TokenCountRejectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_rejected_probe_leaves_generation_available_in_both_budget_modes(self):
-        for bounded in ('0', '1'):
+        for token_cap in (None, 1_000_000):
             for provider in ('anthropic', 'claude-subscription', 'amazon-bedrock-claude'):
-                with self.subTest(bounded=bounded, provider=provider), patch.dict(
-                        'os.environ', {'DUNGENESS_BOUNDED_REQUESTS':bounded}):
-                    async with harness() as (client, runtime, _):
+                with self.subTest(token_cap=token_cap, provider=provider):
+                    async with harness(token_cap=token_cap) as (client, runtime, _):
                         calls = []
                         async def upstream(request):
                             calls.append(request)

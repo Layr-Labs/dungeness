@@ -5,6 +5,8 @@ Live admission uses accounted spending, never these byte-based estimates.
 import json
 import math
 
+from gateway_pricing import INPUT_RATE_FIELDS
+
 GENERATION = {'responses', 'chat/completions', 'completions', 'messages', 'generateContent', 'streamGenerateContent'}
 
 
@@ -33,9 +35,6 @@ def prepare_generation(payload, operation, *, maximum=65536):
         raise ValueError('This operation has no bounded generation contract; use explicit text generation.')
     if type(maximum) is not int or not 1 <= maximum <= 1048576:
         raise ValueError('Invalid trusted per-request output limit')
-    for key in ('n', 'best_of'):
-        if payload.get(key, 1) != 1 or isinstance(payload.get(key), bool):
-            raise ValueError('Budgeted inference permits only one generated completion per request')
     if payload.get('previous_response_id') or payload.get('conversation'):
         raise ValueError('Send explicit local history for bounded inference')
     google = operation in {'generateContent', 'streamGenerateContent'}
@@ -62,7 +61,7 @@ def prepare_generation(payload, operation, *, maximum=65536):
 
 
 def bounded_request(payload, operation, pricing, *, maximum=65536, available_usd=None):
-    """Legacy offline estimate, retained for callers; never used for admission."""
+    """Bound generation and estimate tokens for token caps, plus offline USD cost."""
     result = prepare_generation(payload, operation, maximum=maximum)
     if operation in {'systemone', 'embeddings', 'responses/compact'}:
         return result, None, None
@@ -95,13 +94,16 @@ def bounded_request(payload, operation, pricing, *, maximum=65536, available_usd
     long_context = pricing.get('long_context')
     if long_context and inputs > long_context['threshold_input_tokens']:
         tiers.append(long_context)
-    input_rate = max(float(t.get(k, t['input_per_mtok'])) for t in tiers
-                     for k in ('input_per_mtok', 'cached_read_per_mtok', 'cache_write_per_mtok', 'cache_write_1h_per_mtok'))
+    input_rates = [
+        max(float(rate if rate is not None else tier['input_per_mtok'])
+            for rate in (tier.get(field) for field in INPUT_RATE_FIELDS))
+        for tier in tiers
+    ]
+    input_rate = max(input_rates)
     output_rate = max(float(t['output_per_mtok']) for t in tiers)
     # The optional token ceiling counts weighted cache tokens, not only raw tokens.
-    input_weight = max([1.0, *[float(t.get(k, t['input_per_mtok'])) / float(t['input_per_mtok'])
-                             for t in tiers if t['input_per_mtok'] > 0
-                             for k in ('cached_read_per_mtok', 'cache_write_per_mtok', 'cache_write_1h_per_mtok')]])
+    input_weight = max([1.0, *(rate / float(tier['input_per_mtok'])
+                               for tier, rate in zip(tiers, input_rates) if tier['input_per_mtok'] > 0)])
     # Only an omitted output limit is adjustable. Explicit harness limits are
     # honored or rejected. Keep the original input bound (including framing)
     # when reducing output, so this never under-reserves the serialized request.
