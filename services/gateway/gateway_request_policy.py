@@ -497,6 +497,10 @@ def validate_model_request(provider: str, operation: str, payload: Any) -> None:
         elif isinstance(value, list):
             stack.extend((entry, depth + 1) for entry in value)
     fields(payload, allowed, f"{operation} request")
+    for key in ("n", "best_of"):
+        value = payload.get(key)
+        if value is not None and (type(value) is not int or value != 1):
+            raise ValueError("Inference permits only one generated completion per request")
     if "extra_body" in payload:
         google_thinking(payload)
     model = payload.get("model")

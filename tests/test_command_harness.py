@@ -378,8 +378,8 @@ class CommandHarnessTests(unittest.TestCase):
                     return None
             with ThreadPoolExecutor(8) as pool:
                 accepted = [x for x in pool.map(start, range(8)) if x is not None]
-            self.assertEqual(len(accepted), 2)
-            self.assertEqual(ledger.counts["model_requests"], 2)
+            self.assertEqual(len(accepted), 4)
+            self.assertEqual(ledger.counts["model_requests"], 4)
             ledger.add_model_usage(billed_tokens=10, normalized_usd=.25)
             ledger.finish_model(accepted[0], accounted=True)
             ledger.admit_model("next")

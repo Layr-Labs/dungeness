@@ -256,13 +256,13 @@ class CommandGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_parallel_models_are_authorized_and_share_admission_and_actual_usage(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
             "TESTBED_USAGE_DIR": temp, "MAX_MODEL_REQUESTS": "20", "MAX_MODEL_TOKENS": "100000",
-            "DUNGENESS_MAX_PARALLEL_REQUESTS": "2", "DUNGENESS_REQUEST_RESERVATION_USD": ".5",
             "DUNGENESS_ALLOWED_MODELS": json.dumps([
                 ["openai", "gpt-5.6-sol"], ["openai", "gpt-6-astra"]]),
         }):
             runtime = Gateway()
             await runtime.client.aclose()
             both_started, release = asyncio.Event(), asyncio.Event()
+            runtime.ledger.max_parallel_requests = 2
             calls = []
 
             async def provider(request):
@@ -284,22 +284,26 @@ class CommandGatewayTests(unittest.IsolatedAsyncioTestCase):
                             json={"model": "gpt-5.6-sol", "input": "worker one"}))
                         second = asyncio.create_task(client.post("/model/openai/v1/responses",
                             json={"model": "gpt-6-astra", "input": "worker two"}))
+                        third = None
                         try:
                             await asyncio.wait_for(both_started.wait(), 5)
-                            rejected = await client.post("/model/openai/v1/responses",
-                                json={"model": "gpt-5.6-sol", "input": "third worker"})
-                            self.assertEqual(rejected.status_code, 429)
+                            third = asyncio.create_task(client.post("/model/openai/v1/responses",
+                                json={"model": "gpt-5.6-sol", "input": "third worker"}))
+                            async with asyncio.timeout(5):
+                                while not runtime.model_waiters:
+                                    await asyncio.sleep(.005)
+                            self.assertFalse(third.done())
                         finally:
                             release.set()
-                        replies = await asyncio.gather(first, second)
-                        self.assertEqual([r.status_code for r in replies], [200, 200])
+                            replies = await asyncio.gather(first, second, *([third] if third else []))
+                        self.assertEqual([r.status_code for r in replies], [200, 200, 200])
                         unauthorized = await client.post("/model/openai/v1/responses",
                             json={"model": "unpriced-model", "input": "must not reach provider"})
                         self.assertEqual(unauthorized.status_code, 400)
-                self.assertEqual(len(calls), 2)
-                self.assertEqual(runtime.ledger.counts["model_requests"], 2)
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(runtime.ledger.counts["model_requests"], 3)
                 self.assertEqual(runtime.ledger.model_inflight, {})
-                self.assertAlmostEqual(runtime.ledger.usd_spent, .0023)
+                self.assertAlmostEqual(runtime.ledger.usd_spent, .0031)
                 events = [json.loads(line) for line in (Path(temp) / "events.jsonl").read_text().splitlines()]
                 receipts = [e for e in events if e["kind"] == "model.accounting"]
                 self.assertEqual({e["data"]["model"] for e in receipts}, set(calls))

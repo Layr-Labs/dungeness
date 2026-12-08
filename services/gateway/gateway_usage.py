@@ -325,6 +325,11 @@ class BudgetExceeded(RuntimeError):
         self.details = {**recovery(code, retryable=details.pop("retryable", False)), **details}
 
 
+SIMULTANEOUS_MODEL_CALLS = 4
+WAITING_MODEL_CALLS = 16
+ZERO_COST_MODEL_CALLS = 1000
+
+
 class UsageLedger:
     """Thread-safe budget counters that outlive a gateway restart.
 
@@ -336,27 +341,27 @@ class UsageLedger:
     def __init__(self, run_id: str, directory: Path):
         self.run_id = run_id
         self.directory = directory
-        private_directory(self.directory)
         self.lock = threading.RLock()
+        usd_limit = os.environ.get("MAX_MODEL_USD")
+        self.usd_limit = float(usd_limit) if usd_limit else math.inf
+        if usd_limit and (not math.isfinite(self.usd_limit) or self.usd_limit < 0):
+            raise ValueError("MAX_MODEL_USD must be finite and nonnegative.")
         self.limits = {
             "searches": int(os.environ["MAX_SEARCHES"]),
             "fetches": int(os.environ["MAX_FETCHES"]),
-            "model_requests": int(os.environ["MAX_MODEL_REQUESTS"]),
+            "model_requests": None if math.isfinite(self.usd_limit)
+                              else int(os.environ["MAX_MODEL_REQUESTS"]),
             "model_tokens": (int(os.environ["MAX_MODEL_TOKENS"])
                              if os.environ.get("MAX_MODEL_TOKENS") else None),
         }
         self.counts = {name: 0 for name in self.limits}
-        # Optional USD cap on model spend (the fair, provider-neutral stopping
-        # criterion). Unset -> effectively no cap; USD is still recorded.
-        self.usd_limit = float(os.environ.get("MAX_MODEL_USD") or "inf")
         self.usd_spent = 0.0
+        self.zero_cost_model_requests = 0
         self.budget_usd_spent = 0.0
         self.model_inflight: dict[str, float] = {}
         self.model_token_inflight: dict[str, int] = {}
         self.model_accounting_incomplete = False
-        self.max_parallel_requests = int(os.environ.get("DUNGENESS_MAX_PARALLEL_REQUESTS", "4"))
-        if not 1 <= self.max_parallel_requests <= 64:
-            raise ValueError("Simultaneous model request limit must be 1..64.")
+        self.max_parallel_requests = SIMULTANEOUS_MODEL_CALLS
         self.billed_usd_spent = 0.0
         self.billed_usd_known = True
         self.event_sequence = 0
@@ -366,6 +371,7 @@ class UsageLedger:
             "best_score": None,
         }
         self.external_event_ids: set[tuple[str, str]] = set()
+        private_directory(self.directory)
         self._reload()
         self.event_token = secrets.token_urlsafe(32)
         token_path = self.directory / EVENT_TOKEN_FILENAME
@@ -513,7 +519,10 @@ class UsageLedger:
                     raise ValueError(f"Saved usage has an invalid accounting_method on {label}.")
                 journal["model_requests"] += 1
                 journal["model_tokens"] += saved_count(data.get("billed_tokens"), f"billed_tokens on {label}")
-                journal["normalized_usd"] += saved_usd(data.get("normalized_usd"), f"normalized_usd on {label}")
+                normalized_usd = saved_usd(data.get("normalized_usd"), f"normalized_usd on {label}")
+                journal["normalized_usd"] += normalized_usd
+                if normalized_usd == 0:
+                    self.zero_cost_model_requests += 1
                 # The old process may have stopped before finish_model latched this.
                 if data.get("budget_usd") is None or method == "unavailable":
                     self.model_accounting_incomplete = True
@@ -598,7 +607,7 @@ class UsageLedger:
 
         with self.lock:
             usd_limit = (
-                None if self.usd_limit == float("inf") else round(self.usd_limit, 6)
+                None if not math.isfinite(self.usd_limit) else round(self.usd_limit, 6)
             )
             usd_spent = round(self.usd_spent, 6)
             return {
@@ -752,16 +761,10 @@ class UsageLedger:
         # consume a request/search budget and therefore cannot bypass hard limits.
         # admit_model passes save=False and saves the count with its hold in one write.
         with self.lock:
-            if self.limits[name] is not None and self.counts[name] >= self.limits[name]:
-                raise BudgetExceeded(f"budget exhausted for {name}", code="request_budget_exhausted")
             if name == "model_requests":
-                if (self.limits["model_tokens"] is not None
-                        and self.counts["model_tokens"] >= self.limits["model_tokens"]):
-                    raise BudgetExceeded("model token budget is exhausted", code="model_token_budget_exhausted")
-                if self.model_accounting_incomplete:
-                    raise BudgetExceeded("model accounting is incomplete", code="model_accounting_incomplete", action="check_accounting")
-                if max(self.usd_spent, self.budget_usd_spent) >= self.usd_limit:
-                    raise BudgetExceeded("model USD budget is exhausted", code="model_budget_exhausted")
+                self.check_model_budget()
+            elif self.limits[name] is not None and self.counts[name] >= self.limits[name]:
+                raise BudgetExceeded(f"budget exhausted for {name}", code="request_budget_exhausted")
             self.counts[name] += 1
             try:
                 if save:
@@ -788,6 +791,9 @@ class UsageLedger:
                 raise BudgetExceeded("model token budget is exhausted", code="model_token_budget_exhausted")
             if self.limits["model_requests"] is not None and self.counts["model_requests"] >= self.limits["model_requests"]:
                 raise BudgetExceeded("budget exhausted for model_requests", code="request_budget_exhausted")
+            if math.isfinite(self.usd_limit) and self.zero_cost_model_requests >= ZERO_COST_MODEL_CALLS:
+                raise BudgetExceeded("Zero-cost model call limit reached; no new calls can start.",
+                    code="request_budget_exhausted", action="stop_and_report")
 
     def admit_model(self, request_id: str, *, tokens: int | None = 0) -> None:
         """Atomically admit against actual spend and simultaneous request slots.
@@ -876,6 +882,8 @@ class UsageLedger:
             self.counts["model_tokens"] += max(0, billed_tokens)
             normalized = max(0.0, normalized_usd)
             self.usd_spent += normalized
+            if normalized == 0:
+                self.zero_cost_model_requests += 1
             if budget_usd is _BILLED_AS_NORMALIZED:
                 budget_usd = normalized
             if budget_usd is None:

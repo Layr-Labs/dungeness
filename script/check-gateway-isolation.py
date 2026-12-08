@@ -157,8 +157,10 @@ ThreadingHTTPServer(('0.0.0.0',8081),Handler).serve_forever()
                 *hardening, '--mount', f'type=bind,src={mock},dst=/mock.py,readonly',
                 image, 'python', '/mock.py', stdout=subprocess.DEVNULL)
             env = {'TESTBED_RUN_ID': 'synthetic-isolation', 'TESTBED_USAGE_DIR':'/var/lib/testbed/usage',
-                   'MAX_SEARCHES':'0','MAX_FETCHES':'0','MAX_MODEL_REQUESTS':str(len(MODELS) + 2),
-                   'MAX_MODEL_TOKENS':'10000','MAX_MODEL_USD':'1',
+                   'MAX_SEARCHES':'0','MAX_FETCHES':'0','MAX_MODEL_REQUESTS':'1',
+                   'MAX_MODEL_TOKENS':'','MAX_MODEL_USD':'1',
+                   'DUNGENESS_MAX_PARALLEL_REQUESTS':'1',
+                   'DUNGENESS_BOUNDED_REQUESTS':'1','DUNGENESS_MAX_OUTPUT_TOKENS':'1',
                    'DUNGENESS_TASK_SHA256':hashlib.sha256(json.dumps(task,sort_keys=True,separators=(',',':')).encode()).hexdigest(),
                    'DUNGENESS_REQUIRE_MODEL_ALLOWLIST':'1',
                    'DUNGENESS_ALLOWED_MODELS':json.dumps(list(MODELS.items())),
@@ -195,7 +197,10 @@ for route,model in [('openai/v1/responses','gpt-6-astra'),
  r=urllib.request.Request('http://localhost:8080/model/'+route,
   data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'})
  try: body=urllib.request.urlopen(r).read().decode()
- except urllib.error.HTTPError as error: raise AssertionError(route+': '+error.read().decode()) from error
+ except urllib.error.HTTPError as error:
+  body=error.read().decode()
+  assert 'request_budget_exhausted' not in body, 'VERIFY: a request count stopped a run with money left'
+  raise AssertionError(route+': '+body) from error
  assert body.count('[REDACTED]')==1,body
 for route in ('google','google-vertex'):
  r=urllib.request.Request('http://localhost:8080/model/'+route+'/v1beta/models/gemini-4-carbon:generateContent',

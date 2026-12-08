@@ -61,12 +61,12 @@ class RejectionContractTests(unittest.TestCase):
 
 class ProviderRejectionIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def exercise(self, provider="claude-subscription", *, streaming=False, error=None,
-                       status=429, interrupted=False, already_incomplete=False, max_requests=20):
+                       status=429, interrupted=False, already_incomplete=False, max_requests=20, max_usd="1"):
         error = ERROR if error is None else error
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
             "TESTBED_USAGE_DIR": tmp,
             "DUNGENESS_ALLOWED_MODELS": json.dumps([[provider, "claude-test"]]),
-            "MAX_MODEL_REQUESTS": str(max_requests), "MAX_MODEL_TOKENS": "100000", "MAX_MODEL_USD": "1",
+            "MAX_MODEL_REQUESTS": str(max_requests), "MAX_MODEL_TOKENS": "100000", "MAX_MODEL_USD": max_usd,
             "DUNGENESS_CREDENTIALS_FILE": str(Path(tmp) / "credentials.json"),
         }), patch.object(gateway_pricing, "MODEL_PRICING", [{
             "provider": provider, "request_models": ["claude-test"], "upstream_id": "anthropic/claude-test",
@@ -199,7 +199,7 @@ class ProviderRejectionIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_zero_cost_rejections_still_count_toward_request_limit(self):
         for provider in ("claude-subscription", "amazon-bedrock-claude"):
             with self.subTest(provider=provider):
-                reply, last, events, summary, calls = await self.exercise(provider, max_requests=2)
+                reply, last, events, summary, calls = await self.exercise(provider, max_requests=2, max_usd="")
                 self.assertEqual(reply.status_code, 429)
                 self.assertTrue(reply.json()["error"]["accounting_complete"])
                 self.assertEqual(last.status_code, 429)

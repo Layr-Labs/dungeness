@@ -1,5 +1,7 @@
 """Explicit token caps keep their admission guard; dollars use actual spending."""
 import asyncio
+import json
+import os
 import unittest
 from unittest.mock import patch
 
@@ -11,9 +13,9 @@ from gateway_usage import BudgetExceeded
 
 class ExplicitTokenCapTests(unittest.IsolatedAsyncioTestCase):
     async def test_temporary_token_pressure_queues_without_reserving_dollars(self):
-        with patch.dict('os.environ', {'DUNGENESS_BOUNDED_REQUESTS':'1'}):
-            async with harness() as (client, runtime, _):
-                runtime.ledger.limits['model_tokens'] = 20000
+        with patch.dict(os.environ):
+            os.environ.pop("DUNGENESS_BOUNDED_REQUESTS", None)
+            async with harness(token_cap=20000) as (client, runtime, _):
                 runtime.ledger.usd_limit = .01
                 entered, release = [], asyncio.Event()
                 async def upstream(request):
@@ -37,15 +39,17 @@ class ExplicitTokenCapTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(entered), 2)
                     self.assertEqual(runtime.ledger.counts['model_tokens'], 40)
                     self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .002)
+                    self.assertTrue(all(json.loads(request.content)['max_output_tokens'] == 16384
+                                        for request in entered))
                     self.assertFalse(runtime.ledger.model_token_inflight)
                 finally:
                     release.set()
                     await asyncio.gather(*jobs, return_exceptions=True)
 
     async def test_request_larger_than_token_cap_is_correctable_before_dispatch(self):
-        with patch.dict('os.environ', {'DUNGENESS_BOUNDED_REQUESTS':'1'}):
-            async with harness() as (client, runtime, calls):
-                runtime.ledger.limits['model_tokens'] = 2000
+        with patch.dict(os.environ):
+            os.environ.pop("DUNGENESS_BOUNDED_REQUESTS", None)
+            async with harness(token_cap=2000) as (client, runtime, calls):
                 body = request_body('openrouter', 'responses')
                 reply = await client.post(route('openrouter','responses'), json=body)
                 self.assertEqual(reply.status_code, 400)

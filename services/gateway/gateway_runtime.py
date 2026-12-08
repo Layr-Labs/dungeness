@@ -35,7 +35,7 @@ from gateway_models import (
 from gateway_provider_cost import openrouter_charge
 from gateway_stream import CompletionBarrier
 from gateway_google import NativeGoogleResponse, parse_path as google_path, upstream_request as google_upstream_request
-from gateway_reservations import prepare_generation, bounded_request
+from gateway_reservations import bounded_request
 from gateway_errors import GatewayPolicyError, recovery
 from gateway_security import SecretFilter, ResponseLimitExceeded, MAX_RESPONSE_BYTES, safe_provider_error
 import gateway_pricing
@@ -48,6 +48,7 @@ from gateway_pricing import (
 from gateway_request_policy import validate_model_headers, validate_model_request, validate_model_transport
 from gateway_usage import (
     METRICS,
+    WAITING_MODEL_CALLS,
     UsageLedger,
     BudgetExceeded,
     bounded_model_name,
@@ -191,15 +192,10 @@ class Gateway:
         except ValueError:
             raise ValueError("Model request duration limit must be finite and positive.") from None
         self.run_id = os.environ["TESTBED_RUN_ID"]
-        self.ledger = UsageLedger(
-            self.run_id,
-            Path(os.environ.get("TESTBED_USAGE_DIR", "/var/lib/testbed/usage")),
-        )
         self.model_waiters = []
-        self.model_queue_limit = 16
+        self.model_queue_limit = WAITING_MODEL_CALLS
         self.model_queue_timeout_seconds = 30.0
         self.stopping = False
-        set_active_ledger(self.ledger)
         allowed = os.environ.get("DUNGENESS_ALLOWED_MODELS")
         pairs = json.loads(allowed) if allowed else None
         if pairs is not None and (not isinstance(pairs, list) or not pairs or any(
@@ -209,11 +205,19 @@ class Gateway:
         if os.environ.get("DUNGENESS_REQUIRE_MODEL_ALLOWLIST") == "1" and not pairs:
             raise ValueError("Hosted command gateway requires an explicit model allowlist")
         self.allowed_models = {tuple(pair) for pair in pairs} if pairs else None
-        if ACCESS_SELECTION:
-            if not pairs or set(ACCESS_SELECTION) - {provider for provider, _ in pairs}:
+        selection = ACCESS_SELECTION
+        if selection:
+            if not pairs or set(selection) - {provider for provider, _ in pairs}:
                 raise ValueError("Selected model access requires a matching model allowlist.")
-            log_event("model.access", **selection_evidence(DEFAULT_MODEL_ACCESS, ACCESS_SELECTION),
-                      models=sorted(pairs))
+            access = selection_evidence(DEFAULT_MODEL_ACCESS, selection)
+        proxy = trusted_model_proxy()
+        self.ledger = UsageLedger(
+            self.run_id,
+            Path(os.environ.get("TESTBED_USAGE_DIR", "/var/lib/testbed/usage")),
+        )
+        set_active_ledger(self.ledger)
+        if selection:
+            log_event("model.access", **access, models=sorted(pairs))
         # OpenRouter can force account-default plugins even when a request
         # disables them. This assertion belongs to the trusted operator, never
         # a run spec or agent request. Leave the route closed until configured.
@@ -224,7 +228,7 @@ class Gateway:
         # A shorter read timeout would abandon slow reasoning before that limit.
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(600.0, connect=30.0, read=None), trust_env=False, follow_redirects=False,
-            proxy=trusted_model_proxy()
+            proxy=proxy,
         )
 
 
@@ -277,17 +281,9 @@ class Gateway:
                 "Model is not present in the trusted pricing policy; use an allowed priced model or contact the operator.") from error
         validate_declared_request(payload, request_pricing)
         openrouter_cache_ttl(provider, operation, payload, request_pricing)
-        # Preserve the existing opt-in output-limit policy. Neither this flag
-        # nor REQUEST_RESERVATION_USD restores pessimistic cost reservations.
         tokens = 0
-        if os.environ.get("DUNGENESS_BOUNDED_REQUESTS") == "1":
-            payload = prepare_generation(payload, operation,
-                maximum=int(os.environ.get("DUNGENESS_MAX_OUTPUT_TOKENS", "65536")))
-            if self.ledger.limits["model_tokens"] is not None:
-                # Only an explicitly configured token cap needs the legacy
-                # token bound. Never use the dollar estimate for admission.
-                _, tokens, _ = bounded_request(payload, operation, request_pricing,
-                    maximum=int(os.environ.get("DUNGENESS_MAX_OUTPUT_TOKENS", "65536")))
+        if self.ledger.limits["model_tokens"] is not None:
+            payload, tokens, _ = bounded_request(payload, operation, request_pricing)
         await self.wait_for_model_slot(request, tokens=tokens)
         log_event("model_request_admitted", request_id=request.state.request_id)
         return payload

@@ -105,7 +105,6 @@ model_access:
       request_model: jev-1.14.0
       api: typesafe-systemone
       name_format: request
-  max_parallel_requests: 4
 ```
 
 The trusted launcher supplies `DUNGENESS_CODEX_AUTH_FILE` for ChatGPT and
@@ -567,9 +566,9 @@ final receipts block further model admissions. OpenRouter supplies the pinned
 Only text, thinking, structured JSON and locally executed function calls are
 supported. Hosted tools, remote cached content, file/media inputs and unreviewed
 operations are rejected. Native camelCase and snake_case field names are accepted
-without rewriting them; duplicate aliases are rejected. When `model_access.bounded_requests` is true, the gateway can insert
-an omitted output allowance. Explicit allowances are
-honored or rejected, never silently reduced.
+without rewriting them. Duplicate aliases are rejected. A run with an explicit
+token cap fills an omitted output allowance and rejects values above the gateway
+ceiling. A run without a token cap forwards the allowance as supplied.
 
 Check a native request offline (the model is in the URL, not the JSON body):
 
