@@ -293,7 +293,7 @@ def refuse_non_finite(document: Any, label: str) -> None:
         value = pending.pop()
         if isinstance(value, float) and not math.isfinite(value):
             raise ValueError(f"{label} has a number that is not finite.")
-        if isinstance(value, (dict, list)):
+        if isinstance(value, (dict, list, tuple)):
             pending.extend(value.values() if isinstance(value, dict) else value)
 
 
@@ -340,7 +340,7 @@ class UsageLedger:
     The summary's usage fields are rounded for readers; exact_usd keeps the balance.
     """
 
-    def __init__(self, run_id: str, directory: Path):
+    def __init__(self, run_id: str, directory: Path, *, admission_pricing: dict[str, Any] | None = None):
         self.run_id = run_id
         self.directory = directory
         self.lock = threading.RLock()
@@ -374,13 +374,25 @@ class UsageLedger:
             "best_score": None,
         }
         self.external_event_ids: set[tuple[str, str]] = set()
+        admission_record = None
+        if admission_pricing is not None:
+            spend_cap = self.usd_limit if math.isfinite(self.usd_limit) else None
+            admission_record = {**copy.deepcopy(admission_pricing), "rule": ADMISSION_RULE, "spend_cap_usd": spend_cap,
+                                "token_cap": self.limits["model_tokens"], "request_cap": self.limits["model_requests"],
+                                "zero_cost_call_cap": ZERO_COST_MODEL_CALLS if spend_cap is not None else None,
+                                "simultaneous_calls": SIMULTANEOUS_MODEL_CALLS, "waiting_calls": WAITING_MODEL_CALLS}
+            refuse_non_finite(admission_record, "gateway.admission")
         private_directory(self.directory)
         self._reload()
         self.event_token = secrets.token_urlsafe(32)
         token_path = self.directory / EVENT_TOKEN_FILENAME
         with private_file(token_path) as output:
             output.write(self.event_token + "\n")
+        changed = admission_record is not None and self.admission != admission_record
+        self.admission = admission_record if admission_record is not None else self.admission
         self.flush_summary()
+        if changed:
+            self.emit(source="gateway", kind="gateway.admission", data=admission_record)
 
     def _reload(self) -> None:
         """Restore what an earlier gateway saved for this run, or refuse to start.
@@ -592,7 +604,8 @@ class UsageLedger:
         temporary = self.directory / ".summary.json.tmp"
         admission = {}
         if self.admission is not None:
-            overrun = round(max(0.0, self.usd_spent - self.usd_limit), 6) if math.isfinite(self.usd_limit) else None
+            cap = self.admission.get("spend_cap_usd")
+            overrun = round(max(0.0, self.usd_spent - cap), 6) if type(cap) in (int, float) else None
             admission["admission"] = {**self.admission, "overrun_usd": overrun}
         with private_file(temporary) as output:
             output.write(json.dumps(

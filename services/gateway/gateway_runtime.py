@@ -39,7 +39,6 @@ from gateway_reservations import bounded_request
 from gateway_errors import GatewayPolicyError, recovery
 from gateway_security import SecretFilter, ResponseLimitExceeded, MAX_RESPONSE_BYTES, safe_provider_error
 import gateway_pricing
-import gateway_usage
 from gateway_pricing import (
     pricing_for_request,
     request_budget_tokens,
@@ -48,7 +47,6 @@ from gateway_pricing import (
 )
 from gateway_request_policy import validate_model_headers, validate_model_request, validate_model_transport
 from gateway_usage import (
-    ADMISSION_RULE,
     METRICS,
     SIMULTANEOUS_MODEL_CALLS,
     WAITING_MODEL_CALLS,
@@ -218,21 +216,12 @@ class Gateway:
         self.ledger = UsageLedger(
             self.run_id,
             Path(os.environ.get("TESTBED_USAGE_DIR", "/var/lib/testbed/usage")),
+            admission_pricing={
+                "largest_call_tokens": {"input": gateway_pricing.LARGEST_CALL_INPUT_TOKENS,
+                                        "output": gateway_pricing.LARGEST_CALL_OUTPUT_TOKENS},
+                "dearest_call_usd": dearest, "headroom_usd": headroom,
+            },
         )
-        spend_cap = self.ledger.usd_limit if math.isfinite(self.ledger.usd_limit) else None
-        self.ledger.record_admission({
-            "rule": ADMISSION_RULE,
-            "spend_cap_usd": spend_cap,
-            "token_cap": self.ledger.limits["model_tokens"],
-            "request_cap": self.ledger.limits["model_requests"],
-            "zero_cost_call_cap": gateway_usage.ZERO_COST_MODEL_CALLS if spend_cap is not None else None,
-            "simultaneous_calls": SIMULTANEOUS_MODEL_CALLS,
-            "waiting_calls": WAITING_MODEL_CALLS,
-            "largest_call_tokens": {"input": gateway_pricing.LARGEST_CALL_INPUT_TOKENS,
-                                    "output": gateway_pricing.LARGEST_CALL_OUTPUT_TOKENS},
-            "dearest_call_usd": dearest,
-            "headroom_usd": headroom,
-        })
         set_active_ledger(self.ledger)
         if selection:
             log_event("model.access", **access, models=sorted(pairs))

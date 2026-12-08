@@ -151,8 +151,7 @@ def _dearest_call_usd(pricing: dict[str, Any]) -> Decimal:
         tiers.append(long_context)
     costs = []
     for tier in tiers:
-        input_rate = max(Decimal(str(rate if rate is not None else tier["input_per_mtok"]))
-                         for rate in (tier.get(field) for field in INPUT_RATE_FIELDS))
+        input_rate = max(Decimal(str(rate)) for field in INPUT_RATE_FIELDS if (rate := tier.get(field)) is not None)
         output_rate = Decimal(str(tier["output_per_mtok"]))
         costs.append((LARGEST_CALL_INPUT_TOKENS * input_rate + LARGEST_CALL_OUTPUT_TOKENS * output_rate) / 1_000_000)
     return max(costs)

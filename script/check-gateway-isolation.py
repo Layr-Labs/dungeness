@@ -229,7 +229,7 @@ assert usage['model_accounting_state']=='settled' and usage['model_requests']==9
 assert usage['normalized_usd']>0
 events=[json.loads(line) for line in Path('/var/lib/testbed/usage/events.jsonl').read_text().splitlines()]
 admission_events=[event for event in events if event['kind']=='gateway.admission']
-assert len(admission_events)==1 and admission_events[0]['sequence']==1, 'VERIFY: run summary missed the admission record'
+assert len(admission_events)==1 and admission_events[0]['sequence']==1, 'VERIFY: event journal missed the gateway.admission record'
 admission=saved.get('admission')
 assert (admission and admission['rule']=='actual-spend-admission-v2'
         and admission['simultaneous_calls']==4 and admission['request_cap'] is None

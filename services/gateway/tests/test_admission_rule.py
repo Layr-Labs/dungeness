@@ -107,13 +107,31 @@ class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
             await replacement.client.aclose()
             self.assertEqual([event for event in journal_events(path) if event["kind"] == "gateway.admission"],
                              events[:1])
-            with patch.dict(os.environ, {"MAX_MODEL_USD": "21"}):
+            replacement.ledger.add_model_usd(22.)
+            writes = []
+            write_summary = usage.UsageLedger._write_summary_locked
+
+            def capture_summary(ledger):
+                write_summary(ledger)
+                saved = json.loads((path / "summary.json").read_text())["admission"]
+                count = sum(event["kind"] == "gateway.admission" for event in journal_events(path))
+                writes.append((saved, count))
+
+            with patch.dict(os.environ, {"MAX_MODEL_USD": "21"}), patch.object(
+                usage.UsageLedger, "_write_summary_locked", capture_summary,
+            ):
                 replacement = gateway_runtime.Gateway()
                 await replacement.client.aclose()
+            expected = {**data, "spend_cap_usd": 21., "overrun_usd": 1.}
+            self.assertEqual(json.loads((path / "summary.json").read_text())["admission"], expected)
             records = [event for event in journal_events(path) if event["kind"] == "gateway.admission"]
             self.assertEqual(len(records), 2)
             self.assertEqual(records[0], events[0])
             self.assertEqual(records[1]["data"], {**data, "spend_cap_usd": 21.})
+            with patch.dict(os.environ, {"MAX_MODEL_USD": "23"}):
+                usage.UsageLedger(replacement.run_id, path)
+            self.assertEqual(json.loads((path / "summary.json").read_text())["admission"], expected)
+            self.assertEqual(writes, [(expected, 1)])
 
     async def test_uncapped_run_with_an_unpriced_allowlist_records_null_amounts(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
@@ -275,8 +293,14 @@ class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
             ledger = usage.UsageLedger("admission-values", path)
             with self.assertRaisesRegex(ValueError, "gateway.admission"):
                 ledger.record_admission({"largest_call_tokens": {"input": float("nan")}})
+            with self.assertRaisesRegex(ValueError, "gateway.admission"):
+                ledger.record_admission({"largest_call_tokens": (float("nan"),)})
             self.assertIsNone(ledger.admission)
             self.assertFalse((path / "events.jsonl").exists())
+            unused = path / "unused"
+            with self.assertRaisesRegex(ValueError, "gateway.admission"):
+                usage.UsageLedger(ledger.run_id, unused, admission_pricing={"headroom_usd": (float("nan"),)})
+            self.assertFalse(unused.exists())
             record = {"largest_call_tokens": {"input": 1_000_000}}
             ledger.record_admission(record)
             record["largest_call_tokens"]["input"] = 1
