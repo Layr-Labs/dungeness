@@ -754,13 +754,17 @@ def seed(root, name):
                 '            "model_requests": None if math.isfinite(self.usd_limit)\n'
                 '                              else int(os.environ["MAX_MODEL_REQUESTS"]),',
                 '            "model_requests": int(os.environ["MAX_MODEL_REQUESTS"]),')
-    elif name == "provider-bill-stops-funded-run":
+    elif name == "missing-bill-stops-funded-run":
         replace(root, "services/gateway/gateway_runtime.py",
-                "            budget_usd = usd",
+                "            budget_usd = billed_usd if provider == 'openrouter' and billed_usd is not None else usd",
                 "            budget_usd = billed_usd if provider == 'openrouter' else usd")
+        replace(root, "services/gateway/gateway_runtime.py",
+                "            accounted = bool(usage)",
+                "            accounted = bool(usage) and budget_usd is not None")
+    elif name == "known-bill-ignored-on-funded-run":
         replace(root, "services/gateway/gateway_usage.py",
-                "            return self.usd_limit - self.usd_spent",
-                "            return self.usd_limit - max(self.usd_spent, self.budget_usd_spent)")
+                "            return self.usd_limit - max(self.usd_spent, self.budget_usd_spent)",
+                "            return self.usd_limit - self.usd_spent")
     elif name == "missing-admission-summary":
         replace(root, "services/gateway/gateway_usage.py",
                 "        if self.admission is not None:",
@@ -782,7 +786,8 @@ FAULTS = {
     "fragile-run-reader": "AssertionError: VERIFY: finalization raised on damaged run files",
     "unguarded-finalization": "AssertionError: VERIFY: interrupted finalization left the run without a terminal status",
     "request-count-stops-funded-run": "AssertionError: VERIFY: a request count stopped a run with money left",
-    "provider-bill-stops-funded-run": "AssertionError: VERIFY: a provider bill stopped a run with list-price money left",
+    "missing-bill-stops-funded-run": "AssertionError: VERIFY: a missing provider bill lookup stopped a funded run",
+    "known-bill-ignored-on-funded-run": "AssertionError: VERIFY: a known provider bill above budget did not stop the run",
     "missing-admission-summary": "AssertionError: VERIFY: run summary missed the admission record",
 }
 

@@ -63,7 +63,7 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(maximum, 4)
             self.assertAlmostEqual(runtime.ledger.usd_spent, 10.923481)
             self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .897302)
-            self.assertEqual(runtime.ledger.budget_usd_spent, runtime.ledger.usd_spent)
+            self.assertAlmostEqual(runtime.ledger.budget_usd_spent, 10.034591 + .897302)
             self.assertEqual(runtime.ledger.counts['model_requests'], 10)
             self.assertFalse(runtime.ledger.model_inflight)
             self.assertFalse(runtime.model_waiters)
@@ -74,6 +74,11 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reply.status_code, 200, reply.text)
 
     async def test_queued_requests_recheck_spend_and_record_all_inflight_overrun(self):
+        for input_tokens, list_price_spend, list_price_overrun in ((200, .004, 0), (20000, .4, .15)):
+            with self.subTest(input_tokens=input_tokens):
+                await self.check_queued_requests_after_spend_cap(input_tokens, list_price_spend, list_price_overrun)
+
+    async def check_queued_requests_after_spend_cap(self, input_tokens, list_price_spend, list_price_overrun):
         async with harness(max_usd=".25") as (client, runtime, _):
             release = asyncio.Event()
             entered = []
@@ -82,7 +87,7 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 entered.append(request)
                 await release.wait()
                 return httpx.Response(200, json={'id': 'gen-synthetic', 'output': [],
-                    'usage': {'input_tokens': 20000, 'cost': .1}})
+                    'usage': {'input_tokens': input_tokens, 'cost': .1}})
 
             await self.mock(runtime, upstream)
             body = request_body('openrouter', 'responses')
@@ -96,7 +101,7 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(*jobs, return_exceptions=True)
             self.assertEqual(len(entered), 4)
             self.assertEqual([reply.status_code for reply in replies[:4]], [200] * 4)
-            self.assertAlmostEqual(runtime.ledger.usd_spent, .4)
+            self.assertAlmostEqual(runtime.ledger.usd_spent, list_price_spend)
             self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .4)
             self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .4)
             for reply in replies[4:]:
@@ -110,9 +115,9 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
             summary = runtime.ledger.directory / 'summary.json'
             admission = json.loads(summary.read_text())['admission']
             self.assertEqual(admission['spend_cap_usd'], .25)
-            self.assertEqual(admission['overrun_usd'], .15)
+            self.assertEqual(admission['overrun_usd'], list_price_overrun)
             replaced = UsageLedger(runtime.run_id, runtime.ledger.directory)
-            self.assertAlmostEqual(replaced.usd_spent, .4)
+            self.assertAlmostEqual(replaced.usd_spent, list_price_spend)
             self.assertAlmostEqual(replaced.budget_usd_spent, .4)
             self.assertEqual(json.loads(summary.read_text())['admission'], admission)
             with self.assertRaises(BudgetExceeded) as stop:

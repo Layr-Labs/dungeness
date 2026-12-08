@@ -674,7 +674,9 @@ to disable one inherited from a custom policy. In a run spec,
 `budget.max_model_tokens: null` explicitly disables the policy ceiling.
 The gateway represents an unlimited token allowance as JSON `null` in `/status`.
 On funded runs, `limits.model_requests` and `remaining.model_requests` are
-`null`. The `remaining.budget_usd` field subtracts settled list-price spend.
+`null`. The `remaining.budget_usd` field subtracts the higher of two totals.
+One uses list prices for every call. The other uses known OpenRouter bills and
+list prices for all other calls, including calls whose bill lookup failed.
 
 ## Access-route discovery
 

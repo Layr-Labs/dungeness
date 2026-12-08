@@ -448,7 +448,7 @@ class Gateway:
                     upstream_request_id, billed_usd, billing_source = upstream_generation_id, None, 'unavailable'
             if accounting_basis == "transport_not_sent":
                 billed_usd, billing_source = 0.0, "transport_not_sent"
-            budget_usd = usd
+            budget_usd = billed_usd if provider == 'openrouter' and billed_usd is not None else usd
             self.ledger.add_model_usage(
                 billed_tokens=billed_tokens,
                 normalized_usd=usd,
@@ -534,7 +534,7 @@ class Gateway:
                     "model": model,
                     **usage,
                     "billed_tokens": billed_tokens,
-                    # model_usd/usd remain the normalized budget values for
+                    # model_usd/usd remain the list-price totals for
                     # compatibility with existing run summaries. billed_usd is
                     # null for subscription traffic with no per-request invoice.
                     "usd": usd,
