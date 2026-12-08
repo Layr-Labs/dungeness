@@ -77,6 +77,32 @@ class AdmissionPricingTests(unittest.TestCase):
 
 
 class AdmissionRuleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_overrun_uses_known_openrouter_bill_when_higher_than_list_price(self):
+        for list_price, bill in ((0.90, 1.20), (1.20, 0.001)):
+            with self.subTest(list_price=list_price, bill=bill), tempfile.TemporaryDirectory() as directory, patch.dict(
+                os.environ, {
+                    "TESTBED_USAGE_DIR": directory, "MAX_MODEL_USD": "1", "MAX_MODEL_TOKENS": "",
+                    "DUNGENESS_ALLOWED_MODELS": '[["openrouter","anthropic/claude-opus-5.5"]]',
+                },
+            ), patch.object(gateway_runtime, "ACCESS_SELECTION", {}):
+                path = Path(directory)
+                summary = path / "summary.json"
+                runtime = Gateway()
+                await runtime.client.aclose()
+                runtime.ledger.add_model_usage(
+                    billed_tokens=3, normalized_usd=list_price, billed_usd=bill, budget_usd=bill,
+                )
+                with self.assertRaises(usage.BudgetExceeded) as stop:
+                    runtime.ledger.check_model_budget()
+                self.assertEqual(stop.exception.code, "model_budget_exhausted")
+                self.assertEqual(json.loads(summary.read_text())["admission"]["overrun_usd"], 0.2)
+
+                usage.UsageLedger(runtime.run_id, path)
+                self.assertEqual(json.loads(summary.read_text())["admission"]["overrun_usd"], 0.2)
+                replacement = Gateway()
+                await replacement.client.aclose()
+                self.assertEqual(json.loads(summary.read_text())["admission"]["overrun_usd"], 0.2)
+
     async def test_gateway_writes_one_admission_record_and_an_identical_restart_adds_none(self):
         config = gateway_runtime.DEFAULT_MODEL_ACCESS["openrouter"]
         selection = {"openrouter": {"endpoint": config["upstream_default"],
