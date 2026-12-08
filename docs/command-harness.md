@@ -97,11 +97,13 @@ remaining `runtime.continuation.max_resumes` and time. Normal nonzero exits fail
 No automatic host-failure recovery is implied.
 
 All agents in a run share four active model calls and sixteen waiting places.
-Once the budget is reached, new
-calls stop; already-running calls finish and can overshoot the budget. Missing
-accounting stops admission. Spending and pending calls survive gateway restarts.
-See [shared model admission](gateway-request-policy.md#shared-model-spending-and-simultaneous-requests)
-for queue limits, retryable errors and the distinction from a strict provider bill cap.
+The gateway tracks two spending totals. One uses list prices for every call.
+The other uses known OpenRouter bills and falls back to list prices for the
+rest. New calls stop when either total reaches the dollar cap. Running calls
+finish and can go over the cap. Missing usage stops new calls. Spending and
+pending calls survive gateway restarts. See
+[shared model admission](gateway-request-policy.md#shared-model-spending-and-simultaneous-requests)
+for queue limits and retryable errors.
 
 ## Required request-error handling
 

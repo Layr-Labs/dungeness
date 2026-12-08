@@ -444,7 +444,7 @@ class Gateway:
                     upstream_request_id, billed_usd, billing_source = upstream_generation_id, None, 'unavailable'
             if accounting_basis == "transport_not_sent":
                 billed_usd, billing_source = 0.0, "transport_not_sent"
-            budget_usd = billed_usd if provider == 'openrouter' else usd
+            budget_usd = billed_usd if provider == 'openrouter' and billed_usd is not None else usd
             self.ledger.add_model_usage(
                 billed_tokens=billed_tokens,
                 normalized_usd=usd,
@@ -530,7 +530,7 @@ class Gateway:
                     "model": model,
                     **usage,
                     "billed_tokens": billed_tokens,
-                    # model_usd/usd remain the normalized budget values for
+                    # model_usd/usd remain the list-price totals for
                     # compatibility with existing run summaries. billed_usd is
                     # null for subscription traffic with no per-request invoice.
                     "usd": usd,
@@ -573,13 +573,14 @@ class Gateway:
                 status=status,
                 usage=usage,
             )
-            self.ledger.finish_model(request_id, accounted=bool(usage) and budget_usd is not None)
+            accounted = bool(usage)
+            self.ledger.finish_model(request_id, accounted=accounted)
             if failure_category:
                 log_event("model_recovery_required", request_id=request_id,
                     code=failure_category, stage=failure_stage,
                     upstream_request_sent=getattr(request.state, "upstream_request_sent", None),
-                    accounting_complete=bool(usage) and budget_usd is not None,
-                    **recovery("provider_accounting_incomplete" if not usage or budget_usd is None
+                    accounting_complete=accounted,
+                    **recovery("provider_accounting_incomplete" if not accounted
                                else failure_category,
                                retryable=getattr(request.state, "transport_not_sent", False),
                                action=None if getattr(request.state, "transport_not_sent", False) else "inspect_partial_response"))

@@ -37,7 +37,7 @@ class ReservationTests(unittest.TestCase):
                             json={**body, 'tools':[{'type':'web_search'}]})
                         self.assertEqual(reply.status_code, 400)
                         self.assertEqual(len(calls), 2)
-                        runtime.ledger.usd_limit = runtime.ledger.budget_usd_spent
+                        runtime.ledger.usd_limit = runtime.ledger.usd_spent
                         reply = await client.post(route('openrouter', 'responses'), json=body)
                         self.assertEqual(reply.json()['code'], 'model_budget_exhausted')
         asyncio.run(run())

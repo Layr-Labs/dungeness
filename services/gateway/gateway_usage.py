@@ -628,7 +628,7 @@ class UsageLedger:
                         name: (None if self.limits[name] is None else max(0, self.limits[name] - self.counts[name]))
                         for name in self.limits
                     },
-                    "budget_usd": (None if usd_limit is None else round(max(0.0, usd_limit - self.budget_usd_spent), 9)),
+                    "budget_usd": (None if usd_limit is None else round(max(0.0, self.available_model_usd()), 9)),
                     "normalized_usd": (
                         None
                         if usd_limit is None

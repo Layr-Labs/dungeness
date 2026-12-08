@@ -10,6 +10,7 @@ import httpx
 
 from gateway_provider_cost import amount, openrouter_charge, response_charge
 from gateway_usage import UsageLedger, BudgetExceeded
+from test_request_policy import harness, request_body, route
 
 
 class ProviderCostTests(unittest.TestCase):
@@ -96,17 +97,77 @@ class ProviderCostTests(unittest.TestCase):
                     for identity in ('gen-a', 'gen-b')))
         self.assertEqual(asyncio.run(run()), [('gen-a', 0.2, 'openrouter_generation'), ('gen-b', 0.7, 'openrouter_generation')])
 
-    def test_actual_charge_controls_budget_and_missing_cost_stops_admission(self):
+    def test_a_bill_from_generation_lookup_stops_admission(self):
+        async def run():
+            async with harness(max_usd="1") as (client, runtime, _):
+                body = request_body("openrouter", "responses")
+                url = route("openrouter", "responses")
+
+                def upstream(request):
+                    if request.method == "GET":
+                        self.assertEqual(request.url.params["id"], "gen-fixture")
+                        return httpx.Response(200, json={"data": {
+                            "id": "gen-fixture", "model": body["model"], "total_cost": 1.01}})
+                    return httpx.Response(200, json={"id": "gen-fixture", "output": [], "usage": {"input_tokens": 200}})
+
+                runtime.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+                first = await client.post(url, json=body)
+                self.assertEqual(first.status_code, 200, first.text)
+                usage = json.loads((runtime.ledger.directory / "summary.json").read_text())["usage"]
+                self.assertEqual(usage["normalized_usd"], .001)
+                self.assertEqual(usage["billed_usd"], 1.01)
+                self.assertEqual(usage["budget_usd"], 1.01)
+                second = await client.post(url, json=body)
+                self.assertEqual(second.status_code, 429, second.text)
+                self.assertEqual(second.json()["code"], "model_budget_exhausted")
+        asyncio.run(run())
+
+    def test_a_known_bill_stops_admission_for_a_pinned_provider(self):
+        asyncio.run(self.check_spend_cutoff(1.01, 200, .001))
+
+    def test_list_price_stops_admission_when_the_provider_bill_is_lower(self):
+        asyncio.run(self.check_spend_cutoff(.001, 200_000, 1.0))
+
+    async def check_spend_cutoff(self, billed_usd, prompt_tokens, normalized_usd):
+        async with harness(max_usd="1") as (client, runtime, _):
+            routing = {"only": ["priciest"], "allow_fallbacks": False}
+            body = {**request_body("openrouter", "chat/completions"), "provider": routing}
+            url = route("openrouter", "chat/completions")
+
+            def upstream(request):
+                self.assertEqual(json.loads(request.content)["provider"], routing)
+                return httpx.Response(200, json={"id": "gen-fixture", "choices": [], "usage": {
+                    "prompt_tokens": prompt_tokens, "completion_tokens": 0, "cost": billed_usd}})
+
+            runtime.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+            first = await client.post(url, json=body)
+            self.assertEqual(first.status_code, 200, first.text)
+            second = await client.post(url, json=body)
+            self.assertEqual(second.status_code, 429, second.text)
+            self.assertEqual(second.json()["code"], "model_budget_exhausted")
+            status = (await client.get("/status")).json()
+            self.assertEqual(status["usage"]["normalized_usd"], normalized_usd)
+            self.assertEqual(status["usage"]["billed_usd"], billed_usd)
+            self.assertEqual(status["usage"]["budget_usd"], billed_usd)
+            self.assertEqual(status["remaining"]["budget_usd"], 0.0)
+            replaced = UsageLedger(runtime.run_id, runtime.ledger.directory)
+            self.assertEqual(replaced.status()["remaining"]["budget_usd"], 0.0)
+            with self.assertRaises(BudgetExceeded) as stop:
+                replaced.admit_model("after-restart")
+            self.assertEqual(stop.exception.code, "model_budget_exhausted")
+
+    def test_a_missing_budget_debit_still_stops_ledger_admission(self):
         env = {'MAX_SEARCHES': '0', 'MAX_FETCHES': '0', 'MAX_MODEL_REQUESTS': '100',
                'MAX_MODEL_TOKENS': '', 'MAX_MODEL_USD': '1'}
         with patch.dict(os.environ, env), tempfile.TemporaryDirectory() as directory:
-            for name, actual in [('known', 1.01), ('unknown', None)]:
-                ledger = UsageLedger(name, Path(directory)/name)
-                ledger.admit_model('first')
-                ledger.add_model_usage(billed_tokens=3, normalized_usd=0.001,
-                                       billed_usd=actual, budget_usd=actual)
-                ledger.finish_model('first', accounted=actual is not None)
-                with self.assertRaises(BudgetExceeded): ledger.admit_model('second')
-                usage = json.loads((ledger.directory/'summary.json').read_text())['usage']
-                self.assertEqual(usage['normalized_usd'], 0.001)
-                self.assertEqual(usage['billed_usd'], actual)
+            ledger = UsageLedger("unknown", Path(directory))
+            ledger.admit_model('first')
+            ledger.add_model_usage(billed_tokens=3, normalized_usd=0.001,
+                                   billed_usd=None, budget_usd=None)
+            ledger.finish_model('first', accounted=False)
+            with self.assertRaises(BudgetExceeded) as stop:
+                ledger.admit_model('second')
+            self.assertEqual(stop.exception.code, 'model_accounting_incomplete')
+            usage = json.loads((ledger.directory/'summary.json').read_text())['usage']
+            self.assertEqual(usage['normalized_usd'], 0.001)
+            self.assertIsNone(usage['billed_usd'])

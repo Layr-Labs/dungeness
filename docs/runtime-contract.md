@@ -102,3 +102,7 @@ cutoff to users; see [request policy](gateway-request-policy.md#shared-model-spe
 
 On funded runs, `/status`
 reports `limits.model_requests` and `remaining.model_requests` as `null`.
+The `remaining.budget_usd` field subtracts the higher of two totals. One uses
+list prices for every call. The other uses known OpenRouter bills and falls
+back to list prices for the rest. See the
+[gateway request policy](gateway-request-policy.md#shared-model-spending-and-simultaneous-requests).

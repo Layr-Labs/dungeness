@@ -84,6 +84,7 @@ class ModelQueueHTTPTests(unittest.IsolatedAsyncioTestCase):
                     await until(lambda: not runtime.model_waiters and not runtime.ledger.model_inflight)
                     self.assertEqual(entered, ['active', 'live'])
                     self.assertEqual(runtime.ledger.counts['model_requests'], 2)
+                    self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .2)
                     self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .2)
                 finally:
                     release.set()
@@ -126,6 +127,7 @@ class ModelQueueHTTPTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(calls), 1)
                     self.assertFalse(runtime.ledger.model_accounting_incomplete)
                     self.assertEqual(runtime.ledger.counts['model_tokens'], 3)
+                    self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .1)
                     self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .1)
                 finally:
                     release.set()
