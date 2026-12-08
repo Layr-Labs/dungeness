@@ -754,6 +754,13 @@ def seed(root, name):
                 '            "model_requests": None if math.isfinite(self.usd_limit)\n'
                 '                              else int(os.environ["MAX_MODEL_REQUESTS"]),',
                 '            "model_requests": int(os.environ["MAX_MODEL_REQUESTS"]),')
+    elif name == "provider-bill-stops-funded-run":
+        replace(root, "services/gateway/gateway_runtime.py",
+                "            budget_usd = usd",
+                "            budget_usd = billed_usd if provider == 'openrouter' else usd")
+        replace(root, "services/gateway/gateway_usage.py",
+                "            return self.usd_limit - self.usd_spent",
+                "            return self.usd_limit - max(self.usd_spent, self.budget_usd_spent)")
     else:
         raise ValueError(name)
 
@@ -771,6 +778,7 @@ FAULTS = {
     "fragile-run-reader": "AssertionError: VERIFY: finalization raised on damaged run files",
     "unguarded-finalization": "AssertionError: VERIFY: interrupted finalization left the run without a terminal status",
     "request-count-stops-funded-run": "AssertionError: VERIFY: a request count stopped a run with money left",
+    "provider-bill-stops-funded-run": "AssertionError: VERIFY: a provider bill stopped a run with list-price money left",
 }
 
 

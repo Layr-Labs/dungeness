@@ -102,3 +102,5 @@ cutoff to users; see [request policy](gateway-request-policy.md#shared-model-spe
 
 On funded runs, `/status`
 reports `limits.model_requests` and `remaining.model_requests` as `null`.
+The `remaining.budget_usd` field subtracts settled list-price spend. See the
+[gateway request policy](gateway-request-policy.md#shared-model-spending-and-simultaneous-requests).

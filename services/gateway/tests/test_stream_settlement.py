@@ -98,20 +98,19 @@ class SettlementTests(unittest.IsolatedAsyncioTestCase):
                     release.set()
                 self.assertEqual(await asyncio.wait_for(waiting, 2), terminal)
                 self.assertFalse(runtime.ledger.model_inflight)
-                self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .1)
+                self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .1)
                 # Start immediately on the terminal event, before consuming EOF.
                 second = await client.post(route('openrouter', 'responses'), json=request_body('openrouter', 'responses'))
                 self.assertEqual(second.status_code, 200, second.text)
-                self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .2)
+                self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .2)
                 async for _ in response.body_iterator:
                     pass
                 await asyncio.gather(*list(BACKGROUND_TASKS))
 
     async def test_unknown_or_exhausted_accounting_does_not_admit_next_turn(self):
         for usage, cost, expected_code in (
-            ({'input_tokens': 2, 'output_tokens': 1, 'total_tokens': 3}, 1., 'model_budget_exhausted'),
+            ({'input_tokens': 200000, 'output_tokens': 0, 'total_tokens': 200000}, .1, 'model_budget_exhausted'),
             (None, .1, 'model_accounting_incomplete'),
-            ({'input_tokens': 2, 'output_tokens': 1, 'total_tokens': 3}, None, 'model_accounting_incomplete'),
         ):
             async with harness() as (client, runtime, _):
                 runtime.ledger.usd_limit = 1
@@ -161,7 +160,7 @@ class SettlementTests(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 await asyncio.wait_for(asyncio.gather(*list(BACKGROUND_TASKS)), 2)
                 self.assertFalse(runtime.ledger.model_inflight)
-                self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .1)
+                self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .1)
                 self.assertEqual(runtime.ledger.counts['model_requests'], 1)
 
     async def test_interruption_does_not_invent_completion_or_free_unknown_spend(self):

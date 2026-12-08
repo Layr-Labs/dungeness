@@ -674,7 +674,7 @@ to disable one inherited from a custom policy. In a run spec,
 `budget.max_model_tokens: null` explicitly disables the policy ceiling.
 The gateway represents an unlimited token allowance as JSON `null` in `/status`.
 On funded runs, `limits.model_requests` and `remaining.model_requests` are
-`null`.
+`null`. The `remaining.budget_usd` field subtracts settled list-price spend.
 
 ## Access-route discovery
 

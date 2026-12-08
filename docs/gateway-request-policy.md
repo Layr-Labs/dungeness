@@ -227,11 +227,11 @@ drains after a client disconnect or stall. Cleanup allows up to five additional
 seconds to close upstream and twenty seconds to reconcile OpenRouter charges.
 Expiry records `upstream_request_deadline_exceeded` in the safe failure category;
 if streaming headers were already sent, consult retained accounting diagnostics.
-Complete usage already received is preserved and settled once. Missing usage or
-charges remain unknown and block further model admissions; a timeout is never
-assumed to mean free inference. The gateway does not restart research or retry
-paid inference automatically. Stopping the local connection cannot guarantee
-that a provider stops computation or billing immediately.
+The gateway settles complete usage once. Missing usage blocks further model calls.
+A missing OpenRouter bill leaves billed spend unknown. The gateway does not
+restart research or retry paid inference automatically. Stopping the local
+connection cannot guarantee that a provider stops computation or billing
+immediately.
 
 Harness SDKs and CLIs should disable automatic transport/stream retries. Let one
 recovery layer interpret the gateway's `run_action` and `retryable` receipt.
@@ -250,27 +250,25 @@ code runs locally and in hosted evaluations. Charges come from response
 shared-key balance deltas are never used for attribution. Lookup credentials stay
 inside the gateway, and the generation endpoint is not exposed to the harness.
 
-A missing charge remains unknown and blocks further model admissions. Actual
-charges and the existing normalized ceiling both constrain the run; in-flight
-requests can still exceed a cap. Other provider routes keep their existing
-accounting. Cost records are not proof that a solver-authored local trace is genuine.
+When the bill lookup fails, `billed_usd` stays unknown. A call with a complete usage
+receipt still settles at list price and counts toward the gateway's cutoff.
+Other provider routes keep their existing accounting. Cost records are not proof
+that a solver-authored local trace is genuine.
 
 ### Shared model spending and simultaneous requests
 
 Each run shares one spending ledger and **four active model calls** across all
 agents, providers and models.
 
-Admission uses actual accounted spending, not estimated input bytes, cache prices
-or maximum completion cost. When spending reaches the run budget, no new model
-calls start. Already-running calls finish and their complete usage is recorded.
+The gateway uses settled spend at normalized list prices. Once it reaches the
+dollar cap, new and waiting calls stop. Running calls finish and settle in full.
 **The budget is an admission cutoff, not a guaranteed maximum provider bill:**
 multiple in-flight calls can produce an overrun. An explicit token cap retains
 conservative token admission (including in-flight token holds); it does not
 reserve dollars. Temporary token pressure queues, while
 a request larger than the remaining token allowance is correctable. Without a
-token cap, there are no token holds. Missing or unresolved accounting blocks new calls. The ledger persists
-spending and pending request IDs across restarts; restarting cannot reset a budget
-or erase an unknown charge.
+token cap, there are no token holds. Missing usage blocks new calls. Spending
+and pending call IDs survive gateway restarts.
 
 A request count applies only when the run has no dollar cap. On a funded run,
 the gateway stops starting calls after 1,000 calls settle at zero list-price
@@ -318,7 +316,7 @@ HTTP status alone. Existing error envelopes remain compatible.
 | Provider rate limit or transient failure with settled accounting | `continue` | `true` | Retry with bounded backoff. |
 | Actual request/token/spend limit exhausted | `stop` | `false` | Stop inference; save and verify the best candidate. |
 | Credentials unavailable, authentication/access denied, or required operator configuration missing | `stop` | `false` | Preserve work and report the safe error/request ID. |
-| Unknown charges after dispatch, incomplete accounting, or cancellation | `stop` | `false` | Preserve work; inspect accounting/status. Do not start a paid replacement automatically. |
+| Missing usage after dispatch, incomplete accounting, or cancellation | `stop` | `false` | Preserve work; inspect accounting/status. Do not start a paid replacement automatically. |
 | Interrupted response with complete accounting | `continue` | `false` | Inspect the partial response; do not replay incomplete history or assume the operation completed. |
 
 `error_schema_version: 1`, `category`, `action`, and `request_id` accompany these

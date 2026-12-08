@@ -38,7 +38,7 @@ class ExplicitTokenCapTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual([r.status_code for r in replies], [200, 200])
                     self.assertEqual(len(entered), 2)
                     self.assertEqual(runtime.ledger.counts['model_tokens'], 40)
-                    self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .002)
+                    self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .002)
                     self.assertTrue(all(json.loads(request.content)['max_output_tokens'] == 16384
                                         for request in entered))
                     self.assertFalse(runtime.ledger.model_token_inflight)

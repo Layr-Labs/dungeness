@@ -628,7 +628,7 @@ class UsageLedger:
                         name: (None if self.limits[name] is None else max(0, self.limits[name] - self.counts[name]))
                         for name in self.limits
                     },
-                    "budget_usd": (None if usd_limit is None else round(max(0.0, usd_limit - self.budget_usd_spent), 9)),
+                    "budget_usd": (None if usd_limit is None else round(max(0.0, self.available_model_usd()), 9)),
                     "normalized_usd": (
                         None
                         if usd_limit is None
@@ -776,7 +776,7 @@ class UsageLedger:
     def available_model_usd(self):
         """Remaining accounted allowance; in-flight calls have unknown cost."""
         with self.lock:
-            return self.usd_limit - max(self.usd_spent, self.budget_usd_spent)
+            return self.usd_limit - self.usd_spent
 
     def check_model_budget(self):
         """Check accounted usage, including while a request waits for capacity."""

@@ -122,7 +122,7 @@ class Handler(BaseHTTPRequestHandler):
           'usage':{'input_tokens':120,'output_tokens':12},'diagnostic':echo}
   elif access == SECRETS['OPENROUTER_API_KEY']:
    reply={'id':'gen-fixture','choices':[{'message':{'role':'assistant','content':echo}}],
-          'usage':{'prompt_tokens':100,'completion_tokens':10,'cost':0.0001}}
+          'usage':{'prompt_tokens':100,'completion_tokens':10,'cost':2.0}}
   elif 'generateContent' in self.path:
    if access == SECRETS['VERTEX_ACCESS_TOKEN']:
     assert '/projects/sample-project/locations/global/publishers/google/' in self.path
@@ -208,7 +208,10 @@ for route in ('google','google-vertex'):
                    'generationConfig':{'maxOutputTokens':32}}).encode(),
   headers={'Content-Type':'application/json'})
  try: body=urllib.request.urlopen(r).read().decode()
- except urllib.error.HTTPError as error: raise AssertionError(route+': '+error.read().decode()) from error
+ except urllib.error.HTTPError as error:
+  body=error.read().decode()
+  assert 'model_budget_exhausted' not in body, 'VERIFY: a provider bill stopped a run with list-price money left'
+  raise AssertionError(route+': '+body) from error
  assert body.count('[REDACTED]')==1,body
 request=urllib.request.Request('http://localhost:8080/model/typesafe/v1/systemone',
  data=json.dumps({'model':'jev-1.14.0','state':'Candidate: 42',
@@ -224,6 +227,9 @@ usage=json.loads(summary.read_text())['usage']
 assert usage['model_accounting_state']=='settled' and usage['model_requests']==9
 assert usage['normalized_usd']>0
 events=[json.loads(line) for line in Path('/var/lib/testbed/usage/events.jsonl').read_text().splitlines()]
+openrouter=[event['data'] for event in events if event['kind']=='model.accounting'
+            and event['data']['provider']=='openrouter']
+assert len(openrouter)==1 and openrouter[0]['billed_usd']==2.0 and openrouter[0]['normalized_usd']<0.01
 jev=[event['data'] for event in events if event['kind']=='model.accounting'
      and event['data']['provider']=='typesafe']
 assert len(jev)==1 and abs(jev[0]['normalized_usd']-0.00000504)<1e-12
