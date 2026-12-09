@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -41,6 +42,37 @@ VERIFIERS_ROOT = REPOSITORY_ROOT / "verifiers"
 ADAPTERS_ROOT = REPOSITORY_ROOT / "adapters"
 RUNS_ROOT = REPOSITORY_ROOT / "runs"
 GATEWAY_ROOT = REPOSITORY_ROOT / "services/gateway"
+STATELESS_SIDECAR_CONTRACT = "stateless-evaluator-v1"
+
+
+def require_stateless_sidecar_contract(serve_path: Path) -> None:
+    """Require an explicit stateless sidecar contract before staging a run."""
+    if not serve_path.is_file():
+        raise ValueError(f"evaluator sidecar is missing: {serve_path}")
+    try:
+        tree = ast.parse(serve_path.read_text(encoding="utf-8"), filename=str(serve_path))
+    except (OSError, SyntaxError, UnicodeDecodeError) as error:
+        raise ValueError(f"cannot read evaluator sidecar {serve_path}: {error}") from None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            targets = [node.target.id]
+            value = node.value
+        else:
+            continue
+        if (
+            "SIDECAR_CONTRACT" in targets
+            and isinstance(value, ast.Constant)
+            and value.value == STATELESS_SIDECAR_CONTRACT
+        ):
+            return
+    raise ValueError(
+        f"evaluator sidecar {serve_path} does not declare "
+        f"SIDECAR_CONTRACT = {STATELESS_SIDECAR_CONTRACT!r}; "
+        "gateway-mediated evaluation requires a compatible stateless evaluator"
+    )
 sys.path.insert(0, str(GATEWAY_ROOT))
 from model_access import MODEL_ACCESS, DEFAULT_MODEL_ACCESS, credential_requirements, gateway_base_url, upstream_model
 from access_selection import resolve_model, model_selections, selection_evidence
@@ -1611,7 +1643,11 @@ def build_compose(
                     "CMD",
                     "python3",
                     "-c",
-                    f"import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({{}})).open('http://localhost:{dev_scorer['port']}/healthz', timeout=2)",
+                    (
+                        "import json, urllib.request; "
+                        f"doc = json.load(urllib.request.build_opener(urllib.request.ProxyHandler({{}})).open('http://localhost:{dev_scorer['port']}/healthz', timeout=2)); "
+                        f"assert isinstance(doc, dict) and doc.get('status') == 'ok' and doc.get('contract') == {STATELESS_SIDECAR_CONTRACT!r}"
+                    ),
                 ],
                 "interval": "2s",
                 "timeout": "5s",
@@ -2238,6 +2274,7 @@ def build_task(
                              "the historical world-map split evaluator has been retired.")
         if set(evaluation) != {"mode"}:
             raise ValueError("Unsupported task evaluation fields; split-case configuration is retired.")
+        require_stateless_sidecar_contract(verifier_dir / "serve.py")
         sidecar_mode = "full-benchmark"
 
     render_root = Path(tempfile.mkdtemp(prefix=f"dungeness-{run_id}-"))

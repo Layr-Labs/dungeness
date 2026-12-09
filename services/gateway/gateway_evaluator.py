@@ -36,7 +36,8 @@ STATUS_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 ALLOWED_CONTENT_TYPES = frozenset({"application/octet-stream", "application/x-tar"})
 DEFAULT_MAX_SOURCE_BYTES = 16 * 1024 * 1024
 MAX_SOURCE_BYTES_CEILING = 32 * 1024 * 1024
-MAX_EVALUATOR_RESPONSE_BYTES = 16 * 1024 * 1024
+# JSON escaping can expand up to 8 MiB of valid UTF-8 source up to 6x (~48 MiB).
+MAX_EVALUATOR_RESPONSE_BYTES = 64 * 1024 * 1024
 MAX_RETAINED_CANDIDATE_BYTES = 8 * 1024 * 1024
 MAX_RETAINED_CANDIDATE_FILES = 2000
 MAX_DETAIL_CHARS = 65536
@@ -428,7 +429,11 @@ class EvaluatorProxy:
                     or not SHA256_RE.fullmatch(candidate_sha256)
                 ):
                     raise ValueError("Invalid candidate_sha256.")
-                if status == "ok" and retained is not None:
+                if status == "ok":
+                    if retained is None:
+                        raise ValueError(
+                            "Passing evaluation requires retained_candidate from a stateless-evaluator-v1 sidecar."
+                        )
                     validate_and_retain_candidate(
                         self.gateway.ledger.directory, retained, candidate_sha256
                     )

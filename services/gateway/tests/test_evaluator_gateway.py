@@ -47,6 +47,49 @@ class EvaluatorSettingsTests(unittest.TestCase):
                 ledger.assert_not_called()
                 client.assert_not_called()
 
+    def test_compiler_requires_stateless_sidecar_contract_and_healthcheck(self) -> None:
+        from dungeness import compiler
+        import yaml
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            legacy_serve = root / "legacy_serve.py"
+            legacy_serve.write_text("USAGE_DIR = '/var/lib/testbed/usage'\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "stateless-evaluator-v1"):
+                compiler.require_stateless_sidecar_contract(legacy_serve)
+
+            stateless_serve = root / "serve.py"
+            stateless_serve.write_text(
+                'SIDECAR_CONTRACT = "stateless-evaluator-v1"\n', encoding="utf-8"
+            )
+            compiler.require_stateless_sidecar_contract(stateless_serve)
+
+            compose = yaml.safe_load(
+                compiler.build_compose(
+                    "contract-check-run",
+                    {"historical_cutoff": {}},
+                    {
+                        "web": {"searches": 0, "fetches": 0},
+                        "model": {"requests": 5, "total_tokens": 1000},
+                    },
+                    dev_scorer={"port": 8090, "context": "eval-sidecar", "submissions": 5},
+                    provider="openai",
+                    max_usd=1,
+                    command_policy={
+                        "models": [
+                            {
+                                "provider": "openai",
+                                "request_model": "gpt-6-astra",
+                                "base_url": "http://gateway:8080/model/openai/v1",
+                            }
+                        ]
+                    },
+                )
+            )
+            health_cmd = " ".join(compose["services"]["dev-scorer"]["healthcheck"]["test"])
+            self.assertIn("stateless-evaluator-v1", health_cmd)
+            self.assertNotIn("volumes", compose["services"]["dev-scorer"])
+
 
 class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
     async def test_unconfigured_evaluator_returns_404(self) -> None:
@@ -72,7 +115,11 @@ class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
     async def test_opaque_forwarding_strips_credentials_retains_snapshots_and_orders_events(
         self,
     ) -> None:
-        files = {"mod.rs": "pub fn point_add() {}\n", "helper/sub.rs": "pub const K: u32 = 7;\n"}
+        files = {
+            "mod.rs": "mod arithmetic;\npub fn point_add() {}\n",
+            "arithmetic.rs": "pub mod mul;\n",
+            "arithmetic/mul.rs": "pub const K: u32 = 7;\n",
+        }
         c_digest = candidate_digest(files)
         seen_requests: list[httpx.Request] = []
 
@@ -312,12 +359,19 @@ class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
                     await release_slow.wait()
                 else:
                     await three_entered.wait()
+                files = {"mod.rs": f"pub const N: usize = {idx};\n"}
+                digest = candidate_digest(files)
                 return httpx.Response(
                     200,
                     json={
                         "status": "ok",
                         "score": idx * 10,
-                        "candidate_sha256": f"{idx:064x}",
+                        "candidate_sha256": digest,
+                        "retained_candidate": {
+                            "schema_version": 1,
+                            "candidate_sha256": digest,
+                            "files": files,
+                        },
                     },
                 )
             finally:
@@ -374,6 +428,12 @@ class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         bad_cases = [
+            # Legacy scorer omitting retained_candidate on passing status
+            {
+                "status": "ok",
+                "score": 1,
+                "candidate_sha256": candidate_digest({"mod.rs": "legacy"}),
+            },
             # Digest mismatch
             {
                 "status": "ok",
@@ -424,9 +484,83 @@ class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
                             resp = await client.post("/evaluator/score", content=b"candidate")
                             self.assertEqual(resp.status_code, 502)
                             self.assertFalse((Path(folder) / "passing-candidates").exists())
+                            events = [
+                                json.loads(line)
+                                for line in (Path(folder) / "events.jsonl").read_text().splitlines()
+                                if line.strip()
+                            ]
+                            eval_statuses = [
+                                e["data"]["status"]
+                                for e in events
+                                if e.get("source") == "evaluator"
+                                and e.get("kind") == "evaluation.completed"
+                            ]
+                            self.assertEqual(eval_statuses, ["error"])
                 finally:
                     await runtime.evaluator.aclose()
                     await runtime.client.aclose()
+
+    async def test_ascii_escaped_unicode_snapshot_exceeding_16mib_is_retained(self) -> None:
+        # ~6 MiB of 2-byte UTF-8 comment text expands 3x to ~18 MiB when ensure_ascii=True.
+        unicode_comment = "// " + ("α" * 1500) + "\n"  # 3004 UTF-8 bytes -> 9006 ASCII-escaped bytes
+        large_source = (unicode_comment * 2000) + "pub fn build() {}\n"  # ~6.0 MiB UTF-8
+        self.assertLess(len(large_source.encode("utf-8")), 8 * 1024 * 1024)
+        files = {"mod.rs": large_source}
+        digest = candidate_digest(files)
+        escaped_body = json.dumps(
+            {
+                "status": "ok",
+                "score": 99,
+                "candidate_sha256": digest,
+                "retained_candidate": {
+                    "schema_version": 1,
+                    "candidate_sha256": digest,
+                    "files": files,
+                },
+            },
+            ensure_ascii=True,
+        ).encode("ascii")
+        self.assertGreater(len(escaped_body), 16 * 1024 * 1024)
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ,
+            {
+                "TESTBED_RUN_ID": "large-unicode-run",
+                "TESTBED_USAGE_DIR": folder,
+                "DUNGENESS_EVALUATOR_PORT": "8090",
+                "DUNGENESS_MAX_SUBMISSIONS": "5",
+            },
+        ):
+            runtime = Gateway()
+            await runtime.evaluator.aclose()
+            runtime.evaluator.client = httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(
+                        200,
+                        content=escaped_body,
+                        headers={"content-type": "application/json"},
+                    )
+                ),
+                follow_redirects=False,
+            )
+            try:
+                with patch.object(gateway, "gateway", runtime):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=gateway.app),
+                        base_url="http://gateway",
+                    ) as client:
+                        resp = await client.post("/evaluator/score", content=b"tar-archive")
+                        self.assertEqual(resp.status_code, 200, resp.text)
+                        self.assertEqual(resp.json()["candidate_sha256"], digest)
+                        retained_file = Path(folder) / "passing-candidates" / f"{digest}.json"
+                        self.assertTrue(retained_file.is_file())
+                        self.assertEqual(
+                            json.loads(retained_file.read_text(encoding="utf-8"))["files"]["mod.rs"],
+                            large_source,
+                        )
+            finally:
+                await runtime.evaluator.aclose()
+                await runtime.client.aclose()
 
 
 if __name__ == "__main__":

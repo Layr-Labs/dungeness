@@ -26,18 +26,23 @@ sys.path.insert(0, str(ROOT / 'src'))
 from dungeness.compiler import build_compose
 
 SERVER = '''from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
-import json,os,socket
+import hashlib,json,os,socket
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args):pass
  def do_GET(self):
-  body=TASK if self.path=='/task' else (b'public-fixture' if self.path=='/task/files/paper.txt' else RUN.encode())
+  if self.path=='/healthz' and PORT==8090:
+   body=b'{"status":"ok","contract":"stateless-evaluator-v1"}'
+  else:
+   body=TASK if self.path=='/task' else (b'public-fixture' if self.path=='/task/files/paper.txt' else RUN.encode())
   self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
  def do_POST(self):
-  self.rfile.read(int(self.headers.get('Content-Length','0')))
+  raw=self.rfile.read(int(self.headers.get('Content-Length','0')))
   if PORT==8081: assert self.headers.get('authorization')=='Bearer '+CANARY
   if PORT==8090:
    assert 'authorization' not in {k.lower() for k in self.headers.keys()}
-   body=json.dumps({'status':'ok','score':42,'note':RUN}).encode()
+   txt=raw.decode()
+   cd=hashlib.sha256(b'mod.rs\\0'+raw+b'\\0').hexdigest()
+   body=json.dumps({'status':'ok','score':42,'note':RUN,'candidate_sha256':cd,'retained_candidate':{'schema_version':1,'candidate_sha256':cd,'files':{'mod.rs':txt}}}).encode()
   else:
    body=json.dumps({'run':RUN,'output_text':'synthetic result','usage':{'input_tokens':100,'output_tokens':10}}).encode()
   self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
