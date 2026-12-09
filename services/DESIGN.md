@@ -73,7 +73,7 @@ See [model-access terminology](../docs/model-access.md) and
 | `gateway_usage.py`, `gateway_pricing.py` | Actual-spend ledger, canonical events, limits, and reference pricing. |
 | `gateway_provider_cost.py` | Provider-reported charge extraction and bounded OpenRouter generation lookups. |
 | `gateway_errors.py`, `gateway_history_diagnostics.py` | Recovery decisions (`STOP_CODES`) and safe structural diagnostics. |
-| `gateway_security.py` | Bounded I/O (`MAX_ACTIVE_REQUESTS`), literal credential redaction, and safe provider errors. |
+| `gateway_security.py` | Bounded I/O (`MAX_ACTIVE_REQUESTS`, `MAX_ACTIVE_EVALUATOR_REQUESTS`), literal credential redaction, and safe provider errors. |
 | `gateway_web.py` | Compatibility helpers for historical web records; no outbound web implementation. |
 
 Implementation modules do not import `gateway.py`. Historical exports remain

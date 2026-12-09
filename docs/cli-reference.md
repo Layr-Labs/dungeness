@@ -337,7 +337,8 @@ finished runs:
 ```
 
 A run creates internal and outbound Docker networks, with an additional private
-network when an assigned problem service is present, plus run-scoped images.
+network when an assigned problem service or evaluation sidecar is present, plus
+run-scoped images.
 `run` removes these by default, including after an interrupt. Use `--keep-images`
 or `runtime.keep_images: true` only for debugging. Orphaned networks can exhaust
 Docker's address pools; the preflight estimates capacity for default pools, while
@@ -480,11 +481,14 @@ has a schema version, source, event kind, run-local sequence number,
 - model requests, including the effective prompt and tool definitions;
 - provider-visible reasoning summaries or `reasoning_content`;
 - complete model response events, tool calls and usage;
-- evaluator scores with the cumulative normalized USD at that point; and
+- evaluator scores (`evaluation.completed`, with the cumulative normalized USD at that point) and malformed-input refunds (`evaluation.refunded`); and
 - historical web, knowledge-base and research-state records, when reading older runs.
 
-Trusted sidecars submit events to the gateway's authenticated internal
-collector; the agent container cannot read the collector token. `summary.json`
+In compiled runs, only the gateway mounts `usage/`: it mediates requests to the
+stateless `dev-scorer` on `problem_internal`, retains hash-verified passing
+candidates under `usage/passing-candidates/`, and writes evaluation events
+directly (its `/internal/events` collector remains gated by `usage/.event-token`,
+which is never mounted into `main`, `problem` or `dev-scorer`). `summary.json`
 is an atomically refreshed derived cache of current usage and evaluation state.
 
 The event log never records authorization headers or provider credentials. It

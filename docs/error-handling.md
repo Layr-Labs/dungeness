@@ -133,17 +133,25 @@ return plain `{"error": "..."}` JSON payloads (separate from the model recovery
 schema):
 
 - **`400`:** Invalid query parameters, unsupported `Content-Type` (must be
-  `application/octet-stream` or `application/x-tar`), missing/oversized payload,
-  or a sidecar `400` for an invalid candidate archive. A sidecar `400` refunds
-  the admitted submission slot.
+  `application/octet-stream` or `application/x-tar`), missing/oversized payload
+  (`DUNGENESS_EVALUATOR_MAX_SOURCE_BYTES`, default 16 MiB, ceiling 32 MiB; HTTP
+  middleware caps request bodies at 32 MiB, or 1 KiB on `/evaluator/status`,
+  returning `413`), or a sidecar `400` for an invalid candidate archive. A
+  sidecar `400` refunds the admitted submission slot (`evaluation.refunded`).
 - **`404`:** No evaluator sidecar is assigned to the run.
-- **`429`:** Evaluation queue is full (retryable; sends `Retry-After: 5`) or
-  `submission budget exhausted` (stop submitting evaluations).
-- **`499` / `503`:** Request cancelled before dispatch (`499`) or gateway is
-  stopping (`503`).
-- **`502` / `504`:** Sidecar failure, invalid/oversized response (`502`), or
-  evaluation timeout (`504`). Both consume the submission and record an
-  `evaluation.completed` event with `status: "error"` or `"timeout"`.
+- **`429`:** Evaluation queue (`DUNGENESS_EVALUATOR_MAX_WAITERS`, default 16,
+  ceiling 32) or active evaluator HTTP pool (`MAX_ACTIVE_EVALUATOR_REQUESTS = 48`)
+  is full (retryable; sends `Retry-After: 5`), or `submission budget exhausted`
+  (records `evaluation.completed` with `status: "budget_rejected"`; stop
+  submitting evaluations).
+- **`499` / `503`:** Request cancelled/disconnected while waiting for a slot
+  (`499`, no submission consumed; mid-flight cancellation after dispatch records
+  `status: "cancelled"`) or gateway is stopping (`503`).
+- **`502` / `504`:** Sidecar failure, invalid/oversized (> 64 MiB) response, or
+  passing (`ok`/`valid`) response missing a finite score or verified
+  `retained_candidate` (`502`); or evaluation timeout (`504`,
+  `DUNGENESS_EVALUATOR_TIMEOUT_SECONDS`). Both consume the submission and record
+  an `evaluation.completed` event with `status: "error"` or `"timeout"`.
 
 ## Testing recovery
 

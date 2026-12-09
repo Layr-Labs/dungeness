@@ -82,14 +82,29 @@ model_access:
   task file containing `schema_version`, `instruction`, `workspace`, `models`
   with gateway `base_url`, `model`, `execution`, `resume`, `output_log`, and
   `remaining_seconds`), `DUNGENESS_WORKSPACE`, `DUNGENESS_AGENT_DEADLINE_EPOCH`,
-  and `DUNGENESS_AGENT_TIMEOUT_SEC`. Subagents may be ordinary processes or
-  threads in the container; all model traffic shares the run's gateway
-  allowlist, budget, and concurrency envelope.
-- **Evaluation:** `evaluate --json PATH` uploads candidate bytes (a file or
-  directory) to the challenge-owned eval sidecar and prints its structured
-  response; workers need not overwrite one shared path. Sidecar concurrency is
-  challenge-owned. Evaluator and gateway logs are the authoritative evidence,
-  not harness logs.
+  and `DUNGENESS_AGENT_TIMEOUT_SEC`, alongside container variables
+  `TESTBED_GATEWAY_URL` (`http://gateway:8080`) and optional `CANDIDATE_PATH`,
+  `DEV_SCORER_URL` (`http://gateway:8080/evaluator`), and
+  `DUNGENESS_PROBLEM_URL` (`http://gateway:8080/task`). Subagents may be
+  ordinary processes or threads in the container; all model traffic shares the
+  run's gateway allowlist, budget, and concurrency envelope.
+- **Evaluation:** `evaluate [--json] [PATH]` (defaulting to `CANDIDATE_PATH`)
+  uploads candidate bytes (`application/octet-stream` for a file or
+  `application/x-tar` for a directory, up to
+  `DUNGENESS_EVALUATOR_MAX_SOURCE_BYTES`, default 16 MiB, ceiling 32 MiB) to
+  `POST $DEV_SCORER_URL/score` (`http://gateway:8080/evaluator/score`) and
+  prints the structured response; workers need not overwrite one shared path.
+  `run-status` queries `/status` and `/evaluator/status` (`submissions_used`,
+  `submissions_limit`, `submissions_remaining`, `best_score`, and
+  `max_parallel_evaluations`). The gateway enforces the submission cap
+  (`DUNGENESS_MAX_SUBMISSIONS`, default 200; sidecar HTTP 400 archive rejections
+  are refunded) and parallel evaluation limit (`budget.evaluation.max_parallel`
+  / `DUNGENESS_MAX_PARALLEL_EVALUATIONS` in `1..16`, default 1, with a bounded
+  FIFO wait queue of `DUNGENESS_EVALUATOR_MAX_WAITERS`, default 16, ceiling 32),
+  forwards opaque bytes to the stateless `dev-scorer` on `problem_internal`,
+  retains hash-verified passing snapshots under `usage/passing-candidates/`, and
+  records ordered evaluation events. Gateway and verifier records are the
+  authoritative evidence, not harness logs.
 - **Logs and signals:** The runner merges stdout and stderr into
   `/logs/agent/harness-output-<attempt>.txt` (capped at 64 MiB with a companion
   `.coverage.json`), forwards `SIGTERM`/`SIGINT` to the process group

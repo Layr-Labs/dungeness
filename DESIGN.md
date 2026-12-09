@@ -583,6 +583,7 @@ runs/<namespace>/<run-id>/
   usage/
     events.jsonl
     summary.json
+    passing-candidates/  # hash-verified passing candidate snapshots
   debug/
     harbor-task/     # only with --keep-render
 ```
@@ -615,20 +616,26 @@ normalized USD snapshot needed to plot score against cost without joining
 separate logs. `usage/summary.json` is an atomically refreshed derived cache,
 not another raw event stream.
 
-Trusted sidecars send events to an authenticated, internal-only gateway
-collector. Its random token (`.event-token`) is written to the shared usage
-volume (never mounted into the agent container) and removed at gateway shutdown.
+`usage/` is mounted only in the gateway container — never in `main`, `problem`,
+or `dev-scorer`. In compiled runs (`gateway-mediated-evaluator-v1`), `dev-scorer`
+runs statelessly on `problem_internal` (`SIDECAR_CONTRACT = "stateless-evaluator-v1"`)
+without `usage/`, `.event-token`, or egress: the gateway mediates
+`/evaluator/status` and `/evaluator/score`, validates and atomically retains
+passing candidate snapshots under `usage/passing-candidates/<candidate_sha256>.json`,
+and commits sequenced `evaluation.completed` and `evaluation.refunded` events
+directly.
+
 Provider authorization headers are never part of event payloads. OpenAI
 reasoning summaries are recorded when returned, but raw hidden chain-of-thought
 is unavailable. Accepted provider-visible history is retained in its supported
 protocol; the gateway does not translate between protocols. Older records can
 also contain retired web and research-state events.
 
-If the collector is unavailable after a sidecar action has completed, that
-trusted sidecar appends the same schema under a file lock with `sequence: null`
-and evaluator completions include the latest readable usage snapshot. Fallback
-writes are idempotent by `(source, event_id)`; normal collected events always
-have an integer sequence.
+The gateway retains its authenticated `/internal/events` collector
+(`X-Dungeness-Event-Token` from `usage/.event-token`, removed at gateway
+shutdown), and ledger reload replays historical `sequence: null` fallback writes
+idempotently by `(source, event_id)`; normal gateway-recorded events always have
+an integer `sequence`.
 
 `dungeness prune <run-id>` permanently removes an unreferenced local run. It
 does not yet implement catalog retention, publication, or artifact garbage

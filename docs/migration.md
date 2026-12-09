@@ -108,6 +108,7 @@ model or account. Official Grok API access is now a separate `xai` route using
 | External search/fetch or `web_search.mode: optional` | External web is disabled. Legacy access-only aliases resolve to disabled; web endpoints return HTTP 410. |
 | Schema-v1 scaffolds with problem-specific preparation | Use [declarative schema-v2 scaffolds](scaffolds.md). |
 | World-map split evaluator | Supply a challenge-owned evaluator for the intended full task. |
+| Stateful evaluation sidecars on `agent_internal` (direct `usage/` mount or missing `SIDECAR_CONTRACT`) | Declare `SIDECAR_CONTRACT = "stateless-evaluator-v1"` in `serve.py` (reporting `{"status": "ok", "contract": "stateless-evaluator-v1"}` on `/healthz` and returning `retained_candidate` on passing evaluations); the gateway mediates `/evaluator/status` and `/evaluator/score` over `problem_internal` (`gateway-mediated-evaluator-v1`). |
 | Direct Kimi Code/Moonshot routes | These route IDs remain retired. A different supported route needs its own account and explicit model selection. |
 
 Rejection messages and historical record readers remain for compatibility.
