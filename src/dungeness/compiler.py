@@ -1622,8 +1622,8 @@ def build_compose(
                 budget.get("evaluation", {}).get("max_parallel", 1),
             )
         )
-        if type(dev_scorer.get("max_parallel_evaluations", 1)) is bool or not 1 <= parallel_evaluations <= 3:
-            raise ValueError("Parallel evaluation limit must be 1..3")
+        if type(dev_scorer.get("max_parallel_evaluations", 1)) is bool or not 1 <= parallel_evaluations <= 16:
+            raise ValueError("Parallel evaluation limit must be 1..16")
         if metric_direction not in {"minimize", "maximize"}:
             raise ValueError("Metric direction must be minimize or maximize")
         document["networks"].setdefault("problem_internal", isolated_internal_network())

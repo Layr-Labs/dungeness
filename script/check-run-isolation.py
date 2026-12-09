@@ -208,7 +208,7 @@ assert get('http://127.0.0.1:8092/healthz').decode()==RUN
 assert get('http://[::1]:8092/healthz').decode()==RUN
 assert get('http://gateway:8080/healthz')
 assert get('http://gateway:8080/task/files/paper.txt')==b'public-fixture'
-assert json.loads(get('http://gateway:8080/evaluator/status'))=={'best_score':None,'submissions_limit':10,'submissions_remaining':10,'submissions_used':0}
+assert json.loads(get('http://gateway:8080/evaluator/status'))=={'best_score':None,'max_parallel_evaluations':1,'submissions_limit':10,'submissions_remaining':10,'submissions_used':0}
 r=urllib.request.Request('http://gateway:8080/evaluator/score',data=b'candidate-bytes',headers={'Content-Type':'application/octet-stream','Authorization':'Bearer must-not-forward'})
 scored=json.load(opener.open(r,timeout=10))
 assert (scored['run_id'],scored['status'],scored['score'],scored['submissions_remaining'],scored['note'])==(RUN,'ok',42,9,RUN),scored

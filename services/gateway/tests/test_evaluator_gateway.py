@@ -33,7 +33,7 @@ class EvaluatorSettingsTests(unittest.TestCase):
             {"DUNGENESS_EVALUATOR_PORT": "70000"},
             {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_MAX_SUBMISSIONS": "-1"},
             {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_MAX_PARALLEL_EVALUATIONS": "0"},
-            {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_MAX_PARALLEL_EVALUATIONS": "4"},
+            {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_MAX_PARALLEL_EVALUATIONS": "17"},
             {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_EVALUATOR_DIRECTION": "sideways"},
             {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_EVALUATOR_TIMEOUT_SECONDS": "nan"},
             {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_EVALUATOR_MAX_SOURCE_BYTES": "0"},
@@ -192,6 +192,7 @@ class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
                                 "submissions_limit": 2,
                                 "submissions_remaining": 2,
                                 "best_score": None,
+                                "max_parallel_evaluations": 1,
                             },
                         )
 
@@ -303,6 +304,7 @@ class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
                                 "submissions_limit": 2,
                                 "submissions_remaining": 0,
                                 "best_score": 1200,
+                                "max_parallel_evaluations": 1,
                             },
                         )
 
@@ -420,6 +422,7 @@ class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
                         status = (await client.get("/evaluator/status")).json()
                         self.assertEqual(status["best_score"], 40)
                         self.assertEqual(status["submissions_used"], 4)
+                        self.assertEqual(status["max_parallel_evaluations"], 3)
             finally:
                 await runtime.evaluator.aclose()
                 await runtime.client.aclose()

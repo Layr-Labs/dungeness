@@ -77,9 +77,9 @@ def parse_evaluator_settings(environ: os._Environ[str] | dict[str, str]) -> dict
     try:
         max_parallel = int(raw_parallel)
     except ValueError:
-        raise ValueError("DUNGENESS_MAX_PARALLEL_EVALUATIONS must be 1..3.") from None
-    if not 1 <= max_parallel <= 3:
-        raise ValueError("DUNGENESS_MAX_PARALLEL_EVALUATIONS must be 1..3.")
+        raise ValueError("DUNGENESS_MAX_PARALLEL_EVALUATIONS must be 1..16.") from None
+    if not 1 <= max_parallel <= 16:
+        raise ValueError("DUNGENESS_MAX_PARALLEL_EVALUATIONS must be 1..16.")
 
     direction = environ.get("DUNGENESS_EVALUATOR_DIRECTION", "minimize").strip()
     if direction not in {"minimize", "maximize"}:
@@ -259,7 +259,12 @@ class EvaluatorProxy:
                 {"error": "Evaluator status does not accept query parameters."},
                 status_code=400,
             )
-        return JSONResponse(self.gateway.ledger.evaluation_status())
+        return JSONResponse(
+            {
+                **self.gateway.ledger.evaluation_status(),
+                "max_parallel_evaluations": self.max_parallel,
+            }
+        )
 
     async def _acquire_slot(self, request: Request) -> bool:
         """Wait for a parallel evaluation slot unless stopping or caller disconnected."""
