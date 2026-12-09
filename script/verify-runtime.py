@@ -763,8 +763,16 @@ def seed(root, name):
                 "            accounted = bool(usage) and budget_usd is not None")
     elif name == "known-bill-ignored-on-funded-run":
         replace(root, "services/gateway/gateway_usage.py",
-                "            return self.usd_limit - max(self.usd_spent, self.budget_usd_spent)",
-                "            return self.usd_limit - self.usd_spent")
+                "        return self.usd_limit - self.model_spend_usd()",
+                "        return self.usd_limit - self.usd_spent")
+    elif name == "missing-admission-summary":
+        replace(root, "services/gateway/gateway_usage.py",
+                "        if self.admission is not None:",
+                "        if False:")
+    elif name == "bill-overrun-ignored-in-summary":
+        replace(root, "services/gateway/gateway_usage.py",
+                "            overrun = round(max(0.0, self.model_spend_usd() - cap), 6) if cap is not None else None",
+                "            overrun = round(max(0.0, self.usd_spent - cap), 6) if cap is not None else None")
     else:
         raise ValueError(name)
 
@@ -784,6 +792,8 @@ FAULTS = {
     "request-count-stops-funded-run": "AssertionError: VERIFY: a request count stopped a run with money left",
     "missing-bill-stops-funded-run": "AssertionError: VERIFY: a missing provider bill lookup stopped a funded run",
     "known-bill-ignored-on-funded-run": "AssertionError: VERIFY: a known provider bill above budget did not stop the run",
+    "missing-admission-summary": "AssertionError: VERIFY: run summary missed the admission record",
+    "bill-overrun-ignored-in-summary": "AssertionError: VERIFY: run summary ignored known provider bill overrun",
 }
 
 

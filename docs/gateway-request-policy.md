@@ -260,10 +260,11 @@ that a solver-authored local trace is genuine.
 Each run shares one spending ledger and **four active model calls** across all
 agents, providers and models.
 
-The gateway tracks two spending totals. One uses list prices for every call.
-The other uses known OpenRouter bills and list prices for all other calls.
-When either total reaches the dollar cap, new and waiting calls stop. Running
-calls finish, and their final charges can take spending over the cap. An explicit
+The gateway tracks two totals for completed calls. One uses list prices for every
+call. The other uses known OpenRouter bills and falls back to list price when a
+bill lookup fails or no bill applies. When either total reaches the dollar cap,
+the gateway stops starting calls, including those already waiting. Active calls
+finish, and their final charges can take spending over the cap. An explicit
 token cap sets aside tokens for active calls. Requests can wait for those tokens
 to become available. If a request exceeds the remaining token allowance, the
 agent can make it smaller and retry. The dollar cap uses settled spending.
@@ -285,6 +286,16 @@ The gateway does not replay paid requests automatically.
 Model/tool/network restrictions, request-size and duration bounds remain enforced.
 Signed/encrypted history is preserved. Typed System One calls do not acquire
 unsupported output-token fields or exclusive dollar holds.
+
+The first event in a fresh run is `gateway.admission`. It records the rule and
+effective limits. A restart adds another event only if those settings change.
+The `admission` block in `summary.json` records the latest settings and how far
+the higher of list-price spending and known OpenRouter bills went over the cap.
+The recorded allowance covers four calls at the highest list-price cost among
+allowed models. Each call in
+that estimate has one million input tokens and 128,000 output tokens. Larger
+calls or provider bills can exceed that allowance. If the run has no dollar cap
+or the allowed models lack list prices, unavailable amounts appear as `null`.
 
 The gateway ignores older spec settings for parallel calls, bounded mode, the
 output ceiling and per-request dollar reservations. Older specs can still

@@ -48,6 +48,7 @@ from gateway_pricing import (
 from gateway_request_policy import validate_model_headers, validate_model_request, validate_model_transport
 from gateway_usage import (
     METRICS,
+    SIMULTANEOUS_MODEL_CALLS,
     WAITING_MODEL_CALLS,
     UsageLedger,
     BudgetExceeded,
@@ -211,9 +212,12 @@ class Gateway:
                 raise ValueError("Selected model access requires a matching model allowlist.")
             access = selection_evidence(DEFAULT_MODEL_ACCESS, selection)
         proxy = trusted_model_proxy()
+        dearest, headroom = gateway_pricing.admission_headroom_usd(self.allowed_models, SIMULTANEOUS_MODEL_CALLS)
         self.ledger = UsageLedger(
             self.run_id,
             Path(os.environ.get("TESTBED_USAGE_DIR", "/var/lib/testbed/usage")),
+            admission_pricing=(gateway_pricing.LARGEST_CALL_INPUT_TOKENS, gateway_pricing.LARGEST_CALL_OUTPUT_TOKENS,
+                               dearest, headroom),
         )
         set_active_ledger(self.ledger)
         if selection:

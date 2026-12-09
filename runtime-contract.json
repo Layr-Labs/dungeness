@@ -4,7 +4,7 @@
   "capabilities": [
     "command-harness-v1",
     "run-model-access-v1",
-    "actual-spend-admission-v1",
+    "actual-spend-admission-v2",
     "bounded-token-admission-v1",
     "priced-model-requests-v1",
     "cache-duration-accounting-v1",

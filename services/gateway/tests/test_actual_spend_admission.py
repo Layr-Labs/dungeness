@@ -74,6 +74,11 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reply.status_code, 200, reply.text)
 
     async def test_queued_requests_recheck_spend_and_record_all_inflight_overrun(self):
+        for input_tokens, list_price_spend in ((200, .004), (20000, .4)):
+            with self.subTest(input_tokens=input_tokens):
+                await self.check_queued_requests_after_spend_cap(input_tokens, list_price_spend)
+
+    async def check_queued_requests_after_spend_cap(self, input_tokens, list_price_spend):
         async with harness(max_usd=".25") as (client, runtime, _):
             release = asyncio.Event()
             entered = []
@@ -82,7 +87,7 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 entered.append(request)
                 await release.wait()
                 return httpx.Response(200, json={'id': 'gen-synthetic', 'output': [],
-                    'usage': {'input_tokens': 200, 'cost': .1}})
+                    'usage': {'input_tokens': input_tokens, 'cost': .1}})
 
             await self.mock(runtime, upstream)
             body = request_body('openrouter', 'responses')
@@ -96,7 +101,7 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(*jobs, return_exceptions=True)
             self.assertEqual(len(entered), 4)
             self.assertEqual([reply.status_code for reply in replies[:4]], [200] * 4)
-            self.assertAlmostEqual(runtime.ledger.usd_spent, .004)
+            self.assertAlmostEqual(runtime.ledger.usd_spent, list_price_spend)
             self.assertAlmostEqual(runtime.ledger.budget_usd_spent, .4)
             self.assertAlmostEqual(runtime.ledger.billed_usd_spent, .4)
             for reply in replies[4:]:
@@ -107,9 +112,14 @@ class ActualSpendAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(reply.headers['x-should-retry'], 'false')
                 self.assertFalse(reply.json()['diagnostic']['upstream_request_sent'])
             self.assertFalse(runtime.ledger.model_inflight)
+            summary = runtime.ledger.directory / 'summary.json'
+            admission = json.loads(summary.read_text())['admission']
+            self.assertEqual(admission['spend_cap_usd'], .25)
+            self.assertEqual(admission['overrun_usd'], .15)
             replaced = UsageLedger(runtime.run_id, runtime.ledger.directory)
-            self.assertAlmostEqual(replaced.usd_spent, .004)
+            self.assertAlmostEqual(replaced.usd_spent, list_price_spend)
             self.assertAlmostEqual(replaced.budget_usd_spent, .4)
+            self.assertEqual(json.loads(summary.read_text())['admission'], admission)
             with self.assertRaises(BudgetExceeded) as stop:
                 replaced.admit_model('after-restart')
             self.assertEqual(stop.exception.code, 'model_budget_exhausted')

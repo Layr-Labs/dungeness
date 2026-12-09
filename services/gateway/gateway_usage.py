@@ -325,6 +325,7 @@ class BudgetExceeded(RuntimeError):
         self.details = {**recovery(code, retryable=details.pop("retryable", False)), **details}
 
 
+ADMISSION_RULE = "actual-spend-admission-v2"
 SIMULTANEOUS_MODEL_CALLS = 4
 WAITING_MODEL_CALLS = 16
 ZERO_COST_MODEL_CALLS = 1000
@@ -338,7 +339,8 @@ class UsageLedger:
     The summary's usage fields are rounded for readers; exact_usd keeps the balance.
     """
 
-    def __init__(self, run_id: str, directory: Path):
+    def __init__(self, run_id: str, directory: Path, *,
+                 admission_pricing: tuple[int, int, float | None, float | None] | None = None):
         self.run_id = run_id
         self.directory = directory
         self.lock = threading.RLock()
@@ -365,19 +367,37 @@ class UsageLedger:
         self.billed_usd_spent = 0.0
         self.billed_usd_known = True
         self.event_sequence = 0
+        self.admission: dict[str, Any] | None = None
         self.evaluation = {
             "submissions_used": 0,
             "submissions_limit": None,
             "best_score": None,
         }
         self.external_event_ids: set[tuple[str, str]] = set()
+        admission_record = None
+        if admission_pricing is not None:
+            largest_input, largest_output, dearest_call_usd, headroom_usd = admission_pricing
+            spend_cap = self.usd_limit if math.isfinite(self.usd_limit) else None
+            admission_record = {
+                "rule": ADMISSION_RULE, "spend_cap_usd": spend_cap,
+                "token_cap": self.limits["model_tokens"], "request_cap": self.limits["model_requests"],
+                "zero_cost_call_cap": ZERO_COST_MODEL_CALLS if spend_cap is not None else None,
+                "simultaneous_calls": SIMULTANEOUS_MODEL_CALLS, "waiting_calls": WAITING_MODEL_CALLS,
+                "largest_call_tokens": {"input": largest_input, "output": largest_output},
+                "dearest_call_usd": dearest_call_usd, "headroom_usd": headroom_usd,
+            }
+            refuse_non_finite(admission_record, "gateway.admission")
         private_directory(self.directory)
         self._reload()
         self.event_token = secrets.token_urlsafe(32)
         token_path = self.directory / EVENT_TOKEN_FILENAME
         with private_file(token_path) as output:
             output.write(self.event_token + "\n")
+        changed = admission_record is not None and self.admission != admission_record
+        self.admission = admission_record if admission_record is not None else self.admission
         self.flush_summary()
+        if changed:
+            self.emit(source="gateway", kind="gateway.admission", data=admission_record)
 
     def _reload(self) -> None:
         """Restore what an earlier gateway saved for this run, or refuse to start.
@@ -512,6 +532,11 @@ class UsageLedger:
                     if seen:
                         self.external_event_ids.add(seen)
                     self._apply_event_state_locked(source, kind, data)
+                if (source, kind) == ("gateway", "gateway.admission"):
+                    refuse_non_finite(data, label)
+                    if data.get("spend_cap_usd") is not None:
+                        saved_usd(data["spend_cap_usd"], f"spend_cap_usd on {label}")
+                    self.admission = data
                 if (source, kind) != ("gateway", "model.accounting"):
                     continue
                 method = data.get("accounting_method")
@@ -574,6 +599,11 @@ class UsageLedger:
     def _write_summary_locked(self) -> None:
         # Replace the summary atomically so observers never see partial JSON.
         temporary = self.directory / ".summary.json.tmp"
+        admission = {}
+        if self.admission is not None:
+            cap = finite_number(self.admission.get("spend_cap_usd"))
+            overrun = round(max(0.0, self.model_spend_usd() - cap), 6) if cap is not None else None
+            admission["admission"] = {**self.admission, "overrun_usd": overrun}
         with private_file(temporary) as output:
             output.write(json.dumps(
                 {
@@ -591,6 +621,7 @@ class UsageLedger:
                         request_id: {"usd": usd, "tokens": self.model_token_inflight[request_id]}
                         for request_id, usd in self.model_inflight.items()
                     },
+                    **admission,
                 },
                 indent=2,
                 allow_nan=False,
@@ -773,10 +804,14 @@ class UsageLedger:
                 self.counts[name] -= 1  # An attempt that was never saved is not counted.
                 raise
 
+    def model_spend_usd(self) -> float:
+        """Accounted spend total that gates admission and overrun reporting."""
+        with self.lock:
+            return max(self.usd_spent, self.budget_usd_spent)
+
     def available_model_usd(self):
         """Remaining accounted allowance; in-flight calls have unknown cost."""
-        with self.lock:
-            return self.usd_limit - max(self.usd_spent, self.budget_usd_spent)
+        return self.usd_limit - self.model_spend_usd()
 
     def check_model_budget(self):
         """Check accounted usage, including while a request waits for capacity."""

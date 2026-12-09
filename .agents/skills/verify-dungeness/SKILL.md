@@ -39,6 +39,8 @@ The run file check copies an offline fixture, truncates the execution result and
 
 The same check interrupts finalization while reading the execution outcome and verifies that the interruption propagates after a failed status is saved. The `unguarded-finalization` fault skips that write and must fail at the interrupted run's terminal status assertion.
 
+The gateway isolation check expects one `gateway.admission` event at sequence 1 and checks the rule, call limits, headroom and overrun in the run summary. The `missing-admission-summary` fault removes the summary block and must fail with `VERIFY: run summary missed the admission record`. The `bill-overrun-ignored-in-summary` fault reports overrun from list-price spending alone and must fail with `VERIFY: run summary ignored known provider bill overrun`.
+
 # Evidence
 
 Read `.verify/evidence.json` for the latest `make verify` invocation. Read `.verify/verify/evidence.json` and `.verify/prove/evidence.json` for complete loop results. The corresponding directories hold redacted command logs. Compare the commit, image and fixture hashes, test counts, usage state, and fault assertions.
