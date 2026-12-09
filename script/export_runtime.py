@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES = {
     "dungeness", "README.md", "DESIGN.md", ".env.example", ".gitignore",
     ".gitattributes", "LICENSE", "LICENSE.md",
-    "docs/command-harness.md", "docs/core-architecture.md", "docs/runtime-distribution.md", "docs/cli-reference.md",
+    "docs/command-harness.md", "docs/architecture.md", "docs/runtime-distribution.md", "docs/cli-reference.md",
     "docs/quick-start.md", "docs/evaluation-events.md",
     "script/export_runtime.py", "runtime-contract.json",
     "pyproject.toml", "uv.lock",

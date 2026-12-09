@@ -58,4 +58,4 @@ make check
 [Harness error handling](docs/command-harness.md#required-request-error-handling) ·
 [Runtime restrictions](docs/gateway-request-policy.md#supported-model-requests) ·
 [Model selection](docs/integrating-model-access.md#selecting-models) ·
-[Core architecture](docs/core-architecture.md) · [Records and execution](DESIGN.md) · [Development guide](docs/development.md)
+[Architecture](docs/architecture.md) · [Records and execution](DESIGN.md) · [Development guide](docs/development.md)
