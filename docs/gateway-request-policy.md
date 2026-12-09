@@ -1,9 +1,10 @@
 # Gateway request policy
 
 This document specifies the gateway's request validation, generation limits,
-concurrency and spend admission, request deadlines, transport diagnostics, and
-error-recovery contract. For system topology and the high-level request
-lifecycle, see [runtime architecture](architecture.md).
+concurrency and spend admission, and request deadlines. For error recovery,
+zero-token rejection contracts, and transport diagnostics, see
+[error handling and recovery](error-handling.md). For system topology and the
+high-level request lifecycle, see [runtime architecture](architecture.md).
 
 Every inference route validates requests **before provider traffic or model
 admission** — in compiled command runs and standalone gateways alike, with or
@@ -261,39 +262,8 @@ headers until completion; configure first-byte and response timeouts
 accordingly. A client timeout or disconnect is not a gateway receipt and does
 not authorize a replacement generation — otherwise a client can time out and
 start another generation while the original is still running and consuming
-budget.
-
-### Transport diagnostics and interrupted streams
-
-When an upstream request or stream raises an exception, the gateway records safe
-`failure_category` and `failure_stage` fields on the `model.accounting` event
-(and emits `gateway.model_recovery_required`):
-
-- **`failure_category`:** `upstream_request_deadline_exceeded`,
-  `upstream_connect_timeout`, `upstream_read_timeout`,
-  `upstream_transport_timeout`, `upstream_response_too_large` (64 MiB limit),
-  `upstream_protocol_error`, `upstream_connection_error`, `gateway_cancelled`,
-  or `transport_failure_unknown`.
-- **`failure_stage`:** `upstream_request` (setup/headers), `upstream_stream`
-  (streaming), or `upstream_response_body` (non-streaming body read).
-
-These classify the observed boundary only; they do not establish whether the
-provider, network, or local infrastructure caused the failure. No exception
-message, URL, or credential is exposed.
-
-An HTTP 200 can precede a failed stream. `status: stream_interrupted` describes
-that transport outcome; `accounting_method` independently records whether usage
-was captured. A stream with trusted usage remains accounted even if transport
-subsequently fails. Without usage, accounting remains `unavailable`, further
-model admissions fail closed, and downstream verifiers must not treat the
-placeholder zero normalized cost as measured zero usage.
-
-The upstream reader continues draining after the harness disconnects (bounded by
-the request deadline) so final usage can still arrive on the same request.
-Separate later requests are not a reconciliation mechanism for a missing
-receipt; consumers must retain the incomplete state rather than estimate usage
-or mint receipts from it. Local harness tests cannot rule out future upstream
-interruptions.
+budget. For transport failure labels, interrupted streams, and disconnected
+drains, see [transport diagnostics](error-handling.md#transport-diagnostics-and-interrupted-streams).
 
 ## Shared model spending and simultaneous requests
 
@@ -338,106 +308,22 @@ the execution runtime to get this behavior; a documentation or client-only
 update does not change an older deployed gateway. The gateway never replays paid
 requests automatically.
 
-## Recovering from a rejected request
-
-A rejected request does **not** automatically end the research run. The gateway
-uses an explicit `STOP_CODES` list in
-[`gateway_errors.py`](../services/gateway/gateway_errors.py); all other errors
-leave the run open. Read the recovery fields in `diagnostic` (request/admission
-errors) or `error` (provider/transport-bound errors) rather than inferring
-recovery from HTTP status alone.
-
-| Case | `run_action` | `retryable` | Harness action |
-| --- | --- | --- | --- |
-| Invalid history, unsupported input/tool, unauthorized model, excessive output limit | `continue` | `false` | Correct the request, then continue the same run. |
-| Wait timeout (`model_concurrency_limit`), queue full (`model_queue_full`), or HTTP capacity full (`gateway_capacity`) | `continue` | `true` | Honor `Retry-After`; retry with bounded backoff. Not sent upstream. |
-| Connection/pool failure known to occur before dispatch | `continue` | `true` | Retry with bounded backoff. Failed attempt counts toward request limit. |
-| Provider rate limit or transient failure with settled accounting | `continue` | `true` | Retry with bounded backoff. |
-| Actual request/token/spend limit exhausted | `stop` | `false` | Stop inference; save and verify the best candidate. |
-| Credentials unavailable, auth/access denied, or required operator config missing | `stop` | `false` | Preserve work and report the safe error/request ID. |
-| Unknown charges after dispatch, incomplete accounting, or cancellation | `stop` | `false` | Preserve work; inspect accounting/status. Do not start a paid replacement automatically. |
-| Interrupted response with complete accounting | `continue` | `false` | Inspect the partial response; do not replay incomplete history or assume completion. |
-
-Every structured error includes `error_schema_version: 1`, `category`
-(`run_stopping`, `retryable`, or `correctable`), `run_action` (`stop` or
-`continue`), `action`, and `request_id`. `x-should-retry: false` prevents
-supported SDKs from blindly retrying permanent request errors; temporary
-admission pressure sends `x-should-retry: true` and `Retry-After: 1`. Unknown
-request errors are nonfatal but **not** permission to resend an unchanged
-request. Bound all retries by attempts and the run deadline; the gateway never
-retries inference on the harness's behalf.
-
-### Pre-generation zero-token rejections (`error_contract`)
-
-Whether a provider HTTP 400/429/529 rejection settles at zero tokens/credits
-depends on the route's validated `error_contract` in
-[`model-access.json`](../services/gateway/model-access.json)
-(`gateway_runtime.py:pre_generation_rejection`):
-
-- **`legacy` (default — `openai`, `openai-chatgpt`, `openrouter`, `google`, `google-vertex`, `xai`):**
-  Settles only complete JSON HTTP 400 `invalid_request_error` envelopes
-  (`{"error": {"type": "invalid_request_error", ...}}`). **Never settles HTTP
-  429 or 529 at zero cost** — those leave accounting incomplete unless usage is
-  reported.
-- **`anthropic` (`anthropic`, `claude-subscription`, `amazon-bedrock-claude`):**
-  Settles complete JSON HTTP 400 `invalid_request_error` and HTTP 429
-  `rate_limit_error`. An explicit `details: {"error_code": "enforced_spend_limit_reached"}`
-  returns `provider_usage_limit_reached`, `retryable: false`, and
-  `action: check_provider_limits`. See
-  [Anthropic errors](https://platform.claude.com/docs/en/api/errors) and
-  [rate limits](https://platform.claude.com/docs/en/api/rate-limits).
-- **`openai` (`amazon-bedrock-runtime`):** Settles complete JSON HTTP 400
-  `invalid_request_error` and HTTP 429 `rate_limit_error` / `tokens` / `requests`
-  (`rate_limit_exceeded`), or `insufficient_quota`
-  (`provider_usage_limit_reached`, `retryable: false`,
-  `action: check_provider_limits`).
-- **`typesafe` (`typesafe`):** Settles complete JSON HTTP 429
-  (`provider_rate_limited`) and HTTP 529 (`provider_unavailable`) envelopes with
-  a single `error`, `message`, or `detail` key. See
-  [Jev recovery](integrating-model-access.md#jev-with-chatgpt-subscription-access).
-
-HTTP status alone is never sufficient: unknown error bodies, interrupted
-responses, and routes without a matching contract still require accounting
-evidence. When a rejection is retryable, a valid numeric provider `Retry-After`
-(up to 7 days / 604,800 seconds) is forwarded without shortening it; honor that
-cooldown within the run deadline. Failed attempts still count toward the request
-limit, and any already-reported usage is retained.
-
-### Client responsibilities
-
-A gateway response cannot force an SDK or subprocess to resume; harness wrappers
-must catch request failures and follow this contract (see
-[required request-error handling](command-harness.md#required-request-error-handling)).
-Do not treat every HTTP 400 as fatal or every HTTP 429 as retryable. Clients
-must require a protocol completion event before considering streamed history
-complete, and must never silently strip signed/encrypted reasoning. If safe
-correction is impossible, retain the candidate and return an actionable harness
-error. `upstream_request_sent: true` records dispatch (not proof of provider
-receipt); `false` means a local rejection or known pre-dispatch transport
-failure.
+For rejected-request recovery, `error_contract` zero-token rejections, and
+harness client obligations, see [error handling and recovery](error-handling.md).
 
 ## Verification
 
-Run the core boundary suite and gateway tests offline (all upstream calls are
-mocked) before a paid end-to-end test:
+Run the core boundary suite offline (all upstream calls are mocked) before a
+paid end-to-end test:
 
 ```sh
 make check-core
-PYTHONPATH=services/gateway python -m unittest discover \
-  -s services/gateway/tests -p 'test_error_recovery.py'
-PYTHONPATH=services/gateway python -m unittest discover -s services/gateway/tests
 ```
 
-- `make check-core` exercises all registered inference routes with and without
-  model allowlists and with disabled/optional web budgets, asserting rejected
-  requests cause no upstream calls or charges; positive cases cover local
-  Codex/Claude-style tool histories, SDK loops, configured providers,
-  compaction, token counting, embeddings, and local model discovery.
-- `test_error_recovery.py` covers failure → correction → continuation, retained
-  accounting/work, budget pressure vs. exhaustion, provider errors, transport
-  uncertainty, and capability controls.
-- `test_command_gateway.py` checks interrupted streams with and without final
-  usage, safe failure labels, and unchanged admission behavior; `test_gateway.py`
-  covers usage capture after downstream disconnects, signed history round trips,
-  and accounting during shutdown. Add each newly observed failure as an offline
-  reproduction before running another research experiment.
+`make check-core` exercises all registered inference routes with and without
+model allowlists and with disabled/optional web budgets, asserting rejected
+requests cause no upstream calls or charges; positive cases cover local
+Codex/Claude-style tool histories, SDK loops, configured providers, compaction,
+token counting, embeddings, and local model discovery. For the focused
+error-recovery and transport-diagnostic suites, see
+[testing recovery](error-handling.md#testing-recovery).

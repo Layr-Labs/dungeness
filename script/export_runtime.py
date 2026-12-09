@@ -23,7 +23,7 @@ FILES = {
     "agents/README.md", "tasks/README.md", "run-specs/README.md",
     "checkpoints/README.md", "problems/README.md", "verifiers/README.md", "scaffolds/README.md",
     "docs/README.md", "script/README.md", "tools/README.md",
-    "docs/gateway-request-policy.md",
+    "docs/gateway-request-policy.md", "docs/error-handling.md",
     "docs/problem-service.md", "docs/runtime-contract.md", "docs/development.md", "docs/scaffolds.md",
     "docs/model-access.md", "docs/integrating-model-access.md", "docs/migration.md",
     "docs/network-isolation.md",

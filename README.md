@@ -55,7 +55,7 @@ make check
 [Model access and authentication](docs/model-access.md) ·
 [Integrate model access](docs/integrating-model-access.md) ·
 [Harness interface](docs/command-harness.md) ·
-[Harness error handling](docs/command-harness.md#required-request-error-handling) ·
+[Error handling](docs/error-handling.md) ·
 [Runtime restrictions](docs/gateway-request-policy.md#supported-model-requests) ·
 [Model selection](docs/integrating-model-access.md#selecting-models) ·
 [Architecture](docs/architecture.md) · [Records and execution](DESIGN.md) · [Development guide](docs/development.md)

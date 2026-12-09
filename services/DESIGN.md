@@ -11,9 +11,8 @@ For system topology, container isolation, and the request lifecycle, see
 [runtime architecture](../docs/architecture.md),
 [network isolation](../docs/network-isolation.md),
 [model access and authentication](../docs/model-access.md), and
-[gateway request policy](../docs/gateway-request-policy.md). Harness authors
-should start with
-[required request-error handling](../docs/command-harness.md#required-request-error-handling).
+[gateway request policy](../docs/gateway-request-policy.md). Harness authors should start with
+[error handling and recovery](../docs/error-handling.md).
 
 ## Ownership
 

@@ -36,7 +36,7 @@ class RuntimeDistributionTests(unittest.TestCase):
             "services/gateway/gateway.py", ".env.example",
             "services/gateway/model-access.json", "services/gateway/access_config.py",
             "runtime-contract.json", "pyproject.toml", "uv.lock",
-            "docs/gateway-request-policy.md",
+            "docs/gateway-request-policy.md", "docs/error-handling.md",
             "docs/problem-service.md", "docs/runtime-contract.md",
             "docs/model-access.md", "docs/integrating-model-access.md", "docs/migration.md",
             "docs/network-isolation.md",
@@ -103,7 +103,7 @@ class RuntimeDistributionTests(unittest.TestCase):
             self.assertIn("dungeness-runtime/docs/evaluation-events.md", names)
             for path in (
                 "docs/model-access.md", "docs/integrating-model-access.md", "docs/migration.md",
-                "docs/network-isolation.md",
+                "docs/network-isolation.md", "docs/error-handling.md",
                 "tools/validate-model-request.py",
             ):
                 self.assertIn(f"dungeness-runtime/{path}", names)

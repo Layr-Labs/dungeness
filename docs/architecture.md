@@ -157,7 +157,7 @@ sequenceDiagram
 
 Exact schemas, limits, deadlines and the harness recovery table are in the
 [request policy](gateway-request-policy.md) and
-[command harnesses](command-harness.md#required-request-error-handling).
+[error handling and recovery](error-handling.md).
 
 ## Evidence
 

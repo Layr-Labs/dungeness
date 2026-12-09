@@ -15,7 +15,7 @@ and [credential boundaries](model-access.md#credential-non-disclosure-and-contai
    credential. Real account credentials, login files and account discovery
    belong outside the harness; do not copy them into its source or image.
 3. Preserve streaming usage and tool history. Handle the gateway's structured
-   [recovery responses](command-harness.md#required-request-error-handling):
+   [recovery responses](error-handling.md):
    stop when instructed, retry with bounded backoff when permitted, and correct
    rejected requests before resending. Preserve the best evaluated candidate.
 4. Test a complete tool-call turn, recovery and cancellation using synthetic
@@ -129,7 +129,7 @@ with urllib.request.urlopen(request, timeout=60) as response:
 ```
 
 Use the other task entry's Responses URL for coding calls, and implement the
-[gateway recovery contract](command-harness.md#required-request-error-handling).
+[gateway recovery contract](error-handling.md).
 Jev's answer is research feedback, not the problem's trusted evaluator result.
 
 - **Supported**: native text/JSON `state` and Choice, Score and Noul questions
@@ -279,7 +279,7 @@ Responses client, not an AWS client signing InvokeModel/Converse requests.
 For failures, distinguish missing runtime support, AWS authentication/permission
 errors, model/region availability and gateway errors. Retain the safe error code
 and request ID, follow
-[gateway recovery](command-harness.md#required-request-error-handling), and never
+[gateway recovery](error-handling.md), and never
 request credentials or login-file contents in diagnostic reports. Local
 execution and OpenRSI remote evidence eligibility are separate; check the
 platform's current policy before promising remote submission.
