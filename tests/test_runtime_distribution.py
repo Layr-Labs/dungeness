@@ -31,7 +31,7 @@ class RuntimeDistributionTests(unittest.TestCase):
             "src/dungeness/execution/runner.py", "src/dungeness/execution/environments.py",
             "src/dungeness/execution/process.py", "src/dungeness/records.py",
             "agents/README.md", "tasks/README.md", "run-specs/README.md",
-            "docs/README.md", "script/README.md", "tools/README.md",
+            "docs/README.md", "docs/architecture.md", "script/README.md", "tools/README.md",
             "docs/quick-start.md", "docs/evaluation-events.md",
             "services/gateway/gateway.py", ".env.example",
             "services/gateway/model-access.json", "services/gateway/access_config.py",
@@ -97,6 +97,7 @@ class RuntimeDistributionTests(unittest.TestCase):
             self.assertIn("dungeness-runtime/src/dungeness/records.py", names)
             for directory in ("agents", "tasks", "run-specs", "docs", "script", "tools"):
                 self.assertIn(f"dungeness-runtime/{directory}/README.md", names)
+            self.assertIn("dungeness-runtime/docs/architecture.md", names)
             self.assertIn("dungeness-runtime/docs/runtime-contract.md", names)
             self.assertIn("dungeness-runtime/docs/quick-start.md", names)
             self.assertIn("dungeness-runtime/docs/evaluation-events.md", names)
