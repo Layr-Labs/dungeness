@@ -281,9 +281,13 @@ envelope across all providers and models:
   `retryable: true`, `run_action: continue`, and `action: retry_with_backoff`.
   Cancelled or disconnected waiters are removed. Waiting/rejected requests incur
   no provider charge and do not consume the model-request count.
-- **HTTP active-request cap:** The gateway middleware caps concurrent non-health
-  HTTP requests at **24** (`MAX_ACTIVE_REQUESTS`), returning `gateway_capacity`
-  (HTTP 429, `retryable: true`) when full.
+- **HTTP active-request cap:** The gateway middleware caps concurrent non-probe,
+  non-evaluator HTTP requests at **24** (`MAX_ACTIVE_REQUESTS`), returning
+  `gateway_capacity` (HTTP 429, `retryable: true`) when full. Probe endpoints
+  (`/healthz`, `/status`, `/metrics`, `/evaluator/status`) are exempt, and
+  `/evaluator/score` uses a separate **48**-request pool
+  (`MAX_ACTIVE_EVALUATOR_REQUESTS`) so queued evaluations never starve model
+  calls.
 
 Admission uses actual accounted spending, not estimated input bytes, cache
 prices, or maximum completion cost. When spending reaches the run budget, no new

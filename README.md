@@ -28,7 +28,7 @@ uv run --project /path/to/openrsi-space openrsi-space local run /path/to/harness
 
 This builds the harness and prepares the runtime without model calls. The `openrsi-space` CLI
 generates the run spec and service configuration. Follow the
-[local evaluation guide](https://github.com/Layr-Labs/openrsi-space/blob/main/docs/local-evaluation.md)
+[local setup and testing guide](https://github.com/Layr-Labs/openrsi-space/blob/main/docs/local-setup-and-testing.md)
 to supply model access and execute the run.
 
 For official evaluations, use the
