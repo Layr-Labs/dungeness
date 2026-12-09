@@ -1,11 +1,12 @@
 # Repository maintenance
 
-`check.py` runs the offline component suites; `export_runtime.py` exports only
-committed, allowlisted runtime files. Run `make check` from a full checkout.
+| Script | Purpose |
+| --- | --- |
+| `check.py` | Offline core, gateway and transcript suites; run through `make check`. |
+| `export_runtime.py` | Export committed, allowlisted runtime files; see [runtime distribution](../docs/runtime-distribution.md). |
+| `check-gateway-isolation.py` | Docker check of gateway credentials, redaction, mounts and hardening. |
+| `check-run-isolation.py` | Two simultaneous run topologies, host/other-run denial and own-run operation; run through `make check-run-isolation`. |
+| `check-google-client.py` | The pinned Google SDK against a local gateway and synthetic upstream. |
+| `verify-runtime.py`, `verify/` | End-to-end offline verification loop; run through `make verify` (`PROVE=1` adds fault assertions). |
 
-See [development](../docs/development.md) and
-[runtime distribution](../docs/runtime-distribution.md).
-
-`check-run-isolation.py` tests two simultaneous generated Docker topologies,
-including host/other-run denial and own-run inference/resources. Run it with
-`make check-run-isolation`; no paid model access is used.
+None of these uses paid model access. See [development](../docs/development.md).

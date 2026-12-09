@@ -29,7 +29,7 @@ checks are in [development](development.md).
 ## Credential-access changes
 
 The existing `provider` field, route IDs, gateway URLs and private input names
-are preserved. In documentation, use **access route**, not “connection,” for
+are preserved. In documentation, use **access route**, not "connection," for
 the selected service and authentication method.
 
 `dungeness providers --details` adds credential descriptions; `providers` without
@@ -90,11 +90,11 @@ just to make an old test pass. Keep fixture changes out of release artifacts.
 
 ## Removed bundled routes
 
-Grok subscription and MiniMax access routes and reference prices have been removed, including
-their OpenRouter model entries. Existing runs requiring them need their previous
-runtime pin; this revision does not fall back to another model or account.
-Official Grok API access is now a separate `xai` route using `TESTBED_XAI_API_KEY`;
-it does not restore subscription access. See
+Grok subscription and MiniMax access routes and reference prices have been
+removed, including their OpenRouter model entries. Existing runs requiring them
+need their previous runtime pin; this revision does not fall back to another
+model or account. Official Grok API access is now a separate `xai` route using
+`TESTBED_XAI_API_KEY`; it does not restore subscription access. See
 [Grok API setup](integrating-model-access.md#grok-api-access).
 
 ## Retired interfaces
@@ -114,17 +114,11 @@ Rejection messages and historical record readers remain for compatibility.
 Removing an old active feature does not authorize deleting earlier run artifacts.
 Replay historical implementations at their original source revision.
 
-## Documentation and tooling changes
+## Offline request checker
 
-The [documentation index](README.md) separates harness, operator and launcher
-instructions. Gateway architecture describes the active implementation; retired
-design sketches remain in Git history. Platform login, funding, submission and
-Mac release instructions are owned by the platform's matching deployment.
-
-The offline request checker now defaults to the bundled YAML reference schedule
-and checks the route's supported operation. Existing explicit `--pricing` JSON
-schedules remain supported. Runtime source exports now include the integration
-guides and checker; no credentials, local notes or run outputs are added.
+`tools/validate-model-request.py` defaults to the bundled YAML reference
+schedule (`services/gateway/pricing.yaml`) and checks the route's supported
+operation. Existing explicit `--pricing` JSON schedules remain supported.
 
 ## Native Google clients
 

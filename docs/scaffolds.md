@@ -43,5 +43,7 @@ Candidate interfaces, baseline validity, validation stages and score semantics
 belong in the task's instructions and trusted verifier. The compiler adds only
 the generic workspace and tool contracts.
 
-`--fresh-start` without a scaffold creates empty candidate files/directories.
-Use a scaffold when a language-specific entrypoint or support files are needed.
+`--fresh-start` (`initialization.mode: blank`) without a scaffold creates empty
+candidate files/directories. Use a scaffold (`--scaffold-start` or
+`initialization.mode: scaffold`) when a language-specific entrypoint or support
+files are needed.

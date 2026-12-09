@@ -1,88 +1,42 @@
 # Dungeness CLI reference
 
-Start with [the runtime quick start](quick-start.md). Personal experiments, knowledge
-bases and recorded outputs are archived separately from this repository. Examples
-below show configurations you can author; they are not bundled historical runs.
+This page is the command and run-specification reference for `./dungeness`.
+Start with the [operator quick start](quick-start.md) for setup, and see
+[architecture](architecture.md) and [DESIGN.md](../DESIGN.md) for the system
+map, record model and repository layout.
 
-![Dungeness Spit](../assets/dungeness-spit.jpeg)
+Personal experiments, knowledge bases and recorded outputs are archived
+separately from this repository. Examples below use synthetic record names;
+Dungeness ships no benchmark, and operators install trusted tasks, checkpoints,
+scaffolds and verifiers from their challenge package. The bundled `command`
+agent example only prints its task and makes no model calls. OpenRSI solvers
+normally use the `openrsi-space` CLI to build or submit an `openrsi-exec-v1`
+harness, which generates the `dungeness-command-v1` descriptor automatically.
+For retired native-agent launchers and older run formats, see
+[migration notes](migration.md).
 
-*Dungeness Spit, the repository's namesake.*
-
-Research-agent results are difficult to compare when agents start from
-different source states, use different budgets, or have access to knowledge
-published at different times. Dungeness makes those conditions explicit and
-reproducible.
-
-Each run starts an agent from an immutable public checkpoint, routes model
-access through a metered gateway, limits which files can be submitted, and
-grades the result with a clean verifier. Dungeness preserves the resolved
-configuration, provenance, usage, metrics, and outputs as a canonical run
-record.
-
-This creates a durable history of research attempts that can be replayed,
-compared, continued, and eventually searched without treating an execution
-framework's generated files as the source of truth.
-
-## Quick Start
-
-Follow the [runtime quick start](quick-start.md#quick-start-for-operators).
-Create a `dungeness-command-v1` descriptor and Dockerfile for your harness,
-then select its model policy independently in `model_access` in the run spec.
-The bundled `command` example only prints its task and makes no model calls.
-OpenRSI solvers normally use the `openrsi-space` CLI to build or submit a
-`openrsi-exec-v1` harness; OpenRSI creates this descriptor automatically.
-
-Bundled Codex, Claude Code, Pi and Prime Agent launchers have been retired,
-along with Dungeness's login command, native reasoning flags and refresh proxy.
-Historical native-agent runs require their pinned older runtime. Their recorded
-results remain readable. For new runs, install and configure your agent inside
-the harness image, including any CLI flags or session-resume behavior.
-
-### Commit before every run
+## Commit before every run
 
 A run must start from a clean, committed Dungeness worktree. Before launching:
 
 1. Finish and validate the run spec, harness descriptor, trusted task assets,
-   model policy, and any runtime changes.
+   model policy and any runtime changes.
 2. Commit those inputs to a dedicated branch.
 3. Confirm that `git status --porcelain` prints nothing.
 4. Launch the committed run spec from that exact checkout.
 
-Do not leave the run spec uncommitted. There is no recursive dependency: the
-run spec does not contain the Dungeness commit. At launch, Dungeness records
-the current `HEAD` commit in `record.json`, together with the branch, dirty
-state, tracked-diff fingerprint, and untracked-file hashes. The generated run
-record and run ID are outputs and do not need to be included in the source
-commit.
+Do not leave the run spec uncommitted. The run spec does not contain the
+Dungeness commit; at launch, Dungeness records the current `HEAD` commit in
+`record.json`, together with the branch, dirty state, tracked-diff fingerprint
+and untracked-file hashes. Generated run records and run IDs are outputs and do
+not belong in the source commit.
 
 If unrelated user changes make the worktree dirty, do not fold them into the
 experiment commit. Stop and ask the owner, or prepare the run from a dedicated
-clean worktree. A dirty run is explicitly marked
-`reproducible_from_commit: false`.
+clean worktree. A dirty run is explicitly marked `reproducible_from_commit: false`.
 
 Harbor automatically runs the clean verifier after the agent finishes. The
 manual `verify` command is only needed to rerun verification later.
-
-`usage/events.jsonl` is the canonical chronological run event stream. Each line
-has a schema version, source, event kind, run-local sequence number,
-`observed_at`, `recorded_at`, and event-specific `data`. It interleaves:
-
-- model requests, including the effective prompt and tool definitions;
-- provider-visible reasoning summaries or `reasoning_content`;
-- complete model response events, tool calls, and usage;
-- evaluator scores with the cumulative normalized USD at that point; and
-- historical web, knowledge-base and research-state records, when reading older runs.
-
-Trusted sidecars submit events to the gateway's authenticated internal
-collector; the agent container cannot read the collector token. `summary.json`
-is an atomically refreshed derived cache of current usage and evaluation state.
-
-The event log never records authorization headers or provider credentials. It can
-contain source code, tool output, prompts, and retrieved documents, so treat it
-as a potentially sensitive run artifact. OpenAI does not expose raw hidden
-chain-of-thought; OpenAI routes therefore record requested reasoning summaries
-and token counts. Other protocols may expose `reasoning_content`; the gateway
-retains accepted provider-visible history rather than inventing hidden reasoning.
 
 ## Command Line
 
@@ -103,16 +57,38 @@ Print the versioned runtime capability declaration as JSON without initializing
 a workspace or contacting a model. Integrators can also read
 `runtime-contract.json` directly. See the [compatibility contract](runtime-contract.md).
 
+### `providers`
+
+```sh
+./dungeness providers
+./dungeness providers --details
+```
+
+Print the gateway's implemented access-route IDs as JSON without Docker,
+credentials, user configuration or model calls. The command and its `providers`
+field retain their historical names (for example, `openai` selects OpenAI API
+access with an API key; `openai-chatgpt` selects ChatGPT Codex account access;
+see the [route table](model-access.md#llm-access-routes)).
+
+`--details` adds `access_policy` (with its SHA-256 digest) and `access_routes`
+(fixed upstream, authentication method, operations and required credential
+input names). See the [runtime contract](runtime-contract.md) for schema
+semantics and the [integration guide](integrating-model-access.md) for how a
+trusted launcher stages credentials and how a harness uses the gateway without
+receiving real credentials.
+
 ### `init`
 
-Configure the default namespace for newly created user records:
+Configure the default namespace for newly created user records and create its
+namespace directories:
 
 ```bash
 ./dungeness init --namespace users/bx
 ```
 
-The configuration normally lives at
-`~/.config/dungeness/config.toml`. Run namespace resolution is:
+Pass `--force` to replace an existing user namespace configuration. The
+configuration normally lives at `~/.config/dungeness/config.toml`; set
+`DUNGENESS_CONFIG` to select a different file. Run namespace resolution is:
 
 ```text
 --namespace
@@ -121,33 +97,19 @@ user configuration
 otherwise: error
 ```
 
-Use `DUNGENESS_CONFIG` to select a different user configuration file.
-
 ### `setup`
 
-Check `uv`, `uvx`, and Docker, then create `.env` from `.env.example` when
-needed:
+Check `uv`, `uvx`, `docker` and a running Docker daemon, then create `.env`
+from `.env.example` when needed:
 
 ```bash
 ./dungeness setup
 ```
 
-### Model access
-
-Select an access route in `model_access.models[].provider` alongside the model.
-The route determines the upstream endpoint and authentication method.
-Run `./dungeness providers --details` to inspect available routes and use the
-[model-selection example](integrating-model-access.md#selecting-models).
-
-Use the [model-access terms](model-access.md),
-[command model-access contract](command-harness.md) and
-[gateway authentication configuration](gateway-authentication.md). Real credentials
-are passed only to the gateway. Agent images receive a placeholder token and
-allowed model URLs; they never receive native credentials or a refresh proxy.
-
 ### `run`
 
-The preferred input is an authored run specification:
+Render and execute one run. The preferred input is an authored run
+specification, though a task ID under `tasks/` is also accepted:
 
 ```bash
 ./dungeness run sample-starter.yaml
@@ -163,49 +125,54 @@ CLI options override values in the YAML:
 
 A run spec with `model_access` is required for command execution.
 
-Common run options:
-
 | Option | Meaning |
-|---|---|
+| --- | --- |
 | `--namespace` | Namespace of the new run record |
 | `--agent` | Override the selected research agent |
-| `--checkpoint` | Override the public starting checkpoint |
-| `--max-usd` | Model-spend cap |
-| `--max-model-tokens` | Model-token cap |
-| `--label KEY=VALUE` | Add searchable metadata; repeatable |
-| `--fresh-start` | Blank the checkpoint candidate before starting |
-| `--scaffold-start` | Start from the task's trusted reconstruction scaffold |
+| `--checkpoint REF` | Override the public starting checkpoint commit prefix or `<namespace>/<commit>` |
+| `--max-usd USD` | Model-spend cap |
+| `--max-model-tokens N` | Explicit model-token ceiling (mutually exclusive with `--no-model-token-limit`) |
+| `--no-model-token-limit` | Disable a model-token ceiling inherited from a custom policy |
+| `--agent-timeout-sec SECONDS` | Wall-clock limit for the research-agent phase |
+| `--env-file PATH` | Harbor environment file relative to the repository root (default: `.env`) |
+| `--label KEY=VALUE` | Add searchable metadata; repeatable (CLI labels win on key collision) |
+| `--fresh-start` / `--no-fresh-start` | Blank (or keep) the checkpoint candidate before starting |
+| `--scaffold-start` / `--no-scaffold-start` | Start from the task's trusted reconstruction scaffold |
 | `--resume-from RUN_ID` | Copy a prior run's final candidate files or directories |
 | `--run-id` | Supply an explicit unique run ID |
-| `--keep-render` | Retain the temporary Harbor task for debugging |
-| `--keep-images` | Retain run-scoped Docker images after teardown |
+| `--keep-render` / `--no-keep-render` | Retain the rendered Harbor task under the namespaced run directory for inspection |
+| `--keep-images` / `--no-keep-images` | Retain run-scoped Docker images after teardown (default: remove them) |
 
-Run specs provide defaults. CLI labels are applied after run-spec labels, so a
-CLI label with the same key wins.
+**Optional model-token ceiling:** Standard budget policies have no model-token
+ceiling; model usage remains metered with USD, request, concurrency and
+execution-time controls unchanged. In a run spec, `budget.max_model_tokens: null`
+explicitly disables a policy ceiling, and the gateway reports an unlimited token
+allowance as JSON `null` in `/status`.
 
-`--resume-from` replaces each allowed candidate path with the prior run's saved
-final artifact, including complete directories. Files outside those paths come
-from the trusted checkpoint. Resume accepts regular files and directories;
-symlinks and special files in persisted candidates are rejected.
+**Resuming (`--resume-from`):** Replaces each allowed candidate path with the
+prior run's saved final artifact, including complete directories. Files outside
+those paths come from the trusted checkpoint. Resume accepts regular files and
+directories; symlinks and special files in persisted candidates are rejected.
 The prior best score is historical context and may describe an earlier
-candidate. Evaluate the copied candidate to establish its score.
+candidate; evaluate the copied candidate to establish its score.
 
-`initialization.mode: scaffold` is distinct from `blank`. A scaffold task
-constructs a whitelisted workspace without Git history or the checkpoint
-candidate, supplies its declared SDK files as read-only mounts outside the
-editable path, and applies the same trusted files to evaluation. The
+**Scaffold initialization (`initialization.mode: scaffold`):** Distinct from
+`blank`. A scaffold task constructs a whitelisted workspace without Git history
+or the checkpoint candidate, supplies its declared SDK files as read-only mounts
+outside the editable path, and applies the same trusted files to evaluation. The
 authoritative checkpoint remains in the run record for provenance but is not
 copied into the agent workspace.
 
 ### `runs`
 
-Find every canonical run produced from a run spec:
+Find every canonical run produced from a run spec (by run-spec ID, qualified
+reference, or YAML path):
 
 ```bash
 ./dungeness runs sample-starter.yaml
 ```
 
-The result includes status, reasoning effort, score, and run ID. Repeated and
+The result includes status, reasoning effort, score and run ID. Repeated and
 interrupted attempts remain visible. Use `--latest` for the newest attempt or
 `--json` for machine-readable output.
 
@@ -224,9 +191,8 @@ Use `--jsonl` to emit the complete matching JSON lines unchanged.
 
 ### `experiment`
 
-Create `experiment.yaml` under the configured namespace's experiment directory,
-for example `experiments/users/bx/runtime-sweep/experiment.yaml`, and edit the
-controls and axes:
+Author `experiment.yaml` under the configured namespace's experiment directory,
+for example `experiments/users/bx/runtime-sweep/experiment.yaml`:
 
 ```yaml
 schema_version: 1
@@ -309,49 +275,44 @@ limitations:
   - Three repetitions provide only an exploratory variance estimate.
 ```
 
-Multiple claims may reference the same experiment, including competing
-analyses created by other users or research agents. Claim catalog tooling is
-not implemented yet, so claim identity is authored explicitly.
+Multiple claims may reference the same experiment, including competing analyses
+from other users or agents. Claim catalog tooling is not implemented yet, so
+claim identity is authored explicitly. The experiment stays the executable core
+(controls, axes, repetitions, run-spec references) while the claim carries the
+hypothesis and interpretation rules.
 
-The experiment remains the executable core: controls, axes, repetitions, and
-run-spec references. The claim carries the hypothesis and rules for
-interpreting the resulting runs, so revising an analysis does not change what
-was executed.
-
-Materialize one independently runnable run spec per matrix cell:
+Materialize one independently runnable run spec per matrix cell (accepts an
+experiment ID in the default namespace, YAML path, or directory):
 
 ```bash
-./dungeness experiment create \
-  runtime-sweep
+./dungeness experiment create runtime-sweep
 ```
 
-The command validates the template, writes qualified `relations.run_specs`
-back into it, and creates the files under
-`run-specs/users/bx/runtime-sweep/` when the configured namespace is
-`users/bx`. The namespace path is inferred from the configured default and
-recorded explicitly in the experiment and generated run specs. Creation does
-not launch agents or spend model budget.
+`create` validates the template, writes qualified `relations.run_specs` back
+into it, and creates the files under `run-specs/<namespace>/<experiment-id>/`.
+The namespace is inferred from the configured default and recorded explicitly.
+Creation does not launch agents or spend model budget.
 
-Validate and review an experiment first:
+Validate and review an experiment before running:
 
 ```bash
-./dungeness experiment run \
-  runtime-sweep \
-  --dry-run
+./dungeness experiment run runtime-sweep --dry-run
+./dungeness experiment run runtime-sweep
 ```
 
-Run all referenced cells sequentially:
-
-```bash
-./dungeness experiment run \
-  runtime-sweep
-```
-
-The command displays the run count and nominal USD budget before asking for
-confirmation. Use `--yes` for noninteractive execution and
-`--continue-on-error` to attempt later cells after a failure. Every cell still
-uses the ordinary `run` path and produces an independent canonical run record.
+`experiment run` displays the run count and nominal USD budget before asking for
+confirmation, then executes all referenced cells sequentially through the
+ordinary `run` path (each cell can also be run individually with `dungeness run`).
 The experiment artifact is not automatically rewritten with results yet.
+
+| Option | Meaning |
+| --- | --- |
+| `--namespace` | Namespace override for all resulting run records |
+| `--env-file PATH` | Environment-file override for all experiment cells |
+| `--label KEY=VALUE` | Additional run label applied to every cell; repeatable |
+| `--dry-run` | Validate and list cells without executing them |
+| `--yes` | Skip the budget confirmation prompt |
+| `--continue-on-error` | Attempt later cells after a run fails |
 
 ### `verify`
 
@@ -359,30 +320,32 @@ Every normal run is verified automatically. To rerun the exact clean verifier
 later, first create the run with `--keep-render`, then execute:
 
 ```bash
-./dungeness verify <run-id>
+./dungeness verify <run-id> [candidate] [--memory LIMIT]
 ```
 
-An explicit candidate path may be supplied as the second positional argument.
+An explicit candidate file or directory may be supplied as the second positional
+argument (defaults to the run artifact). `--memory` overrides the Docker memory
+limit recorded in the retained run.
 
 ### `clean`
 
-Release Docker containers, networks, and run-scoped images left behind by
+Release Docker containers, networks and run-scoped images left behind by
 finished runs:
 
 ```bash
-./dungeness clean
+./dungeness clean [--yes] [--force]
 ```
 
 A run creates internal and outbound Docker networks, with an additional private
 network when an assigned problem service is present, plus run-scoped images.
 `run` removes these by default, including after an interrupt. Use `--keep-images`
 or `runtime.keep_images: true` only for debugging. Orphaned networks can exhaust
-Docker's address pools. The preflight estimates capacity for the default pools;
-custom pool configuration and the actual topology determine the available room.
+Docker's address pools; the preflight estimates capacity for default pools, while
+custom pool configuration and actual topology determine available room.
 
-`clean` refuses to touch anything while a run is still executing, since a live
-environment is indistinguishable from a leaked one; pass `--force` only when
-you know the run is dead, and `--yes` to skip confirmation. To raise the
+`clean` refuses to touch anything while a run appears to be executing, since a
+live environment is indistinguishable from a leaked one; pass `--force` only
+when you know the run is dead, and `--yes` to skip confirmation. To raise the
 ceiling permanently, set `default-address-pools` in `~/.docker/daemon.json`
 (this restarts the daemon, which kills any run in flight).
 
@@ -391,21 +354,22 @@ ceiling permanently, set `default-address-pools` in `~/.docker/daemon.json`
 Permanently remove a local run:
 
 ```bash
-./dungeness prune <run-id>
+./dungeness prune <run-id> [--yes]
 ```
 
-Prune asks for confirmation and refuses to remove a run referenced by another
-canonical run record. Use `--yes` to skip confirmation in automation.
+Prune asks for confirmation (unless `--yes` is passed) and refuses to remove a
+run referenced by another canonical run record.
 
 ## Run Specifications
 
-A run spec is a namespaced, reviewable configuration for one execution. The
-starter run spec declares a one-dollar budget and an independent model policy. Optional fields
-include `budget.max_model_tokens`, `initialization.resume_from`, and additional
-labels.
+A run spec is a namespaced, reviewable configuration for one execution. Optional
+fields include `budget.max_model_tokens`, `initialization.resume_from` and
+additional labels. Select access routes in `model_access.models[].provider`
+alongside each model; see [model-access terms](model-access.md),
+[selecting models](integrating-model-access.md#selecting-models) and
+[command harnesses](command-harness.md).
 
-Research strategy, memory, worker topology and evaluation cadence belong to the
-harness. External web access is disabled:
+External web access is disabled:
 
 ```yaml
 web_search:
@@ -413,29 +377,27 @@ web_search:
 ```
 
 Search and fetch budgets are always zero. Legacy `optional`, `disabled-v1` and
-`optional-v1` settings remain parseable but do not enable web traffic. Assigned
+`optional-v1` settings remain parseable but do not enable web traffic; assigned
 problem resources remain available. The [gateway request policy](gateway-request-policy.md)
 also rejects provider-hosted search; local tools may search bundled files.
 
-Strategy profiles, run-spec `evaluation`, `research_state`, and
+Strategy profiles, run-spec `evaluation`, `research_state` and
 `initialization.knowledge_base` are rejected with migration messages. Bundle
 research instructions, documents, retrieval code and subagents into the harness.
-See [command harnesses](command-harness.md).
-The task still selects the trusted evaluator and its resource limits. Runtime
-instructions describe candidate paths, tools, accounting and the deadline;
-they do not prescribe evaluation frequency or researcher topology.
+The task still selects the trusted evaluator and its resource limits; runtime
+instructions describe candidate paths, tools, accounting and the deadline, not
+evaluation frequency or researcher topology.
 
 When a run spec omits `namespace`, its identity namespace is inferred from the
 configured default. The resulting run namespace is resolved independently
-through `--namespace`, the environment, or user configuration. Both resolved
-namespaces are recorded in the canonical run record.
+through `--namespace`, `DUNGENESS_NAMESPACE` or user configuration. Both
+resolved namespaces are recorded in `record.json`. Root-level YAML files under
+`run-specs/` are ignored by Git; place a spec in a descriptive subdirectory to
+commit or share it.
 
-Root-level YAML files under `run-specs/` are ignored by Git. Place a spec in a
-descriptive subdirectory when it should be committed or shared.
-
-Task, agent, and checkpoint references are fully qualified because each record
-may belong to a different namespace. The exact run-spec YAML, including its
-path and SHA-256 hash, is embedded in the resulting `record.json`.
+Task, agent and checkpoint references are fully qualified because each record
+may belong to a different namespace. The exact run-spec YAML, including its path
+and SHA-256 hash, is embedded in `record.json`.
 
 Generated run IDs begin with the run-spec ID:
 
@@ -443,140 +405,40 @@ Generated run IDs begin with the run-spec ID:
 <run-spec-id>-<UTC timestamp>-<unique suffix>
 ```
 
-Experiment-generated run-spec IDs already include the experiment and matrix
-cell identity. A run directory such as:
+Experiment-generated run-spec IDs already include the experiment and matrix cell
+identity (for example `sample-harness-sweep-command-c6f6d2c-r1-20260821T190000Z-a1b2c3d4`),
+so run directories map back to their spec and experiment without opening the
+record. Explicit `run_id` and `--run-id` values override this convention.
 
-```text
-sample-harness-sweep-command-c6f6d2c-r1-20260821T190000Z-a1b2c3d4
-```
+An agent manifest declares a Docker image and `dungeness-command-v1` entrypoint.
+It cannot select a host adapter, native authentication or host launcher
+configuration. Prices, credentials and upstream endpoints remain trusted gateway
+configuration; accounting uses `services/gateway/pricing.yaml`, and unpriced
+combinations are rejected before reaching the provider.
 
-can therefore be associated with its run spec and experiment without opening
-the record or running a lookup command. Explicit `run_id` and `--run-id` values
-still override this convention.
+## Name Resolution
 
-An agent manifest declares a Docker image and `dungeness-command-v1`
-entrypoint. It cannot select a host adapter, native authentication or host
-launcher configuration. Choose access routes (the existing `provider` field) and
-models in `model_access`, subject to their protocol and model compatibility.
-The harness owns its coding-agent installation and options.
+Record types, namespace conventions, record relations and the repository layout
+are defined in [DESIGN.md](../DESIGN.md). CLI-specific resolution rules:
 
-Prices, credentials and upstream endpoints remain trusted gateway configuration.
-Accounting uses `services/gateway/pricing.yaml`; unpriced combinations are
-rejected before reaching the provider.
+- Physical paths conventionally mirror namespaces, and the CLI infers the
+  configured default namespace when resolving unqualified names (for example,
+  `experiment run runtime-sweep` looks under `experiments/users/bx/` when the
+  default is `users/bx`). Manifest fields remain authoritative (for example,
+  files under `checkpoints/sample-challenge/` retain their logical namespace
+  `public/examples/sample-challenge`).
+- Editable tasks and agents follow `tasks/<namespace>/<task>/task.yaml` and
+  `agents/<namespace>/<agent>/agent.yaml`. Unqualified task and agent names
+  first resolve in the configured namespace, then fall back to a unique shared
+  definition: a user-created `agents/users/bx/command/` overrides the project
+  definition for `--agent command`; pass `agent:projects/dungeness/command` to
+  select the shared definition explicitly.
 
-## Namespaces and Types
-
-Every manifest stores a local `id`, a `type`, and a `namespace`. References use
-their fully qualified form:
-
-```text
-<type>:<namespace>/<id>
-```
-
-Examples:
-
-```text
-problem:public/sample-challenge/sample-problem
-task:projects/dungeness/sample-starter
-agent:projects/dungeness/command
-run-spec:users/bx/sample-starter-1usd
-run:users/bx/<run-id>
-```
-
-A namespace is a naming and administrative scope. It is not automatically an
-owner, visibility rule, semantic category, or filesystem path.
-
-Current conventions:
-
-| Namespace | Purpose |
-|---|---|
-| `users/<name>` | User-authored definitions and runs |
-| `projects/dungeness` | Reusable definitions maintained by this project |
-| `public/github/<org>/<repo>` | Imported public Git history |
-| `public/<project>` | Public semantic records |
-| `system/dungeness` | Trusted policies, services, and adapters |
-
-Important record types:
-
-| Type | Meaning |
-|---|---|
-| `problem` | Stable semantic research objective and metric |
-| `task` | Executable representation of a problem |
-| `checkpoint` | Immutable public Git starting state |
-| `agent` | Research-agent implementation and model configuration |
-| `run-spec` | Authored configuration for one execution |
-| `run` | One resolved execution attempt |
-| `artifact` | Output referenced by a run; richer catalog support is future work |
-| `experiment` | Authored multi-run design executed through referenced run specs |
-| `claim` | Research statement, estimands, analysis plan, and limitations |
-
-System manifests additionally use `policy`, `service`, and `adapter`.
-
-Physical directories are organized for humans and do not define identity. For
-example, files under `checkpoints/sample-challenge/` retain the logical
-namespace `public/examples/sample-challenge`.
-Physical paths conventionally mirror namespaces for human organization, but
-the CLI infers that prefix from the configured default. For example,
-`experiment run runtime-sweep` resolves beneath
-`experiments/users/bx/` when the default is `users/bx`. Manifest fields remain
-authoritative.
-
-The same convention applies to editable tasks and agents:
-
-```text
-tasks/users/bx/<task>/task.yaml
-agents/users/bx/<agent>/agent.yaml
-```
-
-`dungeness init` creates the namespace directories. Unqualified task and agent
-names first resolve in the configured namespace, then fall back to a unique
-shared definition. Thus a user-created `agents/users/bx/command/`
-takes precedence over the project definition for `--agent command`;
-use `agent:projects/dungeness/command` when the shared definition
-must be selected explicitly.
-
-See [DESIGN.md](../DESIGN.md) for the complete model and conventions.
-
-## How Records Connect
-
-```text
-problem <- task
-
-run-spec
-  -> task
-  -> agent
-  -> checkpoint
-
-experiment
-  -> run-spec (one or more)
-
-claim
-  -> experiment
-
-run
-  -> run-spec
-  -> task
-  -> problem
-  -> agent
-  -> checkpoint
-  -> resumed_from (optional)
-```
-
-Cross-namespace references are normal. A run in `users/alice` may use a task in
-`users/bx`, an agent in `projects/dungeness`, and a checkpoint in
-`public/github/...`.
-
-User-authored experiment manifests can describe a controlled matrix and reference
-independently runnable run specs. The `experiment` command operates on those local
-inputs; the repository no longer bundles personal experiment matrices. Each cell
-can also be launched with `dungeness run PATH`. Experiment authoring never starts
-model calls; executing a matrix consumes the configured model allowance.
-
-## Run Records
+## Run Records and Event Stream
 
 Each new execution writes `runs/<namespace>/<run-id>/record.json` before
-Harbor starts and finalizes it with status, usage, scores, and execution
-summary. Commands accept a run ID without requiring its namespace path.
+Harbor starts and finalizes it with status, usage, scores and execution summary.
+Commands accept a run ID without requiring its namespace path.
 
 The universal envelope is:
 
@@ -603,87 +465,47 @@ The universal envelope is:
 `data.configuration` preserves the complete non-secret configuration:
 
 - authored source manifests with paths and SHA-256 hashes;
-- resolved policies, resources, verifier settings, initialization, and limits;
-- parsed Harbor task, job, and Compose documents;
+- resolved policies, resources, verifier settings, initialization and limits;
+- parsed Harbor task, job and Compose documents;
 - the exact rendered instruction; and
-- Harbor, LiteLLM, and Python launcher versions.
+- Harbor, LiteLLM and Python launcher versions.
 
 Environment-file contents and real provider credentials are never copied into
 the record.
 
-## Execution Boundary
+`usage/events.jsonl` is the canonical chronological run event stream. Each line
+has a schema version, source, event kind, run-local sequence number,
+`observed_at`, `recorded_at` and event-specific `data`. It interleaves:
 
-1. Dungeness checks out the selected checkpoint.
-2. It renders a temporary Harbor task in the OS temporary directory.
-3. The agent works inside an internal-only Docker network.
-4. Model calls pass through the trusted gateway for metering, request policy,
-   tracing and fixed upstream authentication. Provider credentials stay in the
-   gateway. External web routes return `external_web_disabled`; there is no
-   login or refresh proxy for the harness.
-5. Only approved candidate paths reach the evaluation sidecar and final clean
-   verifier.
-6. Run containers, networks, volumes, and run-scoped Docker images are removed
-   unless image retention was requested.
-7. The temporary render is deleted unless `--keep-render` was selected.
+- model requests, including the effective prompt and tool definitions;
+- provider-visible reasoning summaries or `reasoning_content`;
+- complete model response events, tool calls and usage;
+- evaluator scores with the cumulative normalized USD at that point; and
+- historical web, knowledge-base and research-state records, when reading older runs.
 
-Gateway details are documented in
+Trusted sidecars submit events to the gateway's authenticated internal
+collector; the agent container cannot read the collector token. `summary.json`
+is an atomically refreshed derived cache of current usage and evaluation state.
+
+The event log never records authorization headers or provider credentials. It
+can contain source code, tool output, prompts and retrieved documents, so treat
+it as a potentially sensitive run artifact. OpenAI does not expose raw hidden
+chain-of-thought, so OpenAI routes record requested reasoning summaries and
+token counts; other protocols may expose `reasoning_content`, and the gateway
+retains accepted provider-visible history rather than inventing hidden reasoning.
+
+For the execution boundary and per-run container topology, see
+[architecture](architecture.md#per-run-topology) and
 [services/DESIGN.md](../services/DESIGN.md).
-
-## Repository Layout
-
-```text
-problems/       semantic objectives
-tasks/          executable problem representations
-run-specs/      local and intentionally shared single-run configurations
-experiments/    locally authored experiments (created when needed)
-checkpoints/    immutable public source samples
-agents/         research-agent definitions and images
-verifiers/      trusted grading implementations
-policies/       network, web, and budget policies
-services/       trusted runtime services
-src/dungeness/  backend-neutral run compiler and CLI support
-adapters/       execution-system manifests and compatibility entry points
-runs/           persistent run records, usage, and Harbor results
-```
-
-## Challenge assets
-
-Dungeness ships no benchmark. Operators install trusted tasks, checkpoints,
-scaffolds and verifiers from their challenge package. Examples in this document
-use synthetic record names; they are not runnable bundled challenges. Resource
-limits belong to the installed task and the resolved run configuration.
 
 ## Caveats
 
 - `dungeness verify` reuses the verifier memory limit recorded in the retained
-  run. `--memory` remains available as an explicit override.
+  run; `--memory` overrides it.
 - Harbor's clean `no-network` verifier is supported on Linux. On macOS, the
   agent and evaluation-sidecar records are still produced, but official clean
   verification should run on Linux.
 - A global artifact catalog and agent-visible artifact search are not yet
-  implemented. Current outputs remain under their run directories.
+  implemented; current outputs remain under their run directories.
 - Subscription budgeting is normalized token accounting, not actual provider
   billing, and may exceed the configured cap by the final in-flight response.
-
-### Optional model-token ceiling
-
-The standard budget policies have no model-token ceiling. Model usage remains
-metered, with USD, request, concurrency and execution-time controls unchanged.
-Use `--max-model-tokens N` for an explicit ceiling, or `--no-model-token-limit`
-to disable one inherited from a custom policy. In a run spec,
-`budget.max_model_tokens: null` explicitly disables the policy ceiling.
-The gateway represents an unlimited token allowance as JSON `null` in `/status`.
-
-## Access-route discovery
-
-`./dungeness providers` prints the gateway's implemented access-route IDs as JSON.
-The command and its `providers` field retain their historical names. For example,
-`openai` selects OpenAI API access with an API key; `openai-chatgpt` selects
-ChatGPT Codex account access. See the [route table](gateway-authentication.md#llm-access-routes).
-It requires no Docker, credentials, user configuration or model calls. See the
-[runtime contract](runtime-contract.md) for schema and availability semantics.
-
-Add `--details` to include the fixed upstream, operations and required credential
-input names for each access route. The [integration guide](integrating-model-access.md)
-explains how a trusted launcher prepares those inputs and how a solver harness
-uses the assigned gateway without receiving real credentials.
