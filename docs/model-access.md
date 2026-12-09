@@ -266,9 +266,11 @@ ceiling. Only the usage volume is persistent and writable; `/tmp` is a bounded
 128 MiB tmpfs for task-file spooling. Credential files remain read-only. These
 settings apply to the gateway, not the agent's writable workspace or evaluator
 containers. Every gateway retains the invoking UID/GID so 0600 credential mounts
-stay readable without extra capabilities. Accounting directories are 0700; the
-event token, canonical ledger and summary are 0600, and trusted scorer fallback
-writes retain those permissions and the pre-created ledger's ownership.
+stay readable without extra capabilities. Accounting directories (including `usage/passing-candidates/`) are 0700; the
+event token, canonical ledger, summary, retained passing-candidate snapshots and
+locked JSONL appends are 0600 (refusing symlinks and extra hard links), and
+`usage/` is mounted only in the gateway — never in `main`, `problem` or the
+stateless `dev-scorer`.
 
 The launcher stages API keys and configured-provider authentication metadata in
 a 0600 JSON file inside a 0700 directory (`/dev/shm` on Linux when available; a
@@ -288,8 +290,12 @@ the resolver's private snapshot (earlier renders without file-input metadata
 retain their original mount behavior until recompiled).
 
 Requests are limited to 32 MiB and 30 seconds to receive their body, with 24
-active non-probe requests. Health, status and metrics accept at most 1 KiB
-bodies. Provider responses are bounded at 64 MiB; the stream relay has bounded
+active non-probe requests (`MAX_ACTIVE_REQUESTS`) and a separate 48-request pool
+(`MAX_ACTIVE_EVALUATOR_REQUESTS`) for `/evaluator/score` (whose candidate payload
+is also bounded by `DUNGENESS_EVALUATOR_MAX_SOURCE_BYTES`, default 16 MiB,
+ceiling 32 MiB). Probe endpoints (`/healthz`, `/status`, `/metrics` and
+`/evaluator/status`) are exempt from active-request pools and accept at most
+1 KiB bodies. Provider responses are bounded at 64 MiB; the stream relay has bounded
 queue entries and stops waiting on a stalled client after 30 seconds.
 Disconnected clients do not suppress provider-usage collection. Oversized or
 interrupted responses without usage leave accounting unknown, never assumed

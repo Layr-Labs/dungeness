@@ -41,8 +41,9 @@ make check-run-isolation
 This Docker check starts two generated run topologies simultaneously with
 synthetic model providers, credentials, task resources and scorers. It verifies
 own-run operation, denies access to the other run's services and host canaries,
-checks IPv4/IPv6 and gateway forwarding, rejects raw sockets and unauthenticated
-accounting, and confirms private mounts are absent from the agent. No real model
+checks IPv4/IPv6 and gateway forwarding, rejects raw sockets, direct
+problem/scorer connections and unauthenticated accounting, and confirms private
+mounts are absent from the agent and scorer. No real model
 account or metadata endpoint is contacted. Fixture resources are removed afterward.
 The check runs in GitHub Actions on pushes and pull requests.
 

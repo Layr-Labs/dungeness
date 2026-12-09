@@ -80,8 +80,8 @@ be separated before claiming that packaging contract.
   do not replace the original execution failure or cancellation.
 - `dungeness`, `src/dungeness/compiler.py`, `services/gateway/`: Configuration
   resolution, record lookup and standalone verification live in the root CLI;
-  task validation and generic compilation in the compiler; model policy and
-  accounting in the gateway.
+  task validation and generic compilation in the compiler; model policy,
+  mediated evaluation and accounting in the gateway.
 - `src/dungeness/scaffolds.py`: Materializes schema-v2 scaffold manifests using
   explicit file mappings and text edits with expected match counts, with no
   language filenames or problem-specific validation stages. OpenRSI's problem
