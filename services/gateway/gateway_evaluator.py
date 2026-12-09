@@ -43,6 +43,8 @@ MAX_RETAINED_CANDIDATE_FILES = 2000
 MAX_DETAIL_CHARS = 65536
 MAX_NOTE_CHARS = 4096
 MAX_ERROR_CHARS = 400
+DEFAULT_MAX_EVALUATOR_WAITERS = 16
+MAX_EVALUATOR_WAITERS_CEILING = 32
 
 
 def parse_evaluator_settings(environ: os._Environ[str] | dict[str, str]) -> dict[str, Any]:
@@ -54,6 +56,7 @@ def parse_evaluator_settings(environ: os._Environ[str] | dict[str, str]) -> dict
             "port": None,
             "submissions_limit": None,
             "max_parallel": 1,
+            "max_waiters": DEFAULT_MAX_EVALUATOR_WAITERS,
             "direction": "minimize",
             "timeout_seconds": 1800.0,
             "max_source_bytes": DEFAULT_MAX_SOURCE_BYTES,
@@ -105,11 +108,26 @@ def parse_evaluator_settings(environ: os._Environ[str] | dict[str, str]) -> dict
             f"DUNGENESS_EVALUATOR_MAX_SOURCE_BYTES must be in 1..{MAX_SOURCE_BYTES_CEILING}."
         )
 
+    raw_waiters = environ.get(
+        "DUNGENESS_EVALUATOR_MAX_WAITERS", str(DEFAULT_MAX_EVALUATOR_WAITERS)
+    ).strip()
+    try:
+        max_waiters = int(raw_waiters)
+    except ValueError:
+        raise ValueError(
+            f"DUNGENESS_EVALUATOR_MAX_WAITERS must be in 0..{MAX_EVALUATOR_WAITERS_CEILING}."
+        ) from None
+    if not 0 <= max_waiters <= MAX_EVALUATOR_WAITERS_CEILING:
+        raise ValueError(
+            f"DUNGENESS_EVALUATOR_MAX_WAITERS must be in 0..{MAX_EVALUATOR_WAITERS_CEILING}."
+        )
+
     return {
         "enabled": True,
         "port": port,
         "submissions_limit": submissions_limit,
         "max_parallel": max_parallel,
+        "max_waiters": max_waiters,
         "direction": direction,
         "timeout_seconds": timeout_seconds,
         "max_source_bytes": max_source_bytes,
@@ -233,10 +251,13 @@ class EvaluatorProxy:
         self.enabled: bool = settings["enabled"]
         self.port: int | None = settings["port"]
         self.max_parallel: int = settings["max_parallel"]
+        self.max_waiters: int = settings["max_waiters"]
         self.direction: str = settings["direction"]
         self.timeout_seconds: float = settings["timeout_seconds"]
         self.max_source_bytes: int = settings["max_source_bytes"]
-        self.slots = asyncio.Semaphore(self.max_parallel)
+        self._active = 0
+        self._waiters: list[object] = []
+        self._slot_released = asyncio.Event()
         self.client: httpx.AsyncClient | None = (
             httpx.AsyncClient(
                 timeout=httpx.Timeout(self.timeout_seconds, connect=10.0),
@@ -266,24 +287,38 @@ class EvaluatorProxy:
             }
         )
 
-    async def _acquire_slot(self, request: Request) -> bool:
-        """Wait for a parallel evaluation slot unless stopping or caller disconnected."""
+    async def _acquire_slot(self, request: Request) -> str:
+        """Acquire a parallel evaluation slot or enforce bounded FIFO waiting."""
+        if self.gateway.stopping:
+            return "stopping"
         disconnected = getattr(request.state, "gateway_disconnected", None)
-        while True:
-            if self.gateway.stopping:
-                return False
-            if disconnected is not None and disconnected.is_set():
-                return False
-            try:
-                await asyncio.wait_for(self.slots.acquire(), timeout=0.1)
-                if self.gateway.stopping or (
-                    disconnected is not None and disconnected.is_set()
-                ):
-                    self.slots.release()
-                    return False
-                return True
-            except TimeoutError:
-                continue
+        if disconnected is not None and disconnected.is_set():
+            return "disconnected"
+        if self._active < self.max_parallel and not self._waiters:
+            self._active += 1
+            return "acquired"
+        if len(self._waiters) >= self.max_waiters:
+            return "queue_full"
+        ticket = object()
+        self._waiters.append(ticket)
+        try:
+            while True:
+                if self.gateway.stopping:
+                    return "stopping"
+                if disconnected is not None and disconnected.is_set():
+                    return "disconnected"
+                if self._waiters[0] is ticket and self._active < self.max_parallel:
+                    self._active += 1
+                    return "acquired"
+                self._slot_released.clear()
+                try:
+                    await asyncio.wait_for(self._slot_released.wait(), timeout=0.1)
+                except TimeoutError:
+                    continue
+        finally:
+            self._waiters.remove(ticket)
+            if self._active < self.max_parallel and self._waiters:
+                self._slot_released.set()
 
     async def score_response(self, request: Request) -> Response:
         if not self.enabled or self.client is None or self.port is None:
@@ -313,9 +348,15 @@ class EvaluatorProxy:
         source_sha256 = hashlib.sha256(body).hexdigest()
         request_id = getattr(request.state, "request_id", None)
 
-        acquired = await self._acquire_slot(request)
-        if not acquired:
-            if self.gateway.stopping:
+        slot_state = await self._acquire_slot(request)
+        if slot_state != "acquired":
+            if slot_state == "queue_full":
+                return JSONResponse(
+                    {"error": "evaluation queue is full; retry after active evaluations finish"},
+                    status_code=429,
+                    headers={"retry-after": "5"},
+                )
+            if slot_state == "stopping":
                 return JSONResponse(
                     {"error": "Gateway is stopping; no new evaluations can start."},
                     status_code=503,
@@ -392,7 +433,9 @@ class EvaluatorProxy:
             duration_ms = round((time.monotonic() - started) * 1000)
 
             if upstream_status == 400:
-                self.gateway.ledger.refund_evaluation()
+                self.gateway.ledger.refund_evaluation(
+                    event_id=event_id, request_id=request_id
+                )
                 message = "invalid candidate archive"
                 try:
                     parsed_err = json.loads(raw)
@@ -520,4 +563,5 @@ class EvaluatorProxy:
                     response_payload["detail"] = detail
             return JSONResponse(response_payload, status_code=200)
         finally:
-            self.slots.release()
+            self._active -= 1
+            self._slot_released.set()

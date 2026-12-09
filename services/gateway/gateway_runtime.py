@@ -196,6 +196,7 @@ class Gateway:
         self.ledger = UsageLedger(
             self.run_id,
             Path(os.environ.get("TESTBED_USAGE_DIR", "/var/lib/testbed/usage")),
+            evaluation_submissions_limit=evaluator_settings["submissions_limit"],
         )
         self.evaluator = EvaluatorProxy(self, evaluator_settings)
         self.model_waiters = []

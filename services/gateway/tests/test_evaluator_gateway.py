@@ -34,6 +34,8 @@ class EvaluatorSettingsTests(unittest.TestCase):
             {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_MAX_SUBMISSIONS": "-1"},
             {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_MAX_PARALLEL_EVALUATIONS": "0"},
             {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_MAX_PARALLEL_EVALUATIONS": "17"},
+            {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_EVALUATOR_MAX_WAITERS": "-1"},
+            {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_EVALUATOR_MAX_WAITERS": "33"},
             {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_EVALUATOR_DIRECTION": "sideways"},
             {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_EVALUATOR_TIMEOUT_SECONDS": "nan"},
             {"DUNGENESS_EVALUATOR_PORT": "8090", "DUNGENESS_EVALUATOR_MAX_SOURCE_BYTES": "0"},
@@ -564,6 +566,201 @@ class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await runtime.evaluator.aclose()
                 await runtime.client.aclose()
+
+    async def test_evaluator_queue_cap_does_not_block_model_calls(self) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_scorer(request: httpx.Request) -> httpx.Response:
+            body = request.read().decode()
+            started.set()
+            await release.wait()
+            files = {"mod.rs": f"pub const X: usize = {body};\n"}
+            digest = candidate_digest(files)
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "score": int(body),
+                    "candidate_sha256": digest,
+                    "retained_candidate": {
+                        "schema_version": 1,
+                        "candidate_sha256": digest,
+                        "files": files,
+                    },
+                },
+            )
+
+        async def fast_model(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "resp_1",
+                    "object": "response",
+                    "model": "gpt-6-astra",
+                    "output_text": "ok",
+                    "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ,
+            {
+                "TESTBED_RUN_ID": "queue-isolation-run",
+                "TESTBED_USAGE_DIR": folder,
+                "DUNGENESS_EVALUATOR_PORT": "8090",
+                "DUNGENESS_MAX_SUBMISSIONS": "100",
+                "DUNGENESS_MAX_PARALLEL_EVALUATIONS": "1",
+                "DUNGENESS_EVALUATOR_MAX_WAITERS": "16",
+                "OPENAI_API_KEY": "synthetic-key",
+            },
+        ):
+            runtime = Gateway()
+            await runtime.evaluator.aclose()
+            await runtime.client.aclose()
+            runtime.evaluator.client = httpx.AsyncClient(
+                transport=httpx.MockTransport(slow_scorer),
+                follow_redirects=False,
+            )
+            runtime.client = httpx.AsyncClient(
+                transport=httpx.MockTransport(fast_model),
+                follow_redirects=False,
+            )
+            try:
+                with patch.object(gateway, "gateway", runtime):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=gateway.app),
+                        base_url="http://gateway",
+                    ) as client:
+                        # Fill 1 running slot + 16 waiting slots (17 active /evaluator/score requests).
+                        running = asyncio.create_task(client.post("/evaluator/score", content=b"1"))
+                        await asyncio.wait_for(started.wait(), timeout=3)
+                        waiters = [
+                            asyncio.create_task(client.post("/evaluator/score", content=str(i).encode()))
+                            for i in range(2, 18)
+                        ]
+                        while len(runtime.evaluator._waiters) < 16:
+                            await asyncio.sleep(0.01)
+
+                        # 18th evaluation call is rejected immediately with 429 queue full.
+                        overflow = await client.post("/evaluator/score", content=b"99")
+                        self.assertEqual(overflow.status_code, 429)
+                        self.assertIn("queue is full", overflow.json()["error"])
+
+                        # Model calls remain completely unaffected (no 429 gateway_capacity).
+                        model_resp = await client.post(
+                            "/model/openai/v1/responses",
+                            json={"model": "gpt-6-astra", "input": "ping"},
+                        )
+                        self.assertEqual(model_resp.status_code, 200, model_resp.text)
+
+                        release.set()
+                        all_evals = await asyncio.wait_for(
+                            asyncio.gather(running, *waiters), timeout=5
+                        )
+                        self.assertTrue(all(r.status_code == 200 for r in all_evals))
+            finally:
+                release.set()
+                await runtime.evaluator.aclose()
+                await runtime.client.aclose()
+
+    async def test_refunded_parallel_submission_stays_refunded_after_restart(self) -> None:
+        a_started = asyncio.Event()
+        b_done = asyncio.Event()
+
+        async def parallel_refund_scorer(request: httpx.Request) -> httpx.Response:
+            body = request.read()
+            if body == b"bad-a":
+                a_started.set()
+                await b_done.wait()
+                return httpx.Response(400, json={"error": "invalid candidate archive"})
+            files = {"mod.rs": "pub fn build() {}\n"}
+            digest = candidate_digest(files)
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "score": 100,
+                    "candidate_sha256": digest,
+                    "retained_candidate": {
+                        "schema_version": 1,
+                        "candidate_sha256": digest,
+                        "files": files,
+                    },
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ,
+            {
+                "TESTBED_RUN_ID": "refund-restart-run",
+                "TESTBED_USAGE_DIR": folder,
+                "DUNGENESS_EVALUATOR_PORT": "8090",
+                "DUNGENESS_MAX_SUBMISSIONS": "10",
+                "DUNGENESS_MAX_PARALLEL_EVALUATIONS": "2",
+            },
+        ):
+            runtime = Gateway()
+            await runtime.evaluator.aclose()
+            runtime.evaluator.client = httpx.AsyncClient(
+                transport=httpx.MockTransport(parallel_refund_scorer),
+                follow_redirects=False,
+            )
+            try:
+                with patch.object(gateway, "gateway", runtime):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=gateway.app),
+                        base_url="http://gateway",
+                    ) as client:
+                        req_a = asyncio.create_task(client.post("/evaluator/score", content=b"bad-a"))
+                        await asyncio.wait_for(a_started.wait(), timeout=3)
+                        req_b = await client.post("/evaluator/score", content=b"good-b")
+                        self.assertEqual(req_b.status_code, 200)
+                        b_done.set()
+                        res_a = await asyncio.wait_for(req_a, timeout=3)
+                        self.assertEqual(res_a.status_code, 400)
+                        status = (await client.get("/evaluator/status")).json()
+                        self.assertEqual(status["submissions_used"], 1)
+
+                # Restarting UsageLedger must NOT resurrect the refunded submission from B's event.
+                reloaded = UsageLedger("refund-restart-run", Path(folder))
+                self.assertEqual(reloaded.evaluation["submissions_used"], 1)
+
+                # Rebuilding purely from events.jsonl without summary.json also ends at 1.
+                (Path(folder) / "summary.json").unlink()
+                rebuilt = UsageLedger("refund-restart-run", Path(folder))
+                self.assertEqual(rebuilt.evaluation["submissions_used"], 1)
+            finally:
+                b_done.set()
+                await runtime.evaluator.aclose()
+                await runtime.client.aclose()
+
+    async def test_unset_max_submissions_uses_parser_default_200(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(os.environ)
+            env.pop("DUNGENESS_MAX_SUBMISSIONS", None)
+            env.update(
+                {
+                    "TESTBED_RUN_ID": "default-limit-run",
+                    "TESTBED_USAGE_DIR": folder,
+                    "DUNGENESS_EVALUATOR_PORT": "8090",
+                }
+            )
+            with patch.dict(os.environ, env, clear=True):
+                runtime = Gateway()
+                try:
+                    self.assertEqual(runtime.ledger.evaluation["submissions_limit"], 200)
+                    with patch.object(gateway, "gateway", runtime):
+                        async with httpx.AsyncClient(
+                            transport=httpx.ASGITransport(app=gateway.app),
+                            base_url="http://gateway",
+                        ) as client:
+                            status = (await client.get("/evaluator/status")).json()
+                            self.assertEqual(status["submissions_limit"], 200)
+                            self.assertEqual(status["submissions_remaining"], 200)
+                finally:
+                    await runtime.evaluator.aclose()
+                    await runtime.client.aclose()
 
 
 if __name__ == "__main__":

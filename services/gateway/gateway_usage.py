@@ -333,7 +333,13 @@ class UsageLedger:
     The summary's usage fields are rounded for readers; exact_usd keeps the balance.
     """
 
-    def __init__(self, run_id: str, directory: Path):
+    def __init__(
+        self,
+        run_id: str,
+        directory: Path,
+        *,
+        evaluation_submissions_limit: int | None = None,
+    ):
         self.run_id = run_id
         self.directory = directory
         private_directory(self.directory)
@@ -360,12 +366,20 @@ class UsageLedger:
         self.billed_usd_spent = 0.0
         self.billed_usd_known = True
         self.event_sequence = 0
-        configured_submissions = os.environ.get("DUNGENESS_MAX_SUBMISSIONS", "").strip()
-        submissions_limit: int | None = None
-        if configured_submissions:
-            submissions_limit = int(configured_submissions)
-            if submissions_limit < 0:
+        if evaluation_submissions_limit is not None:
+            if (
+                type(evaluation_submissions_limit) is not int
+                or evaluation_submissions_limit < 0
+            ):
                 raise ValueError("DUNGENESS_MAX_SUBMISSIONS must be non-negative.")
+            submissions_limit: int | None = evaluation_submissions_limit
+        else:
+            configured_submissions = os.environ.get("DUNGENESS_MAX_SUBMISSIONS", "").strip()
+            submissions_limit = None
+            if configured_submissions:
+                submissions_limit = int(configured_submissions)
+                if submissions_limit < 0:
+                    raise ValueError("DUNGENESS_MAX_SUBMISSIONS must be non-negative.")
         self.evaluation = {
             "submissions_used": 0,
             "submissions_limit": submissions_limit,
@@ -393,7 +407,12 @@ class UsageLedger:
         no longer settle them.
         """
         summary_saved = self._load_summary()
+        summary_submissions = int(self.evaluation["submissions_used"])
+        self.evaluation["submissions_used"] = 0
         journal = self._load_events()
+        self.evaluation["submissions_used"] = max(
+            summary_submissions, int(self.evaluation["submissions_used"])
+        )
         # A ledger saves its summary before it emits any event, and saves each admission
         # and debit before that request's accounting event. A summary that is missing or
         # behind the journal was therefore lost or rolled back, and the holds and
@@ -650,9 +669,13 @@ class UsageLedger:
         kind: str,
         data: dict[str, Any],
     ) -> bool:
-        if source != "evaluator" or kind != "evaluation.completed":
+        if source != "evaluator" or kind not in {"evaluation.completed", "evaluation.refunded"}:
             return False
         submissions_used = data.get("submissions_used")
+        if kind == "evaluation.refunded":
+            if type(submissions_used) is int and submissions_used >= 0:
+                self.evaluation["submissions_used"] = submissions_used
+            return True
         if isinstance(submissions_used, int) and not isinstance(
             submissions_used,
             bool,
@@ -989,13 +1012,33 @@ class UsageLedger:
                 raise
             return event_id
 
-    def refund_evaluation(self) -> None:
+    def refund_evaluation(
+        self, *, event_id: str | None = None, request_id: str | None = None
+    ) -> None:
         """Refund a reserved submission when malformed input prevented grading."""
+        import time
+
         with self.lock:
-            self.evaluation["submissions_used"] = max(
-                0, int(self.evaluation["submissions_used"]) - 1
+            used = max(0, int(self.evaluation["submissions_used"]) - 1)
+            limit = self.evaluation["submissions_limit"]
+            remaining = None if limit is None else max(0, int(limit) - used)
+            refund_id = (
+                f"{event_id}:refund"
+                if event_id
+                else f"evaluation:refund:{time.time_ns()}"
             )
-            self._write_summary_locked()
+            self.emit(
+                source="evaluator",
+                kind="evaluation.refunded",
+                event_id=refund_id,
+                request_id=request_id,
+                data={
+                    "operation": "score",
+                    "submissions_used": used,
+                    "submissions_limit": limit,
+                    "submissions_remaining": remaining,
+                },
+            )
 
     def complete_evaluation(
         self,
