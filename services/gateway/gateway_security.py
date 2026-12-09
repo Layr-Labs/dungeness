@@ -14,9 +14,9 @@ MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 # Includes waiting HTTP requests, not simultaneous upstream model calls.
 # Leave room for four active calls and sixteen queued calls.
 MAX_ACTIVE_REQUESTS = 24
-# Separate pool for /evaluator/score (up to 16 active + 16 waiting) so
+# Separate pool for /evaluator/score (up to 16 active + 32 waiting ceiling) so
 # long-running or queued evaluations can never starve model calls.
-MAX_ACTIVE_EVALUATOR_REQUESTS = 32
+MAX_ACTIVE_EVALUATOR_REQUESTS = 48
 REQUEST_BODY_TIMEOUT_SECONDS = 30
 
 

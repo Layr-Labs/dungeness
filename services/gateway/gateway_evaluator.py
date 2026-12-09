@@ -10,6 +10,7 @@ never unpacks untrusted archives in the credential-bearing process.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import hashlib
 import json
 import math
@@ -188,6 +189,8 @@ def validate_and_retain_candidate(
     if target.is_symlink():
         raise ValueError("Retained candidate target cannot be a symlink.")
     if target.exists():
+        if not target.is_file():
+            raise ValueError("Retained candidate target must be a regular file.")
         return
     document = {
         "schema_version": 1,
@@ -256,8 +259,7 @@ class EvaluatorProxy:
         self.timeout_seconds: float = settings["timeout_seconds"]
         self.max_source_bytes: int = settings["max_source_bytes"]
         self._active = 0
-        self._waiters: list[object] = []
-        self._slot_released = asyncio.Event()
+        self._waiters: deque[asyncio.Event] = deque()
         self.client: httpx.AsyncClient | None = (
             httpx.AsyncClient(
                 timeout=httpx.Timeout(self.timeout_seconds, connect=10.0),
@@ -287,6 +289,10 @@ class EvaluatorProxy:
             }
         )
 
+    def _wake_next_waiter(self) -> None:
+        if self._active < self.max_parallel and self._waiters:
+            self._waiters[0].set()
+
     async def _acquire_slot(self, request: Request) -> str:
         """Acquire a parallel evaluation slot or enforce bounded FIFO waiting."""
         if self.gateway.stopping:
@@ -299,7 +305,7 @@ class EvaluatorProxy:
             return "acquired"
         if len(self._waiters) >= self.max_waiters:
             return "queue_full"
-        ticket = object()
+        ticket = asyncio.Event()
         self._waiters.append(ticket)
         try:
             while True:
@@ -310,15 +316,14 @@ class EvaluatorProxy:
                 if self._waiters[0] is ticket and self._active < self.max_parallel:
                     self._active += 1
                     return "acquired"
-                self._slot_released.clear()
+                ticket.clear()
                 try:
-                    await asyncio.wait_for(self._slot_released.wait(), timeout=0.1)
+                    await asyncio.wait_for(ticket.wait(), timeout=0.1)
                 except TimeoutError:
                     continue
         finally:
             self._waiters.remove(ticket)
-            if self._active < self.max_parallel and self._waiters:
-                self._slot_released.set()
+            self._wake_next_waiter()
 
     async def score_response(self, request: Request) -> Response:
         if not self.enabled or self.client is None or self.port is None:
@@ -399,6 +404,20 @@ class EvaluatorProxy:
                         raw.extend(chunk)
                         if len(raw) > MAX_EVALUATOR_RESPONSE_BYTES:
                             raise ValueError("Evaluator response exceeded size limit.")
+            except asyncio.CancelledError:
+                duration_ms = round((time.monotonic() - started) * 1000)
+                self.gateway.ledger.complete_evaluation(
+                    event_id=event_id,
+                    request_id=request_id,
+                    data={
+                        "operation": "score",
+                        "status": "cancelled",
+                        "duration_ms": duration_ms,
+                        "source_sha256": source_sha256,
+                    },
+                    direction=self.direction,
+                )
+                raise
             except httpx.TimeoutException:
                 duration_ms = round((time.monotonic() - started) * 1000)
                 self.gateway.ledger.complete_evaluation(
@@ -477,7 +496,9 @@ class EvaluatorProxy:
                     or not SHA256_RE.fullmatch(candidate_sha256)
                 ):
                     raise ValueError("Invalid candidate_sha256.")
-                if status == "ok":
+                if status in {"ok", "valid"}:
+                    if finite_number(scorer_payload.get("score")) is None:
+                        raise ValueError("Passing evaluation requires a finite numeric score.")
                     if retained is None:
                         raise ValueError(
                             "Passing evaluation requires retained_candidate from a stateless-evaluator-v1 sidecar."
@@ -557,11 +578,11 @@ class EvaluatorProxy:
             if findings:
                 response_payload["screening_findings"] = findings
                 response_payload["screening_findings_truncated"] = truncated
-            if status != "ok" and isinstance(scorer_payload.get("detail"), str):
+            if status not in {"ok", "valid"} and isinstance(scorer_payload.get("detail"), str):
                 detail = scorer_payload["detail"][:MAX_DETAIL_CHARS]
                 if detail:
                     response_payload["detail"] = detail
             return JSONResponse(response_payload, status_code=200)
         finally:
             self._active -= 1
-            self._slot_released.set()
+            self._wake_next_waiter()

@@ -439,6 +439,23 @@ class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
                 "score": 1,
                 "candidate_sha256": candidate_digest({"mod.rs": "legacy"}),
             },
+            # Passing 'valid' status omitting retained_candidate
+            {
+                "status": "valid",
+                "score": 1,
+                "candidate_sha256": candidate_digest({"mod.rs": "legacy"}),
+            },
+            # Passing 'ok' status with missing/non-finite score
+            {
+                "status": "ok",
+                "score": None,
+                "candidate_sha256": candidate_digest({"mod.rs": "no-score"}),
+                "retained_candidate": {
+                    "schema_version": 1,
+                    "candidate_sha256": candidate_digest({"mod.rs": "no-score"}),
+                    "files": {"mod.rs": "no-score"},
+                },
+            },
             # Digest mismatch
             {
                 "status": "ok",
@@ -761,6 +778,60 @@ class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await runtime.evaluator.aclose()
                     await runtime.client.aclose()
+
+
+    async def test_cancelled_inflight_evaluation_records_terminal_event_and_releases_slot(
+        self,
+    ) -> None:
+        entered = asyncio.Event()
+
+        async def blocking_scorer(_request: httpx.Request) -> httpx.Response:
+            entered.set()
+            await asyncio.Future()  # wait until cancelled
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ,
+            {
+                "TESTBED_RUN_ID": "cancel-eval-run",
+                "TESTBED_USAGE_DIR": folder,
+                "DUNGENESS_EVALUATOR_PORT": "8090",
+                "DUNGENESS_MAX_SUBMISSIONS": "5",
+                "DUNGENESS_MAX_PARALLEL_EVALUATIONS": "1",
+            },
+        ):
+            runtime = Gateway()
+            await runtime.evaluator.aclose()
+            runtime.evaluator.client = httpx.AsyncClient(
+                transport=httpx.MockTransport(blocking_scorer),
+                follow_redirects=False,
+            )
+            try:
+                with patch.object(gateway, "gateway", runtime):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=gateway.app),
+                        base_url="http://gateway",
+                    ) as client:
+                        task = asyncio.create_task(client.post("/evaluator/score", content=b"cancel-me"))
+                        await asyncio.wait_for(entered.wait(), timeout=3)
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                        self.assertEqual(runtime.evaluator._active, 0)
+                        events = [
+                            json.loads(line)
+                            for line in (Path(folder) / "events.jsonl").read_text().splitlines()
+                            if line.strip()
+                        ]
+                        eval_statuses = [
+                            e["data"]["status"]
+                            for e in events
+                            if e.get("source") == "evaluator"
+                            and e.get("kind") == "evaluation.completed"
+                        ]
+                        self.assertEqual(eval_statuses, ["cancelled"])
+            finally:
+                await runtime.evaluator.aclose()
+                await runtime.client.aclose()
 
 
 if __name__ == "__main__":
