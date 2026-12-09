@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-DEV_SCORER_URL = os.environ.get("DEV_SCORER_URL", "http://dev-scorer:8090")
+DEV_SCORER_URL = os.environ.get("DEV_SCORER_URL", "http://gateway:8080/evaluator")
 
 
 def main() -> None:

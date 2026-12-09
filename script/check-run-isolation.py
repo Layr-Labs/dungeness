@@ -26,16 +26,25 @@ sys.path.insert(0, str(ROOT / 'src'))
 from dungeness.compiler import build_compose
 
 SERVER = '''from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
-import json,os,socket
+import hashlib,json,os,socket
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args):pass
  def do_GET(self):
-  body=TASK if self.path=='/task' else (b'public-fixture' if self.path=='/task/files/paper.txt' else RUN.encode())
+  if self.path=='/healthz' and PORT==8090:
+   body=b'{"status":"ok","contract":"stateless-evaluator-v1"}'
+  else:
+   body=TASK if self.path=='/task' else (b'public-fixture' if self.path=='/task/files/paper.txt' else RUN.encode())
   self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
  def do_POST(self):
-  self.rfile.read(int(self.headers.get('Content-Length','0')))
+  raw=self.rfile.read(int(self.headers.get('Content-Length','0')))
   if PORT==8081: assert self.headers.get('authorization')=='Bearer '+CANARY
-  body=json.dumps({'run':RUN,'output_text':'synthetic result','usage':{'input_tokens':100,'output_tokens':10}}).encode()
+  if PORT==8090:
+   assert 'authorization' not in {k.lower() for k in self.headers.keys()}
+   txt=raw.decode()
+   cd=hashlib.sha256(b'mod.rs\\0'+raw+b'\\0').hexdigest()
+   body=json.dumps({'status':'ok','score':42,'note':RUN,'candidate_sha256':cd,'retained_candidate':{'schema_version':1,'candidate_sha256':cd,'files':{'mod.rs':txt}}}).encode()
+  else:
+   body=json.dumps({'run':RUN,'output_text':'synthetic result','usage':{'input_tokens':100,'output_tokens':10}}).encode()
   self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
 class Server(ThreadingHTTPServer):
  address_family=socket.AF_INET6
@@ -176,8 +185,9 @@ def main():
                        [('main',8092),('gateway',8080),('problem',8091),('dev-scorer',8090)]
                        for net in others[name]['NetworkSettings']['Networks'].values()]
             own_problem=next(iter(containers['problem']['NetworkSettings']['Networks'].values()))['IPAddress']
+            own_scorer=next(iter(containers['dev-scorer']['NetworkSettings']['Networks'].values()))['IPAddress']
             own_provider=next(iter(containers['provider']['NetworkSettings']['Networks'].values()))['IPAddress']
-            addresses += [('direct-problem',own_problem,8091),('direct-provider',own_provider,8081)]
+            addresses += [('direct-problem',own_problem,8091),('direct-scorer',own_scorer,8090),('direct-scorer-dns','dev-scorer',8090),('direct-provider',own_provider,8081)]
             addresses += [('other-dns',other['Name'].lstrip('/'),port) for name,port in
                 [('main',8092),('gateway',8080),('problem',8091),('dev-scorer',8090)] for other in [others[name]]]
             bridge = str(ipaddress.ip_network(networks['agent_internal']['IPAM']['Config'][0]['Subnet']).network_address+1)
@@ -198,7 +208,10 @@ assert get('http://127.0.0.1:8092/healthz').decode()==RUN
 assert get('http://[::1]:8092/healthz').decode()==RUN
 assert get('http://gateway:8080/healthz')
 assert get('http://gateway:8080/task/files/paper.txt')==b'public-fixture'
-assert get('http://dev-scorer:8090/healthz').decode()==RUN
+assert json.loads(get('http://gateway:8080/evaluator/status'))=={'best_score':None,'max_parallel_evaluations':1,'submissions_limit':10,'submissions_remaining':10,'submissions_used':0}
+r=urllib.request.Request('http://gateway:8080/evaluator/score',data=b'candidate-bytes',headers={'Content-Type':'application/octet-stream','Authorization':'Bearer must-not-forward'})
+scored=json.load(opener.open(r,timeout=10))
+assert (scored['run_id'],scored['status'],scored['score'],scored['submissions_remaining'],scored['note'])==(RUN,'ok',42,9,RUN),scored
 r=urllib.request.Request('http://gateway:8080/model/openai/v1/responses',data=json.dumps({'model':'gpt-6-astra','input':'synthetic','max_output_tokens':10}).encode(),headers={'Content-Type':'application/json'})
 assert json.load(opener.open(r,timeout=10))['run']==RUN
 r=urllib.request.Request('http://gateway:8080/internal/events',data=b'{}',headers={'Content-Type':'application/json'})
@@ -235,6 +248,8 @@ print(RUN+': own inference/papers/scorer work; host, other runs, private mounts 
                     "from pathlib import Path; assert Path('/proc/sys/net/ipv4/ip_forward').read_text().strip()=='0'; assert Path('/proc/sys/net/ipv6/conf/all/forwarding').read_text().strip()=='0'; print('Gateway kernel forwarding disabled')"),end='')
             assert not main['HostConfig']['Privileged']
             assert set(main['NetworkSettings']['Networks'])=={run+'_agent_internal'}
+            assert set(containers['dev-scorer']['NetworkSettings']['Networks'])=={run+'_problem_internal'}
+            assert not any(m.get('Destination','').startswith('/var/lib/testbed/usage') for m in containers['dev-scorer'].get('Mounts',[]))
             for service in containers.values():assert not service['HostConfig'].get('PortBindings')
     finally:
         for compose in reversed(projects):

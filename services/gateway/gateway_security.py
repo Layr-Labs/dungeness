@@ -12,8 +12,11 @@ from starlette.responses import JSONResponse
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 # Includes waiting HTTP requests, not simultaneous upstream model calls.
-# Leave room for four active calls, sixteen queued calls and evaluator traffic.
+# Leave room for four active calls and sixteen queued calls.
 MAX_ACTIVE_REQUESTS = 24
+# Separate pool for /evaluator/score (up to 16 active + 32 waiting ceiling) so
+# long-running or queued evaluations can never starve model calls.
+MAX_ACTIVE_EVALUATOR_REQUESTS = 48
 REQUEST_BODY_TIMEOUT_SECONDS = 30
 
 
@@ -113,17 +116,28 @@ class RequestBoundsMiddleware:
     def __init__(self, app):
         self.app = app
         self.active = 0
+        self.evaluator_active = 0
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        counted = scope["path"] not in {"/healthz", "/status", "/metrics"}
-        limit = MAX_REQUEST_BYTES if counted else 1024
+        is_probe = scope["path"] in {"/healthz", "/status", "/metrics", "/evaluator/status"}
+        is_evaluator = scope["path"] == "/evaluator/score"
+        counted = not is_probe and not is_evaluator
+        limit = 1024 if is_probe else MAX_REQUEST_BYTES
         if counted and self.active >= MAX_ACTIVE_REQUESTS:
             return await admission_error("gateway_capacity", 429, retryable=True)(scope, receive, send)
+        if is_evaluator and self.evaluator_active >= MAX_ACTIVE_EVALUATOR_REQUESTS:
+            return await JSONResponse(
+                {"error": "evaluation queue is full; retry after active evaluations finish"},
+                status_code=429,
+                headers={"retry-after": "5"},
+            )(scope, receive, send)
         # No await between checking and incrementing: atomic within the event loop.
         if counted:
             self.active += 1
+        elif is_evaluator:
+            self.evaluator_active += 1
         try:
             body = bytearray()
             try:
@@ -172,3 +186,5 @@ class RequestBoundsMiddleware:
         finally:
             if counted:
                 self.active -= 1
+            elif is_evaluator:
+                self.evaluator_active -= 1

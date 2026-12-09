@@ -159,7 +159,21 @@ class CommandHarnessTests(unittest.TestCase):
         self.assertEqual(compose["services"]["gateway"]["environment"]["DUNGENESS_OPENROUTER_INFERENCE_ONLY"],
                          "${TESTBED_OPENROUTER_INFERENCE_ONLY:-}")
         self.assertNotIn("DUNGENESS_OPENROUTER_INFERENCE_ONLY", compose["services"]["main"]["environment"])
-        self.assertEqual(compose["services"]["dev-scorer"]["environment"]["MAX_SUBMISSIONS"], "10")
+        self.assertEqual(compose["services"]["main"]["environment"]["DEV_SCORER_URL"],
+                         "http://gateway:8080/evaluator")
+        self.assertNotIn("dev-scorer", compose["services"]["main"]["depends_on"])
+        self.assertEqual(compose["services"]["dev-scorer"]["networks"], ["problem_internal"])
+        self.assertNotIn("volumes", compose["services"]["dev-scorer"])
+        self.assertNotIn("TESTBED_USAGE_DIR", compose["services"]["dev-scorer"]["environment"])
+        self.assertNotIn("DUNGENESS_EVENT_URL", compose["services"]["dev-scorer"]["environment"])
+        self.assertEqual(compose["services"]["dev-scorer"]["environment"]["MAX_PARALLEL_EVALUATIONS"], "1")
+        self.assertIn("problem_internal", compose["services"]["gateway"]["networks"])
+        self.assertEqual(compose["services"]["gateway"]["depends_on"]["dev-scorer"],
+                         {"condition": "service_healthy"})
+        self.assertEqual(compose["services"]["gateway"]["environment"]["DUNGENESS_EVALUATOR_PORT"], "8081")
+        self.assertEqual(compose["services"]["gateway"]["environment"]["DUNGENESS_MAX_SUBMISSIONS"], "10")
+        self.assertEqual(compose["services"]["gateway"]["environment"]["DUNGENESS_MAX_PARALLEL_EVALUATIONS"], "1")
+        self.assertEqual(compose["services"]["gateway"]["environment"]["DUNGENESS_EVALUATOR_DIRECTION"], "minimize")
         self.assertNotIn("DUNGENESS_RESEARCH_STATE_URL", json.dumps(compose))
         self.assertEqual(compose["services"]["gateway"]["environment"]["DUNGENESS_MODEL_REQUEST_TIMEOUT_SECONDS"],
                          "${TESTBED_MODEL_REQUEST_TIMEOUT_SECONDS:-3600}")

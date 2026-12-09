@@ -10,6 +10,7 @@ RUN pip install --no-cache-dir --requirement /app/requirements.txt
 
 COPY gateway.py /app/gateway.py
 COPY gateway_errors.py /app/gateway_errors.py
+COPY gateway_evaluator.py /app/gateway_evaluator.py
 COPY gateway_models.py /app/gateway_models.py
 COPY gateway_google.py /app/gateway_google.py
 COPY gateway_typesafe.py /app/gateway_typesafe.py

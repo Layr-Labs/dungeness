@@ -6,10 +6,10 @@ supplied to a submitted harness.
 
 | Service | Networks | Access |
 | --- | --- | --- |
-| Agent | Its run's `agent_internal` | Its gateway and optional development scorer |
-| Gateway | `agent_internal`, optional `problem_internal`, `external_egress` | Fixed model routes and assigned resources |
+| Agent | Its run's `agent_internal` | Its gateway only |
+| Gateway | `agent_internal`, optional `problem_internal`, `external_egress` | Fixed model routes, assigned resources and mediated evaluation |
 | Problem server | Its run's `problem_internal` | Gateway requests only |
-| Development scorer | Its run's `agent_internal` | Local feedback and authenticated gateway accounting |
+| Development scorer | Its run's `problem_internal` | Stateless scoring from gateway requests only; no `usage` mount or egress |
 | Final verifier | None | Frozen candidate verification |
 
 Both internal bridges use Docker's native `isolated` gateway mode for IPv4 and
