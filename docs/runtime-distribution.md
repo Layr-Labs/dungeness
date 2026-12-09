@@ -16,12 +16,13 @@ python3 script/export_runtime.py --revision HEAD \
   --output /tmp/dungeness-runtime.tar.gz
 ```
 
-The exporter reads **only the selected Git commit**, never local credentials or
-uncommitted files. Its allowlist excludes `runs/`, personal knowledge bases,
-personal run specs, experiments, reports, Git history and tests. No personal
-task directories are included. OpenRSI generates its task and checkpoint from
-its own trusted problem package. The exporter rejects symlinks and LFS pointers in the selected runtime. It refuses to replace
-an existing archive.
+The exporter reads **only the selected Git commit** (`--revision`, default `HEAD`),
+never local credentials or uncommitted files. Its allowlist excludes `runs/`,
+personal knowledge bases, personal run specs, experiments, reports, Git history
+and tests. No personal task directories are included; OpenRSI generates its task
+and checkpoint from its own trusted problem package. The exporter rejects
+symlinks and LFS pointers in the selected runtime and refuses to replace an
+existing archive.
 
 `RUNTIME_SOURCE.json` records the source commit and SHA-256 of each bundled
 file. The command prints the archive digest. The same revision produces
@@ -57,12 +58,13 @@ Checkpoint source access and image-build dependency downloads are still required
 
 The CLI creates `runs/<namespace>/<run-id>/` when needed. `runs/` is ignored
 as a whole; execution outputs are no longer committed or uploaded through LFS.
-The runtime, optional transcript tools, `evals`, `verify`, continuation and cleanup commands still
-read locally retained runs. Removing tracked output does not disable them.
+The runtime, optional transcript tools, `evals`, `verify`, continuation and
+cleanup commands still read locally retained runs. Removing tracked output does
+not disable them.
 
 Commit reproducible inputs under `run-specs/`, `tasks/` and `agents/`. Retain
-outputs in local or service artifact storage, and publish selected results through
-the owning service. Tests create synthetic runs in temporary directories.
+outputs in local or service artifact storage, and publish selected results
+through the owning service. Tests create synthetic runs in temporary directories.
 
 Reports, result charts and result tables are also excluded from the current
 source tree and ignored for future commits. Store them with the corresponding
@@ -76,6 +78,7 @@ archives into the maintained runtime repository. [Migration notes](migration.md)
 cover retired research-state, web, native-agent and scaffold interfaces.
 
 The bundle includes the public integration guides and offline model-request
-checker. Tests, CI scripts and development Make targets require a full source
-checkout. The exporter uses an explicit documentation allowlist: local notes
-and credential examples are not automatically included.
+checker (`tools/validate-model-request.py`). Tests, CI scripts and development
+Make targets require a full source checkout. The exporter uses an explicit
+documentation allowlist: local notes and credential examples are not
+automatically included.

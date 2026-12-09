@@ -1,8 +1,8 @@
 # Per-run network isolation
 
-Harbor creates and removes each trial's Docker Compose project. Dungeness renders
-its network policy; no shared network names, host ports or host network mode are
-supplied to a submitted harness.
+Harbor creates and removes each trial's Docker Compose project with no shared
+network names, host ports, or host network mode supplied to a submitted harness
+(see [per-run topology](architecture.md#per-run-topology)):
 
 | Service | Networks | Access |
 | --- | --- | --- |
@@ -29,7 +29,8 @@ This uses Harbor 0.18.0's existing task-authored Compose support and Docker's
 bridge driver; it does not add a network-control daemon or replace Harbor's
 lifecycle. An engine must support `gateway_mode_ipv4/ipv6=isolated`. Unsupported
 engines fail during network creation; do not remove the options to work around
-that failure. Local validation used Linux Docker 29.1.3.
+that failure. Local validation used Linux Docker 29.1.3 (validation version, not
+a minimum engine floor).
 
 ## Validation
 

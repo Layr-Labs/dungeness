@@ -19,14 +19,14 @@ flowchart LR
     subgraph Runtime["Dungeness runtime (trusted)"]
         Compiler["Compiler and execution adapter"]
         Gateway["Gateway and usage ledger"]
-        Verifier["Evaluation sidecar and clean verifier"]
+        Verifier["Stateless evaluation sidecar and clean verifier"]
     end
     Harness["Harness container (untrusted, dungeness-command-v1)"]
 
     Caller -->|"run spec, task, pricing, credentials"| Compiler
     Compiler -->|"task file named by DUNGENESS_TASK, /workspace/repo"| Harness
-    Harness <-->|"model requests, assigned resources"| Gateway
-    Harness -->|"candidate via evaluate"| Verifier
+    Harness <-->|"model requests, assigned resources, evaluate"| Gateway
+    Gateway -->|"opaque candidate bytes"| Verifier
     Runtime -->|"record.json, usage/, harbor/"| Caller
 ```
 
@@ -47,7 +47,7 @@ The runtime deliberately does not provide:
 | --- | --- | --- | --- |
 | Compiler and records | `dungeness`, `src/dungeness/compiler.py`, `src/dungeness/records.py` | Resolve records, render the Harbor task and Compose topology, write `record.json`. | [Records and execution](../DESIGN.md), [CLI](cli-reference.md) |
 | Sandbox and execution | `src/dungeness/execution/`, `adapters/harbor/`, `agents/common/` | Start one isolated run, launch the harness entrypoint, handle continuation and cleanup. | [Command harnesses](command-harness.md), [network isolation](network-isolation.md) |
-| Gateway | `services/gateway/`, `model-access.json` | Validate native requests, authenticate upstream, filter credential echoes, serve assigned resources. | [Gateway design](../services/DESIGN.md), [request policy](gateway-request-policy.md), [authentication](gateway-authentication.md), [assigned resources](problem-service.md) |
+| Gateway | `services/gateway/`, `model-access.json` | Validate native requests, authenticate upstream, filter credential echoes, serve assigned resources, and mediate evaluation. | [Gateway design](../services/DESIGN.md), [request policy](gateway-request-policy.md), [model access and authentication](model-access.md), [assigned resources](problem-service.md) |
 | Usage ledger | `services/gateway/gateway_usage.py`, `pricing.yaml` | Price usage, enforce spending and request limits, append the canonical event stream. | [Request policy](gateway-request-policy.md#shared-model-spending-and-simultaneous-requests), [evaluation events](evaluation-events.md) |
 | Evaluation | Challenge-owned bundles installed under `verifiers/` | Score intermediate candidates and verify the final candidate. | [Records and execution](../DESIGN.md#trust-boundary), [evaluation events](evaluation-events.md) |
 
@@ -60,19 +60,18 @@ ports and no shared network names.
 flowchart LR
     subgraph Agent["agent_internal (isolated bridge)"]
         Main["main: harness"]
-        Scorer["dev-scorer (optional)"]
     end
     subgraph Problem["problem_internal (isolated bridge, optional)"]
         Prob["problem: task service"]
+        Scorer["dev-scorer: stateless grader"]
     end
     GW["gateway"]
     Final["clean verifier (no network)"]
     Up["fixed provider origins"]
 
-    Main -->|"/model/..., /task, /status"| GW
-    Main -->|"evaluate"| Scorer
-    Scorer -->|"/internal/events"| GW
+    Main -->|"/model/..., /task, /evaluator/*, /status"| GW
     GW -->|"/task, /task/files/name"| Prob
+    GW -->|"/score (opaque bytes)"| Scorer
     GW -->|"external_egress"| Up
 ```
 
@@ -84,9 +83,13 @@ flowchart LR
   packets.
 - `problem` runs a challenge-supplied, read-only task service reachable only
   by the gateway. See [assigned resources](problem-service.md).
-- `dev-scorer` is a trusted, challenge-supplied sidecar. It mounts the usage
-  directory so it can authenticate to the gateway's event collector and
-  append fallback events when the collector is unavailable.
+- `dev-scorer` is a stateless, challenge-supplied sidecar on `problem_internal`
+  (`stateless-evaluator-v1`) with no `usage/` mount, event token, or egress.
+  The gateway mediates `/evaluator/status` and `/evaluator/score`, forwards
+  opaque candidate bytes without unpacking archives, enforces submission and
+  concurrency caps, persists validated passing candidates under
+  `usage/passing-candidates/`, and records ordered `evaluation.completed`
+  events.
 - After the harness exits, Harbor runs the clean verifier in a separate
   `network_mode: none` container on the approved candidate paths.
 
@@ -97,15 +100,15 @@ The isolation controls are:
 2. The gateway drops all capabilities, runs with a read-only root and
    `no-new-privileges`, and disables IPv4 and IPv6 forwarding. The harness drops
    `NET_RAW` and `NET_ADMIN` and also runs with `no-new-privileges`.
-3. Credential files and the usage directory are never mounted into `main` or
-   `problem`.
+3. Credential files and the usage directory are never mounted into `main`,
+   `problem`, or `dev-scorer`.
 4. The launcher strips ambient provider variables before starting Harbor; the
    gateway ignores ambient proxy settings and honors only an explicit
    `DUNGENESS_MODEL_HTTPS_PROXY`.
 
 `make check-run-isolation` tests these controls with two simultaneous runs. See
 [network isolation](network-isolation.md) for requirements and scope, and
-[credential boundaries](gateway-authentication.md#credential-non-disclosure-and-container-boundary)
+[credential boundaries](model-access.md#credential-non-disclosure-and-container-boundary)
 for mounts and permissions.
 
 ## Model request lifecycle
@@ -154,14 +157,16 @@ sequenceDiagram
 
 Exact schemas, limits, deadlines and the harness recovery table are in the
 [request policy](gateway-request-policy.md) and
-[command harnesses](command-harness.md#required-request-error-handling).
+[error handling and recovery](error-handling.md).
 
 ## Evidence
 
 Each run writes `runs/<namespace>/<run-id>/`. `record.json` holds the resolved,
 non-secret configuration and final status. `usage/events.jsonl` is the
 append-only event stream for model exchanges and evaluator results;
-`usage/summary.json` is a derived cache. `harbor/` holds execution output. See
+`usage/summary.json` is a derived cache, and `usage/passing-candidates/` stores
+hash-verified passing candidate snapshots retained by the gateway. `harbor/`
+holds execution output. See
 [persistent run storage](../DESIGN.md#persistent-run-storage) and
 [evaluation events](evaluation-events.md).
 
@@ -169,8 +174,8 @@ append-only event stream for model exchanges and evaluator results;
 
 1. Internal bridges are isolated for IPv4 and IPv6, and the gateway does not
    forward packets between its networks.
-2. Credentials and the usage directory are never mounted into `main` or
-   `problem`.
+2. Credentials and the usage directory are never mounted into `main`,
+   `problem`, or `dev-scorer`.
 3. Transport, header and native-schema validation happen before a request slot
    is acquired or upstream traffic is sent.
 4. Each admitted request is recorded in `usage/summary.json` before dispatch;

@@ -5,4 +5,4 @@ These services run outside the untrusted harness; harness code must not supply
 their credentials or implementation.
 
 See [gateway architecture](DESIGN.md) and
-[authentication](../docs/gateway-authentication.md).
+[model access and authentication](../docs/model-access.md).

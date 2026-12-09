@@ -1,8 +1,9 @@
 # Dungeness Record and Execution Design
 
 This document defines Dungeness's record model, naming conventions, execution
-lifecycle, and persistence rules. See the [operator guide](docs/quick-start.md)
-and [CLI reference](docs/cli-reference.md) for setup and commands.
+lifecycle, and persistence rules. See the [architecture overview](docs/architecture.md)
+for the runtime map, and the [operator guide](docs/quick-start.md) and
+[CLI reference](docs/cli-reference.md) for setup and commands.
 
 Examples below use synthetic records. Operators install their own trusted
 challenge records and verifier assets before running them.
@@ -223,9 +224,9 @@ The current record types are intentionally small.
 | `policy` | Implemented | Trusted execution policy |
 | `service` | Implemented | Trusted runtime service |
 | `adapter` | Implemented | Integration with an execution system |
-| `artifact` | Future catalog type | Searchable output referenced by a run |
+| `artifact` | Future (not implemented) | Searchable output referenced by a run |
 | `experiment` | Implemented orchestration | Controlled collection of run specs |
-| `claim` | Authored; catalog tooling future | Research statement and interpretation plan |
+| `claim` | Future (no runtime or CLI code) | Research statement and interpretation plan |
 
 Verifier bundles are trusted implementations selected by tasks. They are not
 currently catalog records.
@@ -322,24 +323,28 @@ replacement for the universal `created_at` or `published_at` fields.
 
 ### Agent
 
-An agent record selects an installed container image and a
-`dungeness-command-v1` entrypoint. Dependencies, coding-agent versions,
-configuration and session memory belong to that image. The host always uses
-the trusted command adapter. Model access is declared independently in the
-run spec; the same harness can run with different compatible models.
+Only `dungeness-command-v1` is supported. An agent record selects an installed
+container image and a `dungeness-command-v1` entrypoint; the image owns its
+agent software, dependencies, protocol compatibility, configuration, and session
+memory. The trusted command adapter supplies task input and launches the
+entrypoint in the sandbox; a harness cannot select host Python code.
 
-Model pricing, provider credentials, upstream endpoints, and adapter
-implementations are trusted gateway policy under `system/dungeness`, not
+Model access is declared independently in the run spec so the same harness can
+run with different compatible models. Model pricing, provider credentials
+(including temporary subscription access files), upstream endpoints, and adapter
+implementations stay in trusted gateway policy under `system/dungeness`, not
 editable agent metadata. The gateway prices the actual provider/model requested
-and rejects combinations absent from its catalog. The host adapter is fixed to
-the trusted command implementation; a harness cannot select host Python code.
+and rejects combinations absent from its catalog. There is no native agent
+launcher, login flow, or refresh proxy; historical native runs must use their
+original pinned revision.
 
 Repository-maintained agents use `projects/dungeness`. A customized agent can
 use `users/<name>` while keeping the same local ID without collision.
 
 ### Run Spec
 
-A run spec is a reviewable input for one execution:
+A run spec is a reviewable input for one execution (command runs also declare
+`model_access`; see the [CLI reference](docs/cli-reference.md#run-specifications)):
 
 ```yaml
 schema_version: 1
@@ -370,29 +375,29 @@ runtime:
   agent_timeout_sec: 2700
 ```
 
+`initialization.mode` is `checkpoint` (default), `blank`, or `scaffold` (see
+[trusted scaffolds](docs/scaffolds.md)). `initialization.resume_from` cannot be
+combined with `blank` or `scaffold`.
+
 `runtime.agent_timeout_sec` overrides the task's default Harbor agent deadline
-for this run. The rendered instruction reports this hard deadline without prescribing
-work cycles or a finalization strategy.
+for this run. The rendered instruction reports this hard deadline without
+prescribing work cycles or a finalization strategy. `runtime.keep_images`
+defaults to `false`, removing run-scoped Docker images after teardown; set it to
+`true` only for debugging.
 
-`runtime.keep_images` defaults to `false`, so run-scoped Docker images are
-removed after teardown. Set it to `true` only when those images are needed for
-debugging.
-
-External search and fetch are disabled. Legacy `web_search.mode: optional`
-remains parseable but resolves to disabled with zero allowances. The resolved
-mode is captured in provenance. Checkpoint `web_cutoff` remains provenance and
-compatibility data; it does not enable external web access. Research prompts, evaluation
-cadence and subagent topology belong to the harness. The runtime does not load
-strategy profiles or install a `research-worker` command.
+External search and fetch are disabled. Legacy `web_search.mode: optional` and
+legacy `web_search.profile` aliases (`disabled-v1`, `optional-v1`) remain
+parseable but resolve to `disabled` with zero allowances, which is recorded in
+provenance. Checkpoint `web_cutoff` remains provenance and compatibility data;
+it does not enable external web access. Research prompts, evaluation cadence,
+and subagent topology belong to the harness; the runtime does not load strategy
+profiles or install a `research-worker` command.
 
 Task, agent, and checkpoint references are qualified so namespace mismatches
-are detected before execution. The run spec may provide labels, budgets,
-initialization, and runtime defaults. Explicit CLI flags override those values
-for one attempt.
-
-A run spec is not an experiment. It specifies one run. The example above shows
-its record shape; `dungeness init` configures the default namespace for resulting
-runs and does not generate or modify run-spec files.
+are detected before execution. Explicit CLI flags override run-spec defaults
+for one attempt. A run spec specifies one run, not an experiment. `dungeness init`
+configures the default namespace for resulting runs and does not generate or
+modify run-spec files.
 
 ### Run
 
@@ -435,14 +440,12 @@ the run spec preserves which authored configuration was used.
 When `--resume-from` is used, the run also records a qualified `resumed_from`
 relation. The prior run remains a separate immutable observation.
 
-### Artifact
+### Artifact (future; not implemented)
 
-Today, run outputs are retained inside the run's Harbor result directory. There
-is no global artifact catalog or top-level artifact store.
-
-The future `artifact` type will make selected outputs first-class and
-searchable. It can use the same identity, namespace, timestamp, label, and
-relation concepts. We should add it only together with a canonical writer,
+Run outputs are currently retained inside each run's Harbor result directory;
+there is no global artifact catalog or top-level artifact store. A future
+`artifact` type can reuse the same identity, namespace, timestamp, label, and
+relation concepts, and should be added only together with a canonical writer,
 manifest, and storage lifecycle.
 
 ### Experiment
@@ -474,17 +477,13 @@ The first implementation deliberately does not rewrite the experiment as runs
 finish. Attaching resolved run references and output artifacts remains
 separate from orchestration. Upload and publication are also not implemented.
 
-### Claim
+### Claim (future; no runtime or CLI code)
 
-A claim is an authored research proposition and interpretation plan associated
-with an experiment. It may contain:
-
-- a statement or research question;
-- predictions;
-- estimands and formulas;
-- an analysis and reporting plan;
-- validity and failure-handling rules; and
-- known limitations.
+Dungeness has no claim-specific CLI, validator, or catalog code. As a user
+convention, a claim is an authored YAML file stored beside the experiment it
+references to separate research interpretation from execution. It may record a
+statement or research question, predictions, estimands and formulas, an analysis
+and reporting plan, validity and failure-handling rules, and known limitations:
 
 ```yaml
 type: claim
@@ -502,19 +501,13 @@ estimands:
     formula: (reference_score - final_verified_score) / reference_score
 ```
 
-Claims are intentionally separate from experiment execution. Multiple users or
-agents may author different claims about the same experiment, and a claim can
-be proposed before execution and revisited after results exist without
-changing the experiment's run matrix. Conclusions and analyses do not require
-a fixed file format; they can later be represented as referenced artifacts.
-
-There is no claim-specific CLI or catalog implementation yet. For now, a claim
-is an explicitly identified YAML record stored beside the experiment that it
-references.
-
-Personal experiment matrices and analysis scripts are archived separately.
-The generic experiment CLI accepts user-authored local manifests and creates
-ordinary run specs; it does not supply a research strategy.
+Multiple users or agents may author competing claims about the same experiment,
+and a claim can be proposed before execution and revisited afterward without
+changing the run matrix. Conclusions and analyses do not require a fixed file
+format and may later be represented as referenced artifacts. Personal experiment
+matrices and analysis scripts are archived separately; the generic experiment
+CLI accepts user-authored local manifests and creates ordinary run specs without
+supplying a research strategy.
 
 ### System Types
 
@@ -533,35 +526,12 @@ implementation files do not each need record metadata.
 
 ## Labels, Relations, and Time
 
-These dimensions are independent:
-
-- **Namespace** scopes names.
-- **Type** selects record meaning and schema.
-- **Labels** add flexible filtering dimensions.
-- **Relations** preserve provenance and dependencies.
-- **Time** supports historical queries and cutoffs.
-
-Labels should describe facts useful for filtering:
-
-```yaml
-labels:
-  purpose: baseline
-  domain: synthetic-example
-```
-
-Do not encode a type, namespace, or security decision as a label. A label is
-metadata, not authorization.
-
-Relations use qualified references:
-
-```yaml
-relations:
-  problem: problem:public/sample-challenge/sample-problem
-```
-
-Use `created_at` for creation time and `published_at` for discoverability when
-known. Domain-specific time fields, such as a checkpoint's `web_cutoff`, may be
-added under `data`.
+Namespace, type, labels, relations, and time are independent dimensions.
+Labels are flexible filtering metadata, not authorization: do not encode a type,
+namespace, or security decision as a label. Relations always use qualified
+references (`<type>:<namespace>/<id>`). Use `created_at` for creation time,
+`published_at` for discoverability when known, and `data` for domain-specific
+time fields such as a checkpoint's `web_cutoff`.
 
 Future agent search should filter forbidden records before label matching,
 full-text search, ranking, or result counts. The experiment designer or runner,
@@ -608,6 +578,7 @@ Each run lives under:
 ```text
 runs/<namespace>/<run-id>/
   record.json
+  startup.jsonl
   harbor/
   usage/
     events.jsonl
@@ -616,9 +587,10 @@ runs/<namespace>/<run-id>/
     harbor-task/     # only with --keep-render
 ```
 
-`record.json` is canonical Dungeness metadata. Harbor output remains execution
-evidence and run-local artifacts. The temporary render is not canonical and
-there is no top-level `generated/` directory.
+`record.json` is canonical Dungeness metadata. `startup.jsonl` records render
+and container startup timing markers. Harbor output remains execution evidence
+and run-local artifacts. The temporary render is not canonical and there is no
+top-level `generated/` directory.
 
 The run record is written before execution and finalized afterward. Its
 `data.configuration` contains:
@@ -627,7 +599,9 @@ The run record is written before execution and finalized afterward. Its
 - `resolved`: effective references, interfaces, policies, resources, verifier
   settings, initialization, continuation, and limits;
 - `generated`: parsed Harbor task, job, Compose topology, and exact rendered
-  instruction; and
+  instruction;
+- `repository`: Dungeness Git provenance (commit, branch, dirty status, and
+  change fingerprints when available); and
 - `launcher`: pinned launcher versions and environment-file path.
 
 Environment-file contents and real provider credentials are never recorded.
@@ -635,19 +609,20 @@ Environment-file contents and real provider credentials are never recorded.
 `usage/events.jsonl` is the append-only canonical stream ordered by a per-run
 sequence number. Every record includes its source, kind, observed and recorded
 timestamps, and event-specific data. The trusted gateway writes model inputs,
-provider-visible reasoning, model outputs, tool calls, evaluator
-scores and operational events into this stream. Evaluator events also carry the cumulative normalized
-USD snapshot needed to plot score against cost without joining separate logs.
-`usage/summary.json` is an atomically refreshed derived cache, not another raw
-event stream.
+provider-visible reasoning, model outputs, tool calls, evaluator scores, and
+operational events into this stream. Evaluator events also carry the cumulative
+normalized USD snapshot needed to plot score against cost without joining
+separate logs. `usage/summary.json` is an atomically refreshed derived cache,
+not another raw event stream.
 
 Trusted sidecars send events to an authenticated, internal-only gateway
-collector. Its random token is stored in the shared usage volume, which is not
-mounted into the agent container. Provider authorization headers are never part
-of event payloads. OpenAI reasoning summaries are recorded when returned, but
-raw hidden chain-of-thought is unavailable. Accepted provider-visible history
-is retained in its supported protocol; the gateway does not translate between
-protocols. Older records can also contain retired web and research-state events.
+collector. Its random token (`.event-token`) is written to the shared usage
+volume (never mounted into the agent container) and removed at gateway shutdown.
+Provider authorization headers are never part of event payloads. OpenAI
+reasoning summaries are recorded when returned, but raw hidden chain-of-thought
+is unavailable. Accepted provider-visible history is retained in its supported
+protocol; the gateway does not translate between protocols. Older records can
+also contain retired web and research-state events.
 
 If the collector is unavailable after a sidecar action has completed, that
 trusted sidecar appends the same schema under a file lock with `sequence: null`
@@ -655,36 +630,26 @@ and evaluator completions include the latest readable usage snapshot. Fallback
 writes are idempotent by `(source, event_id)`; normal collected events always
 have an integer sequence.
 
-### Command harness execution
-
-Only `dungeness-command-v1` is supported. The solver owns the agent software,
-versions, protocol compatibility and session memory inside its image. The trusted
-command adapter supplies task input and launches the entrypoint in the sandbox.
-Model selection and prices remain separately controlled by run configuration.
-Provider credentials, including temporary subscription access files, stay in the
-gateway. There is no native agent launcher, login flow or refresh proxy.
-Historical native runs must use their original pinned revision.
-
 `dungeness prune <run-id>` permanently removes an unreferenced local run. It
 does not yet implement catalog retention, publication, or artifact garbage
 collection.
 
 ## Trust Boundary
 
-The agent receives a workspace copied from the selected checkpoint. Only task
-approved candidate paths reach:
+See [docs/architecture.md](docs/architecture.md#purpose-and-trust-boundary) for
+the runtime trust model, container isolation controls, and credential
+boundaries. Host attestation or sealed result publication belongs to an
+enclosing platform, not this record schema.
 
-- the metered evaluation sidecar; and
-- the final clean, no-network verifier.
+From the record and verifier boundary:
 
-The agent cannot modify trusted evaluator sources, gateway records, or verifier
-implementation. Provider credentials remain gateway-only. Model calls pass
-through the trusted gateway; external web access is disabled. These container
-boundaries trust the host and Docker administrator. Host attestation or sealed
-result publication belongs to an enclosing platform, not this record schema.
-
-Verifier bundles live under top-level `verifiers/` because they are trusted
-execution implementations, not children of a problem or checkpoint:
+- The agent receives a workspace copied from the selected checkpoint or
+  scaffold. Only task-approved candidate paths reach the metered evaluation
+  sidecar and the final clean, no-network verifier.
+- The agent cannot modify trusted evaluator sources, gateway records, or
+  verifier implementation.
+- Verifier bundles live under top-level `verifiers/` because they are trusted
+  execution implementations, not children of a problem or checkpoint:
 
 ```text
 verifiers/<family>/<bundle>/
@@ -695,9 +660,9 @@ verifiers/<family>/<bundle>/
   test.sh
 ```
 
-The evaluator lock pins the source revision and lists the trusted files copied
-into the clean verifier. Third-party notices travel with copied third-party
-files.
+`evaluator.lock.yaml` pins the source revision and lists the trusted files
+copied into the clean verifier. Third-party notices travel with copied
+third-party files.
 
 ## Unimplemented catalog direction
 
