@@ -225,8 +225,9 @@ class EvaluateCliAndBackendTests(unittest.TestCase):
                 self.logs.mkdir(parents=True, exist_ok=True)
                 self.log_count = 0
 
-            def create(self, image, argv, mounts, workdir, limit, env_vars=None,
+            def create(self, image, argv, mounts, workdir, limit, env=None,
                        user="10000:10000", interactive=False, network="none"):
+                self.last_env = env
                 return "eval-container-123"
 
             def _remove_container(self, *args, failed=False, **kwargs):
@@ -248,7 +249,8 @@ class EvaluateCliAndBackendTests(unittest.TestCase):
                 container_registry=registry,
                 registry_lock=lock,
             )
-            name = engine.create("img", ["sleep", "30"], [], "/work", {})
+            name = engine.create("img", ["sleep", "30"], [], "/work", {}, env={"STAGE": "1"})
+            self.assertEqual(engine.last_env, {"STAGE": "1"})
             self.assertIn(name, registry)
             timer = threading.Timer(0.15, cancel.set)
             timer.start()

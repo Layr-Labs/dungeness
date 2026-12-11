@@ -137,6 +137,15 @@ def compatibility(env, runtime):
     if runtime.get("memory_mib", 0) < env["limits"]["scorer"]["memory_mib"]:
         issues.append("scorer memory exceeds host")
     return issues
+
+def per_slot_evaluator(limits, protected_stages):
+    if protected_stages:
+        mem = limits["scorer"]["memory_mib"] + max(s["limits"]["memory_mib"] for s in protected_stages.values())
+        cpus = limits["scorer"]["cpus"] + max(s["limits"]["cpus"] for s in protected_stages.values())
+    else:
+        mem = max(limits["candidate"]["memory_mib"], limits["scorer"]["memory_mib"])
+        cpus = max(limits["candidate"]["cpus"], limits["scorer"]["cpus"])
+    return {"shared": False, "memory_mib": mem, "cpus": cpus}
 """,
         encoding="utf-8",
     )
@@ -484,6 +493,22 @@ class PackageRunnerContractTests(unittest.TestCase):
             spec_short["limits"]["final_evaluation_timeout_seconds"] = 300
             with self.assertRaisesRegex(ValueError, "shorter than"):
                 validate_host_capacity(spec_short, env, {"cpus": 8, "memory_mib": 32768}, contract)
+
+            # Under-declared resources.evaluator_slot against declared per-slot requirement fails closed!
+            env_protected = {
+                "limits": env["limits"],
+                "protected_stages": {
+                    "proof": {"limits": {"cpus": 4, "memory_mib": 10240}},
+                },
+            }
+            # Declared per-slot is 1+4=5 CPUs and 2048+10240=12288 MiB; spec only declared 4 CPUs.
+            with self.assertRaisesRegex(ValueError, "smaller than the problem's declared per-slot"):
+                validate_host_capacity(spec, env_protected, {"cpus": 16, "memory_mib": 32768}, contract)
+
+            spec_under_mem = json.loads(json.dumps(spec))
+            spec_under_mem["resources"]["evaluator_slot"] = {"cpus": 5, "memory_mib": 4096}
+            with self.assertRaisesRegex(ValueError, "smaller than the problem's declared per-slot"):
+                validate_host_capacity(spec_under_mem, env_protected, {"cpus": 16, "memory_mib": 32768}, contract)
 
     def test_final_score_engine_injects_final_scorer_env_strictly_on_output_stage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

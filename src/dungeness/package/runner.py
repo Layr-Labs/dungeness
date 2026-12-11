@@ -627,6 +627,18 @@ def validate_host_capacity(
 
     ws = spec["resources"]["workspace"]
     slot = spec["resources"]["evaluator_slot"]
+    declared_slot = contract.per_slot_evaluator(
+        env["limits"], env.get("protected_stages") or {}
+    )
+    if (
+        slot["cpus"] < declared_slot["cpus"]
+        or slot["memory_mib"] < declared_slot["memory_mib"]
+    ):
+        raise ValueError(
+            f"resources.evaluator_slot ({slot['cpus']} CPUs, {slot['memory_mib']} MiB) "
+            f"is smaller than the problem's declared per-slot requirement "
+            f"({declared_slot['cpus']} CPUs, {declared_slot['memory_mib']} MiB)."
+        )
     overhead = spec["resources"]["system_overhead_mib"]
     if interactive["enabled"]:
         slots = interactive["max_parallel"]
