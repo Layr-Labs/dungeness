@@ -773,13 +773,24 @@ def build_gateway_environment(
         req_timeout = model_access["model_request_timeout_seconds"]
         if req_timeout is None:
             req_timeout = min(3600, limits["max_seconds"])
+        providers = {pair[0] for pair in model_access["allowed_models"]}
+        # Match dungeness run (compiler.py): actual-spend admission keeps
+        # DUNGENESS_BOUNDED_REQUESTS=0 by default. Only enable legacy bounded
+        # token reservations when max_model_tokens is explicitly set AND the
+        # route is not openai-chatgpt (chatgpt.com/backend-api/codex/responses
+        # rejects gateway-injected max_output_tokens with HTTP 400).
+        bounded_requests = (
+            "1"
+            if limits["max_model_tokens"] is not None and "openai-chatgpt" not in providers
+            else "0"
+        )
         result.update({
             "MAX_MODEL_USD": str(limits["max_model_credits"]),
             "MAX_MODEL_TOKENS": str(limits["max_model_tokens"] or ""),
             "MAX_MODEL_REQUESTS": "1000000",
             "DUNGENESS_ALLOWED_MODELS": json.dumps(model_access["allowed_models"]),
             "DUNGENESS_REQUIRE_MODEL_ALLOWLIST": "1",
-            "DUNGENESS_BOUNDED_REQUESTS": "1",
+            "DUNGENESS_BOUNDED_REQUESTS": bounded_requests,
             "DUNGENESS_MAX_PARALLEL_REQUESTS": str(model_access["max_parallel_requests"]),
             "DUNGENESS_REQUEST_RESERVATION_USD": "0.1",
             "DUNGENESS_MODEL_REQUEST_TIMEOUT_SECONDS": str(req_timeout),
@@ -1193,6 +1204,8 @@ def _run_harness_phase(
                     "ANTHROPIC_API_KEY": "testbed",
                     "TESTBED_GATEWAY_URL": "http://gateway:8080",
                 })
+                if primary["provider"] == "claude-subscription":
+                    harness_env["ANTHROPIC_AUTH_TOKEN"] = "testbed"
             elif need_gateway:
                 harness_env["TESTBED_GATEWAY_URL"] = "http://gateway:8080"
 

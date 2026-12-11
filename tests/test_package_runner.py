@@ -633,6 +633,120 @@ class PackageRunnerContractTests(unittest.TestCase):
             self.assertEqual(gw_env["MODEL_PRICING_PATH"], "/run/dungeness/pricing.yaml")
             self.assertEqual(gw_env["DUNGENESS_EVALUATOR_PORT"], "8090")
             self.assertEqual(gw_env["DUNGENESS_EVALUATOR_TIMEOUT_SECONDS"], "12060")
+            # Matches dungeness run (compiler.py): actual-spend admission keeps bounded requests off by default.
+            self.assertEqual(gw_env["DUNGENESS_BOUNDED_REQUESTS"], "0")
+
+            # Explicit max_model_tokens enables bounded requests for standard API routes,
+            # but never for openai-chatgpt (whose Codex endpoint rejects max_output_tokens).
+            spec_tok = json.loads(json.dumps(spec))
+            spec_tok["limits"]["max_model_tokens"] = 50000
+            gw_env_tok = build_gateway_environment(
+                validate_package_spec(spec_tok), env={"score": {"direction": "minimize"}}
+            )
+            self.assertEqual(gw_env_tok["DUNGENESS_BOUNDED_REQUESTS"], "1")
+
+            spec_codex = json.loads(json.dumps(spec_tok))
+            spec_codex["model_access"] = {
+                "mode": "live",
+                "primary_model": {"provider": "openai-chatgpt", "name": "gpt-6-sol", "reasoning_effort": "high"},
+                "allowed_models": [["openai-chatgpt", "gpt-6-sol"]],
+                "max_parallel_requests": 2,
+                "codex_auth_file": str(root / "auth.json"),
+            }
+            gw_env_codex = build_gateway_environment(
+                validate_package_spec(spec_codex), env={"score": {"direction": "minimize"}}
+            )
+            self.assertEqual(gw_env_codex["DUNGENESS_BOUNDED_REQUESTS"], "0")
+
+    def test_openai_chatgpt_gateway_does_not_inject_max_output_tokens(self) -> None:
+        import asyncio
+        import httpx
+
+        sys.path.insert(0, str(REPO / "services/gateway"))
+        sys.path.insert(0, str(REPO / "services/gateway/tests"))
+        import test_gateway  # noqa: F401
+        import gateway
+        from gateway_runtime import Gateway
+
+        async def _check() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                auth_path = root / "auth.json"
+                auth_path.write_text(
+                    json.dumps({"tokens": {"access_token": "tok-test", "account_id": "acct-test"}}),
+                    encoding="utf-8",
+                )
+                auth_path.chmod(0o600)
+                usage_dir = root / "usage"
+                usage_dir.mkdir(mode=0o700)
+
+                spec = _base_spec(
+                    source=root / "p",
+                    source_sha=HEX_ZERO,
+                    tools=root / "t",
+                    tools_sha=HEX_ZERO,
+                    harness_dir=root / "h",
+                    output=root / "o",
+                )
+                spec["limits"]["max_model_credits"] = 2.0
+                spec["model_access"] = {
+                    "mode": "live",
+                    "primary_model": {"provider": "openai-chatgpt", "name": "gpt-6-sol", "reasoning_effort": "medium"},
+                    "allowed_models": [["openai-chatgpt", "gpt-6-sol"]],
+                    "max_parallel_requests": 2,
+                    "codex_auth_file": str(auth_path),
+                }
+                gw_env = build_gateway_environment(
+                    validate_package_spec(spec), env={"score": {"direction": "minimize"}}
+                )
+                gw_env["TESTBED_USAGE_DIR"] = str(usage_dir)
+                gw_env["DUNGENESS_CHATGPT_AUTH_FILE"] = str(auth_path)
+                gw_env.pop("DUNGENESS_CREDENTIALS_FILE", None)
+
+                forwarded_bodies: list[dict] = []
+
+                def upstream_transport(request: httpx.Request) -> httpx.Response:
+                    forwarded_bodies.append(json.loads(request.read()))
+                    return httpx.Response(
+                        200,
+                        json={
+                            "id": "resp-codex-1",
+                            "status": "completed",
+                            "output": [],
+                            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                        },
+                    )
+
+                with patch.dict(os.environ, gw_env):
+                    runtime = Gateway()
+                    await runtime.client.aclose()
+                    runtime.client = httpx.AsyncClient(
+                        transport=httpx.MockTransport(upstream_transport), follow_redirects=False
+                    )
+                    try:
+                        with patch.object(gateway, "gateway", runtime):
+                            async with httpx.AsyncClient(
+                                transport=httpx.ASGITransport(app=gateway.app),
+                                base_url="http://gateway",
+                            ) as client:
+                                resp = await client.post(
+                                    "/model/chatgpt/v1/responses",
+                                    json={
+                                        "model": "gpt-6-sol",
+                                        "instructions": "Be brief.",
+                                        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+                                        "store": False,
+                                    },
+                                )
+                                self.assertEqual(resp.status_code, 200, resp.text)
+                    finally:
+                        await runtime.evaluator.aclose()
+                        await runtime.client.aclose()
+
+                self.assertEqual(len(forwarded_bodies), 1)
+                self.assertNotIn("max_output_tokens", forwarded_bodies[0])
+
+        asyncio.run(_check())
 
     def test_cli_run_package_fails_closed_on_bad_spec_without_needing_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
