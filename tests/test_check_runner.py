@@ -531,3 +531,55 @@ class CheckRunnerTests(unittest.TestCase):
             "check.py: error: Gateway requirements and pyproject.toml must declare "
             "the same pinned dependencies.\n"
         ), result.stderr)
+
+    def test_timeout_validation_and_env_precedence(self):
+        for invalid in ("0", "-1", "nan", "inf", "soon"):
+            with self.subTest(invalid=invalid):
+                result = self.check("--timeout", invalid)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--timeout", result.stderr)
+        self.env["DUNGENESS_CHECK_TIMEOUT_SECONDS"] = "invalid"
+        result = self.check()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("DUNGENESS_CHECK_TIMEOUT_SECONDS", result.stderr)
+        result = self.check("--timeout", "10", "--jobs", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+    def test_worker_timeout_kills_process_group_and_fails_closed(self):
+        self.module(SUITES[0], "test_hang.py", f"""
+            import os
+            from pathlib import Path
+            import subprocess
+            import sys
+            import time
+            import unittest
+
+            class Hang(unittest.TestCase):
+                def test_hang(self):
+                    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep({3 * STARTUP_TIMEOUT})"])
+                    Path("hang.tmp").write_text(f"{{os.getpid()}} {{child.pid}}")
+                    Path("hang.tmp").rename("hang-pids")
+                    time.sleep({3 * STARTUP_TIMEOUT})
+        """)
+        result = self.check("--jobs", "2", "--timeout", "1")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("tests/test_hang.py timed out after 1s", result.stderr)
+        marker = self.root / "hang-pids"
+        if marker.exists():
+            for raw_pid in marker.read_text().split():
+                pid = int(raw_pid)
+                deadline = time.monotonic() + STARTUP_TIMEOUT
+                while True:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                    status = subprocess.run(
+                        ["ps", "-p", str(pid), "-o", "stat="],
+                        capture_output=True, text=True, check=False,
+                    )
+                    if status.returncode == 0 and status.stdout.strip().startswith("Z"):
+                        break
+                    self.assertLess(time.monotonic(), deadline, f"timed-out process {pid} survived")
+                    time.sleep(.01)

@@ -9,6 +9,7 @@ from fnmatch import fnmatch
 import io
 from itertools import zip_longest
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -24,11 +25,21 @@ from unittest import loader
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = ("tests", "services/gateway/tests", "tools/transcripts")
 JOBS_ENV = "DUNGENESS_CHECK_JOBS"
+TIMEOUT_ENV = "DUNGENESS_CHECK_TIMEOUT_SECONDS"
 TEST_PATTERN = "test*.py"
 # More workers can contend with the gateway's short deadline tests.
 DEFAULT_MAX_JOBS = 4
+DEFAULT_TARGET_TIMEOUT_SECONDS = 120.0
 # The policy module takes longer than any other target. Start it before the queue.
 SLOWEST_TARGET = Path("services/gateway/tests/test_request_policy.py")
+
+
+class WorkerTimeoutError(TimeoutError):
+    def __init__(self, target, timeout, completed):
+        super().__init__(f"timed out after {timeout:g}s")
+        self.target = target
+        self.timeout = timeout
+        self.completed = completed
 
 
 def suite_targets(directory):
@@ -91,7 +102,7 @@ def run_worker(target, report_path):
     return int(not result.wasSuccessful())
 
 
-async def run_target(target, report_path, environment, slots):
+async def run_target(target, report_path, environment, slots, timeout=DEFAULT_TARGET_TIMEOUT_SECONDS):
     async with slots:
         with TemporaryFile() as stdout, TemporaryFile() as stderr:
             started = time.perf_counter()
@@ -101,13 +112,17 @@ async def run_target(target, report_path, environment, slots):
                 process_group=0 if os.name == "posix" else None,
             ))
             process = None
+            timed_out = False
             try:
                 try:
                     process = await asyncio.shield(launch)
                 except asyncio.CancelledError:
                     process = await launch
                     raise
-                await process.wait()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=timeout)
+                except TimeoutError:
+                    timed_out = True
             finally:
                 if process is not None and process.returncode is None:
                     with suppress(ProcessLookupError, PermissionError):
@@ -122,6 +137,8 @@ async def run_target(target, report_path, environment, slots):
             stdout.seek(0)
             stderr.seek(0)
             completed = subprocess.CompletedProcess(target, process.returncode, stdout.read(), stderr.read())
+            if timed_out:
+                raise WorkerTimeoutError(target, timeout, completed)
             return completed, started, time.perf_counter()
 
 
@@ -195,7 +212,7 @@ def print_suite_result(reports, elapsed):
     return status
 
 
-async def parallel_checks(jobs, environment):
+async def parallel_checks(jobs, environment, timeout=DEFAULT_TARGET_TIMEOUT_SECONDS):
     suites = {directory: suite_targets(directory) for directory in SUITES}
     targets = [target for row in zip_longest(*suites.values()) for target in row if target is not None]
     targets.sort(key=lambda target: target != SLOWEST_TARGET)
@@ -203,7 +220,7 @@ async def parallel_checks(jobs, environment):
     with TemporaryDirectory(prefix="dungeness-check-") as directory:
         paths = {target: Path(directory) / f"{index}.json" for index, target in enumerate(targets)}
         tasks = {
-            target: asyncio.create_task(run_target(target, paths[target], environment, slots))
+            target: asyncio.create_task(run_target(target, paths[target], environment, slots, timeout=timeout))
             for target in targets
         }
         try:
@@ -215,6 +232,16 @@ async def parallel_checks(jobs, environment):
                 reports = []
                 starts, finishes = [], []
                 for target, result in zip(group, results):
+                    if isinstance(result, WorkerTimeoutError):
+                        for stream, data in ((sys.stdout, result.completed.stdout),
+                                             (sys.stderr, result.completed.stderr)):
+                            stream.buffer.write(data)
+                            stream.buffer.flush()
+                        print(
+                            f"Check worker for {target} timed out after {result.timeout:g}s",
+                            file=sys.stderr,
+                        )
+                        continue
                     if isinstance(result, Exception):
                         print(f"Check worker for {target} could not run: {result}", file=sys.stderr)
                         continue
@@ -258,7 +285,7 @@ async def parallel_checks(jobs, environment):
     return 0
 
 
-async def run_parallel(jobs, environment):
+async def run_parallel(jobs, environment, timeout=DEFAULT_TARGET_TIMEOUT_SECONDS):
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     terminated_by = None
@@ -277,7 +304,7 @@ async def run_parallel(jobs, environment):
                 if sig is not None and signal.getsignal(sig) is not signal.SIG_IGN:
                     loop.add_signal_handler(sig, terminate, sig)
                     handled_signals.append(sig)
-        return await parallel_checks(jobs, environment)
+        return await parallel_checks(jobs, environment, timeout=timeout)
     except asyncio.CancelledError:
         if terminated_by is not None:
             return 128 + terminated_by
@@ -294,20 +321,39 @@ def main() -> int:
     parser.add_argument("--jobs", metavar="N",
                         help=f"run up to N checks at once (default: up to {DEFAULT_MAX_JOBS}, "
                              f"or {JOBS_ENV}; use 1 for serial discovery)")
+    parser.add_argument("--timeout", metavar="SECONDS",
+                        help=f"per-target timeout in seconds (default: {DEFAULT_TARGET_TIMEOUT_SECONDS:g}, "
+                             f"or {TIMEOUT_ENV})")
     parser.add_argument("--_worker", nargs=2, type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args._worker:
         return run_worker(*args._worker)
+
+    timeout_source = "--timeout" if args.timeout is not None else TIMEOUT_ENV
+    timeout_setting = args.timeout if args.timeout is not None else os.environ.get(TIMEOUT_ENV)
+    target_timeout = DEFAULT_TARGET_TIMEOUT_SECONDS
+    if timeout_setting is not None:
+        try:
+            target_timeout = float(timeout_setting)
+        except ValueError:
+            parser.error(f"{timeout_source} must be a positive finite number")
+        if not math.isfinite(target_timeout) or target_timeout <= 0:
+            parser.error(f"{timeout_source} must be a positive finite number")
+
     if args.harbor_only:
         from harbor.environments.base import ExecResult  # noqa: F401
         print("Checking Harbor adapter contract", flush=True)
         environment = dict(os.environ)
         environment["PYTHONPATH"] = str(ROOT / "tests")
-        return subprocess.run(
-            [sys.executable, "-m", "unittest", "-k", "test_adapter_",
-             "test_command_harness.CommandHarnessTests"],
-            cwd=ROOT, env=environment,
-        ).returncode
+        try:
+            return subprocess.run(
+                [sys.executable, "-m", "unittest", "-k", "test_adapter_",
+                 "test_command_harness.CommandHarnessTests"],
+                cwd=ROOT, env=environment, timeout=target_timeout,
+            ).returncode
+        except subprocess.TimeoutExpired:
+            print(f"Harbor adapter contract check timed out after {target_timeout:g}s", file=sys.stderr)
+            return 1
 
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())
     declared = set(project["project"]["dependencies"] + project["dependency-groups"]["gateway"])
@@ -331,14 +377,19 @@ def main() -> int:
     environment = dict(os.environ)
     environment["PYTHONPATH"] = os.pathsep.join(str(ROOT / path) for path in ("src", "services/gateway"))
     if jobs > 1:
-        return asyncio.run(run_parallel(jobs, environment))
+        return asyncio.run(run_parallel(jobs, environment, timeout=target_timeout))
 
     for directory in SUITES:
         print(f"Checking {directory}", flush=True)
-        result = subprocess.run(
-            [sys.executable, "-m", "unittest", "discover", "-s", directory],
-            cwd=ROOT, env=environment,
-        )
+        suite_timeout = target_timeout * max(1, len(suite_targets(directory)))
+        try:
+            result = subprocess.run(
+                [sys.executable, "-m", "unittest", "discover", "-s", directory],
+                cwd=ROOT, env=environment, timeout=suite_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            print(f"Check suite {directory} timed out after {suite_timeout:g}s", file=sys.stderr)
+            return 1
         if result.returncode:
             return result.returncode
     return 0
