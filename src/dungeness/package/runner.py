@@ -803,6 +803,7 @@ def build_gateway_environment(
             "DUNGENESS_EVALUATOR_DIRECTION": direction,
             "DUNGENESS_EVALUATOR_TIMEOUT_SECONDS": str(interactive["timeout_seconds"]),
             "DUNGENESS_EVALUATOR_MAX_SOURCE_BYTES": str(interactive["max_source_bytes"]),
+            "DUNGENESS_EVALUATOR_ALLOW_NULL_RETAINED": "1",
         })
     return result
 
@@ -955,9 +956,17 @@ def _create_interactive_session(
     architecture: str,
     problem_network: str,
 ):
-    """Hook for Commit 3 interactive evaluator session; fails closed if not yet installed."""
-    raise ValueError(
-        "Interactive package evaluation requires the package-interactive-eval-v1 backend."
+    from dungeness.package.engine import InteractiveEvalSession
+
+    return InteractiveEvalSession(
+        spec=spec,
+        author=author,
+        checks=checks,
+        env=env,
+        definition=definition,
+        stage=stage,
+        architecture=architecture,
+        problem_network=problem_network,
     )
 
 
