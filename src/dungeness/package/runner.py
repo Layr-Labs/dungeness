@@ -442,6 +442,7 @@ def build_gateway_environment(spec: dict[str, Any], *, env: dict[str, Any], eval
             "DUNGENESS_EVALUATOR_DIRECTION": str(env.get("score", {}).get("direction", "minimize")),
             "DUNGENESS_EVALUATOR_TIMEOUT_SECONDS": str(ie["timeout_seconds"]),
             "DUNGENESS_EVALUATOR_MAX_SOURCE_BYTES": str(ie["max_source_bytes"]),
+            "DUNGENESS_EVALUATOR_ALLOW_NULL_RETAINED": "1",
         })
     return result
 
@@ -544,7 +545,12 @@ def _wait_gateway_settled(author, usage_dir: Path) -> dict[str, Any]:
 
 
 def _create_interactive_session(*, spec, author, checks, env, definition, stage, architecture, problem_network):
-    raise ValueError("Interactive package evaluation requires the package-interactive-eval-v1 backend.")
+    from dungeness.package.engine import InteractiveEvalSession
+
+    return InteractiveEvalSession(
+        spec=spec, author=author, checks=checks, env=env, definition=definition,
+        stage=stage, architecture=architecture, problem_network=problem_network,
+    )
 
 
 def _cleanup_docker(author, *, session=None, containers=(), networks=()) -> None:
