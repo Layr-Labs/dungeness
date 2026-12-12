@@ -10,6 +10,7 @@ permissions:
 jobs:
   offline:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         python: ["3.11", "3.12"]
@@ -22,9 +23,12 @@ jobs:
           version: "0.12.3"
           python-version: ${{ matrix.python }}
           enable-cache: true
-      - run: make check-core
+      - name: Offline component checks
+        timeout-minutes: 10
+        run: make check-core
       - name: Native Google SDK contract
         if: matrix.python == '3.12'
+        timeout-minutes: 3
         run: >-
           uv run --locked --isolated --python 3.12 --group gateway --group google-sdk python -B -c
           "import importlib.metadata as m, runpy, sys;
@@ -33,6 +37,7 @@ jobs:
           runpy.run_path('script/check-google-client.py', run_name='__main__')"
       - name: Harbor adapter contract
         if: matrix.python == '3.12'
+        timeout-minutes: 3
         run: make check-harbor
 
   gateway-isolation:
@@ -43,6 +48,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Gateway isolation with synthetic credentials
+        timeout-minutes: 8
         run: python3 script/check-gateway-isolation.py
 
   run-isolation:
@@ -57,6 +63,7 @@ jobs:
           version: "0.12.3"
           python-version: "3.12"
       - name: Two concurrent runs with synthetic services and credentials
+        timeout-minutes: 8
         run: make check-run-isolation
 
   runtime-verification:
