@@ -18,6 +18,7 @@
     "validated-access-selection-v1",
     "google-native-protocol-v1",
     "gateway-mediated-evaluator-v1",
-    "package-runner-v1"
+    "package-runner-v1",
+    "package-interactive-eval-v1"
   ]
 }
