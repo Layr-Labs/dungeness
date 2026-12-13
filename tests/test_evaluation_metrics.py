@@ -19,7 +19,8 @@ class EvaluationMetricsTests(unittest.TestCase):
 
     def test_legacy_metrics_exclude_standard_event_metadata(self):
         self.assertEqual(evaluation_metrics({
-            "score": 2, "best_score": 1, "duration_ms": 10, "sequence": 3,
+            "score": 2, "best_score": 1, "duration_ms": 10, "queue_wait_ms": 250,
+            "eval_elapsed_ms": 10, "elapsed_seconds": 12.5, "sequence": 3,
             "submissions_used": 1, "submissions_remaining": 3, "submissions_limit": 4,
             "throughput": 5.5, "memory_bytes": 1024,
         }), {"throughput": 5.5, "memory_bytes": 1024})

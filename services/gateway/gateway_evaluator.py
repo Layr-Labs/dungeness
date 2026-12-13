@@ -365,6 +365,7 @@ class EvaluatorProxy:
         source_sha256 = hashlib.sha256(body).hexdigest()
         request_id = getattr(request.state, "request_id", None)
 
+        queued_at = time.monotonic()
         slot_state = await self._acquire_slot(request)
         if slot_state != "acquired":
             if slot_state == "queue_full":
@@ -383,9 +384,12 @@ class EvaluatorProxy:
                 status_code=499,
             )
 
+        queue_wait_ms = max(0, round((time.monotonic() - queued_at) * 1000))
         try:
             event_id = self.gateway.ledger.admit_evaluation(
-                source_sha256=source_sha256, request_id=request_id
+                source_sha256=source_sha256,
+                request_id=request_id,
+                queue_wait_ms=queue_wait_ms,
             )
             if event_id is None:
                 METRICS.increment(
@@ -441,6 +445,7 @@ class EvaluatorProxy:
                         "operation": "score",
                         "status": "cancelled",
                         "duration_ms": duration_ms,
+                        "queue_wait_ms": queue_wait_ms,
                         "source_sha256": source_sha256,
                     },
                     direction=self.direction,
@@ -455,6 +460,7 @@ class EvaluatorProxy:
                         "operation": "score",
                         "status": "timeout",
                         "duration_ms": duration_ms,
+                        "queue_wait_ms": queue_wait_ms,
                         "source_sha256": source_sha256,
                     },
                     direction=self.direction,
@@ -471,6 +477,7 @@ class EvaluatorProxy:
                         "operation": "score",
                         "status": "error",
                         "duration_ms": duration_ms,
+                        "queue_wait_ms": queue_wait_ms,
                         "source_sha256": source_sha256,
                     },
                     direction=self.direction,
@@ -504,6 +511,7 @@ class EvaluatorProxy:
                         "operation": "score",
                         "status": "error",
                         "duration_ms": duration_ms,
+                        "queue_wait_ms": queue_wait_ms,
                         "source_sha256": source_sha256,
                     },
                     direction=self.direction,
@@ -552,6 +560,7 @@ class EvaluatorProxy:
                         "operation": "score",
                         "status": "error",
                         "duration_ms": duration_ms,
+                        "queue_wait_ms": queue_wait_ms,
                         "source_sha256": source_sha256,
                     },
                     direction=self.direction,
@@ -570,6 +579,7 @@ class EvaluatorProxy:
                 "score": score,
                 "metrics": metrics,
                 "duration_ms": duration_ms,
+                "queue_wait_ms": queue_wait_ms,
                 "source_sha256": source_sha256,
                 "candidate_sha256": candidate_sha256,
             }

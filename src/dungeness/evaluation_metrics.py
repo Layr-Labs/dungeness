@@ -11,7 +11,8 @@ EVENT_FIELDS = frozenset({
     "request_id", "observed_at", "recorded_at", "timestamp", "operation",
     "status", "score", "best_score", "candidate_sha256", "source_sha256",
     "submissions_used", "submissions_limit", "submissions_remaining",
-    "duration_ms", "usage", "cumulative_usage", "error", "message", "metrics",
+    "duration_ms", "queue_wait_ms", "eval_elapsed_ms", "elapsed_seconds",
+    "usage", "cumulative_usage", "error", "message", "metrics",
 })
 
 

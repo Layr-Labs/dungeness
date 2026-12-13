@@ -975,7 +975,11 @@ class UsageLedger:
             }
 
     def admit_evaluation(
-        self, *, source_sha256: str, request_id: str | None = None
+        self,
+        *,
+        source_sha256: str,
+        request_id: str | None = None,
+        queue_wait_ms: int | None = None,
     ) -> str | None:
         """Atomically reserve one evaluation submission or record budget exhaustion."""
         import time
@@ -984,20 +988,23 @@ class UsageLedger:
             used = int(self.evaluation["submissions_used"])
             limit = self.evaluation["submissions_limit"]
             if limit is not None and used >= int(limit):
+                data: dict[str, Any] = {
+                    "operation": "score",
+                    "status": "budget_rejected",
+                    "source_sha256": source_sha256,
+                    "submissions_used": used,
+                    "submissions_limit": limit,
+                    "best_score": self.evaluation["best_score"],
+                }
+                if queue_wait_ms is not None:
+                    data["queue_wait_ms"] = queue_wait_ms
                 self.ingest(
                     {
                         "source": "evaluator",
                         "kind": "evaluation.completed",
                         "event_id": f"evaluation:budget:{time.time_ns()}",
                         "request_id": request_id,
-                        "data": {
-                            "operation": "score",
-                            "status": "budget_rejected",
-                            "source_sha256": source_sha256,
-                            "submissions_used": used,
-                            "submissions_limit": limit,
-                            "best_score": self.evaluation["best_score"],
-                        },
+                        "data": data,
                     }
                 )
                 return None

@@ -829,6 +829,131 @@ class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
                             and e.get("kind") == "evaluation.completed"
                         ]
                         self.assertEqual(eval_statuses, ["cancelled"])
+                        self.assertIs(type(events[-1]["data"]["queue_wait_ms"]), int)
+                        self.assertGreaterEqual(events[-1]["data"]["queue_wait_ms"], 0)
+            finally:
+                await runtime.evaluator.aclose()
+                await runtime.client.aclose()
+
+    async def test_queue_wait_ms_recorded_separately_from_duration_ms_across_outcomes(
+        self,
+    ) -> None:
+        slot_entered = asyncio.Event()
+
+        async def timed_scorer(request: httpx.Request) -> httpx.Response:
+            body = request.read()
+            if body == b"slow-first":
+                slot_entered.set()
+                await asyncio.sleep(0.15)
+                files = {"mod.rs": "pub const A: usize = 1;\n"}
+                digest = candidate_digest(files)
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "score": 100,
+                        "candidate_sha256": digest,
+                        "retained_candidate": {
+                            "schema_version": 1,
+                            "candidate_sha256": digest,
+                            "files": files,
+                        },
+                    },
+                )
+            if body == b"queued-second":
+                files = {"mod.rs": "pub const B: usize = 2;\n"}
+                digest = candidate_digest(files)
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "score": 90,
+                        "candidate_sha256": digest,
+                        "retained_candidate": {
+                            "schema_version": 1,
+                            "candidate_sha256": digest,
+                            "files": files,
+                        },
+                    },
+                )
+            if body == b"timeout-case":
+                raise httpx.ReadTimeout("timed out")
+            if body == b"upstream-500":
+                return httpx.Response(500, json={"error": "boom"})
+            raise httpx.ConnectError("connection lost")
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ,
+            {
+                "TESTBED_RUN_ID": "queue-wait-telemetry-run",
+                "TESTBED_USAGE_DIR": folder,
+                "DUNGENESS_EVALUATOR_PORT": "8090",
+                "DUNGENESS_MAX_SUBMISSIONS": "5",
+                "DUNGENESS_MAX_PARALLEL_EVALUATIONS": "1",
+            },
+        ):
+            runtime = Gateway()
+            await runtime.evaluator.aclose()
+            runtime.evaluator.client = httpx.AsyncClient(
+                transport=httpx.MockTransport(timed_scorer),
+                follow_redirects=False,
+            )
+            try:
+                with patch.object(gateway, "gateway", runtime):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=gateway.app),
+                        base_url="http://gateway",
+                    ) as client:
+                        t1 = asyncio.create_task(
+                            client.post("/evaluator/score", content=b"slow-first")
+                        )
+                        await asyncio.wait_for(slot_entered.wait(), timeout=3)
+                        t2 = asyncio.create_task(
+                            client.post("/evaluator/score", content=b"queued-second")
+                        )
+                        r1, r2 = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=3)
+                        self.assertEqual(r1.status_code, 200)
+                        self.assertEqual(r2.status_code, 200)
+                        self.assertNotIn("queue_wait_ms", r1.json())
+                        self.assertNotIn("queue_wait_ms", r2.json())
+
+                        r_timeout = await client.post("/evaluator/score", content=b"timeout-case")
+                        self.assertEqual(r_timeout.status_code, 504)
+                        r_500 = await client.post("/evaluator/score", content=b"upstream-500")
+                        self.assertEqual(r_500.status_code, 502)
+                        r_conn = await client.post("/evaluator/score", content=b"conn-err")
+                        self.assertEqual(r_conn.status_code, 502)
+                        # 6th call exceeds MAX_SUBMISSIONS=5 -> budget_rejected
+                        r_budget = await client.post("/evaluator/score", content=b"budget-over")
+                        self.assertEqual(r_budget.status_code, 429)
+
+                events = [
+                    json.loads(line)
+                    for line in (Path(folder) / "events.jsonl").read_text().splitlines()
+                    if line.strip()
+                ]
+                eval_events = [
+                    e
+                    for e in events
+                    if e.get("source") == "evaluator"
+                    and e.get("kind") == "evaluation.completed"
+                ]
+                self.assertEqual(
+                    [e["data"]["status"] for e in eval_events],
+                    ["ok", "ok", "timeout", "error", "error", "budget_rejected"],
+                )
+                for ev in eval_events:
+                    qwait = ev["data"]["queue_wait_ms"]
+                    self.assertIs(type(qwait), int)
+                    self.assertGreaterEqual(qwait, 0)
+
+                first, second = eval_events[0]["data"], eval_events[1]["data"]
+                # First request ran immediately (low queue wait, >= 100ms execution duration).
+                self.assertLess(first["queue_wait_ms"], 100)
+                self.assertGreaterEqual(first["duration_ms"], 100)
+                # Second request waited for slot 1 (~150ms), then executed immediately (< 100ms).
+                self.assertGreaterEqual(second["queue_wait_ms"], 100)
+                self.assertLess(second["duration_ms"], 100)
             finally:
                 await runtime.evaluator.aclose()
                 await runtime.client.aclose()
