@@ -2003,6 +2003,19 @@ def main() -> int:
     )
     add_run_arguments(run_parser)
     run_parser.set_defaults(handler=execute_run)
+    run_package_parser = subparsers.add_parser(
+        "run-package", help="execute one openrsi-problem-v1 package spec"
+    )
+    run_package_parser.add_argument("spec", help="path to a run-package JSON spec file")
+    run_package_parser.add_argument(
+        "--validate-only", action="store_true",
+        help="validate spec, pinned hashes, policy, and host capacity without running containers",
+    )
+    run_package_parser.add_argument(
+        "--skip-image-check", action="store_true",
+        help="with --validate-only, skip docker image inspect checks",
+    )
+    run_package_parser.set_defaults(handler=execute_run_package)
     runs_parser = subparsers.add_parser(
         "runs", help="find runs produced from a run spec"
     )
@@ -2142,6 +2155,17 @@ def main() -> int:
         return error.returncode
     except KeyboardInterrupt:
         return 130
+
+
+def execute_run_package(args: argparse.Namespace) -> int:
+    from dungeness.package.runner import main as run_package_main
+
+    cli_args = [args.spec]
+    if args.validate_only:
+        cli_args.append("--validate-only")
+    if args.skip_image_check:
+        cli_args.append("--skip-image-check")
+    return run_package_main(cli_args)
 
 
 def show_providers(args: argparse.Namespace) -> int:

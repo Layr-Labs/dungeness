@@ -833,6 +833,103 @@ class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
                 await runtime.evaluator.aclose()
                 await runtime.client.aclose()
 
+    async def test_explicit_null_retained_candidate_opt_out_and_filename_header(self) -> None:
+        seen_headers: list[dict[str, str]] = []
+        mode = {"omit_key": False}
+
+        def scorer_transport(request: httpx.Request) -> httpx.Response:
+            seen_headers.append(dict(request.headers))
+            payload: dict[str, object] = {
+                "status": "ok",
+                "score": 12345,
+                "candidate_sha256": "a" * 64,
+                "note": "latency (ns, minimize)",
+            }
+            if not mode["omit_key"]:
+                payload["retained_candidate"] = None
+            return httpx.Response(200, json=payload)
+
+        # Default (opt-out disabled): retained_candidate: null MUST still fail closed (502).
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ,
+            {
+                "TESTBED_RUN_ID": "null-retained-default",
+                "TESTBED_USAGE_DIR": folder,
+                "DUNGENESS_EVALUATOR_PORT": "8090",
+                "DUNGENESS_MAX_SUBMISSIONS": "5",
+                "DUNGENESS_EVALUATOR_ALLOW_NULL_RETAINED": "0",
+            },
+        ):
+            runtime = Gateway()
+            await runtime.evaluator.aclose()
+            runtime.evaluator.client = httpx.AsyncClient(
+                transport=httpx.MockTransport(scorer_transport), follow_redirects=False
+            )
+            try:
+                with patch.object(gateway, "gateway", runtime):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=gateway.app),
+                        base_url="http://gateway",
+                    ) as client:
+                        resp = await client.post("/evaluator/score", content=b"candidate")
+                        self.assertEqual(resp.status_code, 502)
+            finally:
+                await runtime.evaluator.aclose()
+                await runtime.client.aclose()
+
+        # With DUNGENESS_EVALUATOR_ALLOW_NULL_RETAINED=1: explicit retained_candidate: null succeeds;
+        # omitting the key completely still fails closed (502); valid X-Candidate-Filename forwards
+        # while traversal header is rejected with 400 + refund.
+        seen_headers.clear()
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ,
+            {
+                "TESTBED_RUN_ID": "null-retained-enabled",
+                "TESTBED_USAGE_DIR": folder,
+                "DUNGENESS_EVALUATOR_PORT": "8090",
+                "DUNGENESS_MAX_SUBMISSIONS": "5",
+                "DUNGENESS_EVALUATOR_ALLOW_NULL_RETAINED": "1",
+            },
+        ):
+            runtime = Gateway()
+            await runtime.evaluator.aclose()
+            runtime.evaluator.client = httpx.AsyncClient(
+                transport=httpx.MockTransport(scorer_transport), follow_redirects=False
+            )
+            try:
+                with patch.object(gateway, "gateway", runtime):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=gateway.app),
+                        base_url="http://gateway",
+                    ) as client:
+                        ok_resp = await client.post(
+                            "/evaluator/score",
+                            content=b"candidate-bytes",
+                            headers={"x-candidate-filename": "src/lib.rs"},
+                        )
+                        self.assertEqual(ok_resp.status_code, 200)
+                        self.assertEqual(ok_resp.json()["score"], 12345)
+                        self.assertEqual(seen_headers[-1].get("x-candidate-filename"), "src/lib.rs")
+                        self.assertFalse((Path(folder) / "passing-candidates").exists())
+
+                        # Traversal header rejected with 400 and refunded.
+                        bad_hdr = await client.post(
+                            "/evaluator/score",
+                            content=b"candidate-bytes",
+                            headers={"x-candidate-filename": "../escape.rs"},
+                        )
+                        self.assertEqual(bad_hdr.status_code, 400)
+                        status_now = (await client.get("/evaluator/status")).json()
+                        self.assertEqual(status_now["submissions_used"], 1)
+
+                        # Missing retained_candidate key entirely still fails closed (502).
+                        mode["omit_key"] = True
+                        missing_key = await client.post("/evaluator/score", content=b"candidate-2")
+                        self.assertEqual(missing_key.status_code, 502)
+            finally:
+                await runtime.evaluator.aclose()
+                await runtime.client.aclose()
+
 
 if __name__ == "__main__":
     unittest.main()

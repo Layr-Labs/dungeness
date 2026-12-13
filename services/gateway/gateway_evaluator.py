@@ -43,7 +43,9 @@ MAX_RETAINED_CANDIDATE_BYTES = 8 * 1024 * 1024
 MAX_RETAINED_CANDIDATE_FILES = 2000
 MAX_DETAIL_CHARS = 65536
 MAX_NOTE_CHARS = 4096
+MAX_REASON_CHARS = 256
 MAX_ERROR_CHARS = 400
+MAX_FILENAME_CHARS = 512
 DEFAULT_MAX_EVALUATOR_WAITERS = 16
 MAX_EVALUATOR_WAITERS_CEILING = 32
 
@@ -61,6 +63,7 @@ def parse_evaluator_settings(environ: os._Environ[str] | dict[str, str]) -> dict
             "direction": "minimize",
             "timeout_seconds": 1800.0,
             "max_source_bytes": DEFAULT_MAX_SOURCE_BYTES,
+            "allow_null_retained_candidate": False,
         }
     try:
         port = int(raw_port)
@@ -123,6 +126,11 @@ def parse_evaluator_settings(environ: os._Environ[str] | dict[str, str]) -> dict
             f"DUNGENESS_EVALUATOR_MAX_WAITERS must be in 0..{MAX_EVALUATOR_WAITERS_CEILING}."
         )
 
+    raw_allow_null = environ.get("DUNGENESS_EVALUATOR_ALLOW_NULL_RETAINED", "").strip()
+    if raw_allow_null not in {"", "0", "1"}:
+        raise ValueError("DUNGENESS_EVALUATOR_ALLOW_NULL_RETAINED must be 0 or 1.")
+    allow_null_retained_candidate = raw_allow_null == "1"
+
     return {
         "enabled": True,
         "port": port,
@@ -132,6 +140,7 @@ def parse_evaluator_settings(environ: os._Environ[str] | dict[str, str]) -> dict
         "direction": direction,
         "timeout_seconds": timeout_seconds,
         "max_source_bytes": max_source_bytes,
+        "allow_null_retained_candidate": allow_null_retained_candidate,
     }
 
 
@@ -258,6 +267,9 @@ class EvaluatorProxy:
         self.direction: str = settings["direction"]
         self.timeout_seconds: float = settings["timeout_seconds"]
         self.max_source_bytes: int = settings["max_source_bytes"]
+        self.allow_null_retained_candidate: bool = bool(
+            settings.get("allow_null_retained_candidate", False)
+        )
         self._active = 0
         self._waiters: deque[asyncio.Event] = deque()
         self.client: httpx.AsyncClient | None = (
@@ -386,17 +398,33 @@ class EvaluatorProxy:
 
             started = time.monotonic()
             target_url = f"http://dev-scorer:{self.port}/score"
+            forward_headers = {
+                "content-type": content_type,
+                "accept": "application/json",
+                "accept-encoding": "identity",
+                "user-agent": "dungeness-gateway/1",
+            }
+            raw_filename = request.headers.get("x-candidate-filename")
+            if raw_filename is not None:
+                candidate_filename = raw_filename.strip()
+                if candidate_filename:
+                    try:
+                        forward_headers["x-candidate-filename"] = _safe_relative_posix(
+                            candidate_filename
+                        )
+                    except ValueError:
+                        self.gateway.ledger.refund_evaluation(
+                            event_id=event_id, request_id=request_id
+                        )
+                        return JSONResponse(
+                            {"error": "invalid candidate filename header"}, status_code=400
+                        )
             try:
                 async with self.client.stream(
                     "POST",
                     target_url,
                     content=body,
-                    headers={
-                        "content-type": content_type,
-                        "accept": "application/json",
-                        "accept-encoding": "identity",
-                        "user-agent": "dungeness-gateway/1",
-                    },
+                    headers=forward_headers,
                 ) as upstream:
                     upstream_status = upstream.status_code
                     raw = bytearray()
@@ -489,6 +517,7 @@ class EvaluatorProxy:
                 status = scorer_payload.get("status")
                 if not isinstance(status, str) or not STATUS_RE.fullmatch(status):
                     raise ValueError("Invalid evaluator status.")
+                has_retained_key = "retained_candidate" in scorer_payload
                 retained = scorer_payload.pop("retained_candidate", None)
                 candidate_sha256 = scorer_payload.get("candidate_sha256")
                 if candidate_sha256 is not None and (
@@ -500,12 +529,14 @@ class EvaluatorProxy:
                     if finite_number(scorer_payload.get("score")) is None:
                         raise ValueError("Passing evaluation requires a finite numeric score.")
                     if retained is None:
-                        raise ValueError(
-                            "Passing evaluation requires retained_candidate from a stateless-evaluator-v1 sidecar."
+                        if not (self.allow_null_retained_candidate and has_retained_key):
+                            raise ValueError(
+                                "Passing evaluation requires retained_candidate from a stateless-evaluator-v1 sidecar."
+                            )
+                    else:
+                        validate_and_retain_candidate(
+                            self.gateway.ledger.directory, retained, candidate_sha256
                         )
-                    validate_and_retain_candidate(
-                        self.gateway.ledger.directory, retained, candidate_sha256
-                    )
             except (ValueError, TypeError, OSError, RecursionError) as error:
                 log_event(
                     "evaluator_invalid_response",
@@ -578,6 +609,10 @@ class EvaluatorProxy:
             if findings:
                 response_payload["screening_findings"] = findings
                 response_payload["screening_findings_truncated"] = truncated
+            if status not in {"ok", "valid"} and isinstance(scorer_payload.get("reason"), str):
+                reason = scorer_payload["reason"].strip()[:MAX_REASON_CHARS]
+                if reason:
+                    response_payload["reason"] = reason
             if status not in {"ok", "valid"} and isinstance(scorer_payload.get("detail"), str):
                 detail = scorer_payload["detail"][:MAX_DETAIL_CHARS]
                 if detail:
