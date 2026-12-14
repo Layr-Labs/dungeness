@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -23,6 +25,7 @@ from dungeness.package.candidates import (
 )
 from dungeness.package.runner import (
     build_gateway_environment,
+    hardened_container_args,
     load_verified_source,
     load_verified_tools,
     make_final_score_engine,
@@ -357,6 +360,51 @@ class CandidateCaptureTests(unittest.TestCase):
 
 
 class PackageRunnerContractTests(unittest.TestCase):
+    def test_runtime_clients_bypass_inherited_build_proxy(self) -> None:
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(503 if self.path.startswith("http:") else 200)
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            address = f"http://127.0.0.1:{server.server_port}"
+            # Model Docker's automatic proxy injection. urllib would send even
+            # loopback health checks through the build proxy without overrides.
+            inherited = {**os.environ, **{name: address for name in
+                         ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")},
+                         "NO_PROXY": "", "no_proxy": ""}
+            probe = f"import urllib.request; urllib.request.urlopen('{address}/healthz', timeout=2)"
+            before = subprocess.run([sys.executable, "-c", probe], env=inherited, capture_output=True, timeout=5)
+            self.assertNotEqual(before.returncode, 0)
+            self.assertEqual(requests, [address + "/healthz"])
+            for role in ("gateway", "eval-bridge", "harness"):
+                with self.subTest(role=role):
+                    supplied = {"DUNGENESS_MODEL_HTTPS_PROXY": "http://model-proxy:3129"}
+                    args = hardened_container_args(
+                        role, "amd64", "internal", memory="1g", cpus="1", tmp_size="64m",
+                        workdir="/tmp", mounts=[], env_vars=supplied,
+                    )
+                    overrides = dict(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "--env")
+                    after = subprocess.run([sys.executable, "-c", probe], env={**inherited, **overrides},
+                                           capture_output=True, timeout=5)
+                    self.assertEqual(after.returncode, 0, after.stderr.decode())
+                    self.assertEqual(requests[-1], "/healthz")
+                    self.assertEqual(overrides["DUNGENESS_MODEL_HTTPS_PROXY"], supplied["DUNGENESS_MODEL_HTTPS_PROXY"])
+                    self.assertEqual(len(supplied), 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
     def test_runtime_contract_declares_package_runner_v1(self) -> None:
         contract = json.loads((REPO / "runtime-contract.json").read_text(encoding="utf-8"))
         self.assertIn("package-runner-v1", contract["capabilities"])

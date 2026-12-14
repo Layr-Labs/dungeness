@@ -527,7 +527,14 @@ def hardened_container_args(name: str, arch: str, network: str, *, alias: str | 
         if "," in src:
             raise ValueError("Container mount paths must not contain commas.")
         args += ["--mount", f"type=bind,src={src},dst={dst}" + ("" if writable else ",readonly")]
-    for k, v in env_vars.items():
+    # Match the Compose runner: Docker's client config may inject build proxies.
+    # Runtime clients must reach loopback and internal services directly; only
+    # the gateway's explicit DUNGENESS_MODEL_HTTPS_PROXY controls model egress.
+    runtime_env = dict(env_vars)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        runtime_env[name] = ""
+    runtime_env.update({"NO_PROXY": "*", "no_proxy": "*"})
+    for k, v in runtime_env.items():
         args += ["--env", f"{k}={v}"]
     return args
 
