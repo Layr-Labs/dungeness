@@ -504,18 +504,23 @@ class EvaluatorProxy:
                 return JSONResponse({"error": message}, status_code=400)
 
             if upstream_status != 200:
+                # The package bridge explicitly cancels outstanding scores on
+                # harness exit. A generic 503 or transport failure is still an error.
+                cancelled = upstream_status == 499
                 self.gateway.ledger.complete_evaluation(
                     event_id=event_id,
                     request_id=request_id,
                     data={
                         "operation": "score",
-                        "status": "error",
+                        "status": "cancelled" if cancelled else "error",
                         "duration_ms": duration_ms,
                         "queue_wait_ms": queue_wait_ms,
                         "source_sha256": source_sha256,
                     },
                     direction=self.direction,
                 )
+                if cancelled:
+                    return JSONResponse({"error": "Evaluation cancelled."}, status_code=499)
                 return JSONResponse({"error": "scoring failed"}, status_code=502)
 
             try:

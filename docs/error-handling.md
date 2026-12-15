@@ -144,9 +144,12 @@ schema):
   is full (retryable; sends `Retry-After: 5`), or `submission budget exhausted`
   (records `evaluation.completed` with `status: "budget_rejected"`; stop
   submitting evaluations).
-- **`499` / `503`:** Request cancelled/disconnected while waiting for a slot
-  (`499`, no submission consumed; mid-flight cancellation after dispatch records
-  `status: "cancelled"`) or gateway is stopping (`503`).
+- **`499`** means the evaluation was cancelled. Cancellation while waiting for
+  a slot consumes no submission. When a package harness exits during scoring,
+  Dungeness cancels the outstanding evaluation, counts the dispatched submission
+  and records `status: "cancelled"`. Earlier scores remain available. Final
+  verification runs separately.
+- **`503`** means the gateway is stopping before dispatch.
 - **`502` / `504`:** Sidecar failure, invalid/oversized (> 64 MiB) response, or
   passing (`ok`/`valid`) response missing a finite score or verified
   `retained_candidate` (`502`); or evaluation timeout (`504`,

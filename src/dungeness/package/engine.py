@@ -409,7 +409,7 @@ class HostEvalDispatcher:
                         continue
                     if self._pool is None or self._shutdown.is_set():
                         _unlink_regular(body_path)
-                        self._safe_write_response(req_id, 503, {"error": "Evaluator is shutting down."})
+                        self._safe_write_response(req_id, 499, {"error": "Evaluation cancelled."})
                         continue
                     self._pool.submit(self._handle_request, req_id, ctype, fname, body_path)
                 except Exception:
@@ -420,9 +420,7 @@ class HostEvalDispatcher:
         eval_cancel, stop_watch = threading.Event(), threading.Event()
         cancel_thread: threading.Thread | None = None
         try:
-            if self._shutdown.is_set():
-                return self._safe_write_response(req_id, 503, {"error": "Evaluator is shutting down."})
-            if (self.cancel_dir / req_id).exists():
+            if self._shutdown.is_set() or (self.cancel_dir / req_id).exists():
                 return self._safe_write_response(req_id, 499, {"error": "Evaluation cancelled."})
             raw_body = read_regular_bytes(body_path, self.max_source_bytes)
             _unlink_regular(body_path)
@@ -452,7 +450,7 @@ class HostEvalDispatcher:
                 )
                 self._safe_write_response(req_id, 200, payload)
         except EvalCancelled:
-            self._safe_write_response(req_id, 503 if self._shutdown.is_set() else 499, {"error": "Evaluation cancelled."})
+            self._safe_write_response(req_id, 499, {"error": "Evaluation cancelled."})
         except Exception:
             self._safe_write_response(req_id, 502, {"error": "scoring failed"})
         finally:

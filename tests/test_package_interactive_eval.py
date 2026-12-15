@@ -364,11 +364,20 @@ class GatewayToBridgeRoundTripTests(unittest.IsolatedAsyncioTestCase):
                 with tempfile.TemporaryDirectory(prefix=prefix, dir=dir) as tmp:
                     yield Path(tmp)
 
+        started = threading.Event()
+        cancelled = threading.Event()
+
         class MockScoreBackend:
             mode = "score"
 
             def evaluate(self, candidate_dir, eval_root, candidate_sha256, cancel_event, *, on_engine=None):
                 text = (candidate_dir / "sol.txt").read_text(encoding="utf-8").strip()
+                if text == "slow":
+                    started.set()
+                    if cancel_event.wait(timeout=5):
+                        cancelled.set()
+                        raise EvalCancelled("Interactive evaluation cancelled.")
+                    raise TimeoutError("Expected shutdown to cancel scoring")
                 if text == "bad":
                     return {
                         "status": "invalid",
@@ -441,7 +450,7 @@ class GatewayToBridgeRoundTripTests(unittest.IsolatedAsyncioTestCase):
                         "TESTBED_RUN_ID": "bridge-roundtrip-run",
                         "TESTBED_USAGE_DIR": str(usage_dir),
                         "DUNGENESS_EVALUATOR_PORT": str(port),
-                        "DUNGENESS_MAX_SUBMISSIONS": "3",
+                        "DUNGENESS_MAX_SUBMISSIONS": "4",
                         "DUNGENESS_MAX_PARALLEL_EVALUATIONS": "2",
                         "DUNGENESS_EVALUATOR_DIRECTION": "minimize",
                         "DUNGENESS_EVALUATOR_ALLOW_NULL_RETAINED": "1",
@@ -463,7 +472,7 @@ class GatewayToBridgeRoundTripTests(unittest.IsolatedAsyncioTestCase):
                                 # 1. Check /evaluator/status
                                 st = await client.get("/evaluator/status")
                                 self.assertEqual(st.status_code, 200)
-                                self.assertEqual(st.json()["submissions_limit"], 3)
+                                self.assertEqual(st.json()["submissions_limit"], 4)
 
                                 # 2. Malformed tar -> 400 + refunded
                                 r_bad_tar = await client.post(
@@ -497,7 +506,7 @@ class GatewayToBridgeRoundTripTests(unittest.IsolatedAsyncioTestCase):
                                 )
                                 self.assertEqual(r_ok.status_code, 200)
                                 self.assertEqual(r_ok.json()["score"], 500)
-                                self.assertEqual(r_ok.json()["submissions_remaining"], 1)
+                                self.assertEqual(r_ok.json()["submissions_remaining"], 2)
 
                                 # 5. Better valid candidate -> best_score updates to 300
                                 r_ok2 = await client.post(
@@ -507,9 +516,22 @@ class GatewayToBridgeRoundTripTests(unittest.IsolatedAsyncioTestCase):
                                 )
                                 self.assertEqual(r_ok2.status_code, 200)
                                 self.assertEqual(r_ok2.json()["score"], 300)
-                                self.assertEqual(r_ok2.json()["submissions_remaining"], 0)
+                                self.assertEqual(r_ok2.json()["submissions_remaining"], 1)
 
-                                # 6. 4th submission -> 429 budget exhausted!
+                                # Harness exit shuts down the dispatcher during scoring.
+                                pending = asyncio.create_task(client.post(
+                                    "/evaluator/score",
+                                    content=_make_tar([("sol.txt", b"slow", "file")]),
+                                    headers={"content-type": "application/x-tar"},
+                                ))
+                                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                                await asyncio.to_thread(dispatcher.shutdown)
+                                response = await asyncio.wait_for(pending, timeout=3)
+                                self.assertTrue(cancelled.is_set())
+                                self.assertEqual(response.status_code, 499)
+                                self.assertEqual(runtime.evaluator._active, 0)
+
+                                # The cancelled request was dispatched, so it still counts.
                                 r_cap = await client.post(
                                     "/evaluator/score",
                                     content=_make_tar([("sol.txt", b"100\n", "file")]),
@@ -531,10 +553,11 @@ class GatewayToBridgeRoundTripTests(unittest.IsolatedAsyncioTestCase):
                         ]
                         self.assertEqual(
                             [(e["data"]["status"], e["data"].get("score")) for e in eval_completed],
-                            [("invalid", None), ("ok", 500), ("ok", 300), ("budget_rejected", None)],
+                            [("invalid", None), ("ok", 500), ("ok", 300), ("cancelled", None),
+                             ("budget_rejected", None)],
                         )
                         summary = json.loads((usage_dir / "summary.json").read_text(encoding="utf-8"))
-                        self.assertEqual(summary["evaluation"]["submissions_used"], 3)
+                        self.assertEqual(summary["evaluation"]["submissions_used"], 4)
                         self.assertEqual(summary["evaluation"]["best_score"], 300)
                     finally:
                         await runtime.evaluator.aclose()
