@@ -1,0 +1,49 @@
+name: Ratchets
+
+# Posture gates that may only tighten against main. A deliberate loosening carries
+# the `constraints-loosened` label on the pull request.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  constraints:
+    name: Constraints & Static Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.12.3"
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Check that constraints only tighten
+        env:
+          LOOSENED: ${{ contains(github.event.pull_request.labels.*.name, 'constraints-loosened') && '--allow-loosening' || '' }}
+        run: |
+          BASE="origin/${{ github.event.pull_request.base.ref || github.ref_name }}"
+          git fetch -q origin "${{ github.event.pull_request.base.ref || github.ref_name }}"
+          uv run --locked python ratchets/constraints.py "$BASE" $LOOSENED
+
+      - name: Test ratchets and PR intelligence
+        run: uv run --locked python -m unittest discover -s ratchets/tests -v
+
+      - name: Ruff correctness lint
+        run: |
+          RUFF_VER=$(python3 -c 'import json; print(json.load(open("ratchets/versions.json"))["ruff"])')
+          uvx --from "ruff==$RUFF_VER" ruff check .
+
+      - name: basedpyright baseline typecheck
+        run: |
+          PYRIGHT_VER=$(python3 -c 'import json; print(json.load(open("ratchets/versions.json"))["basedpyright"])')
+          uvx --from "basedpyright==$PYRIGHT_VER" basedpyright --level error

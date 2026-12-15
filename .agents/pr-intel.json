@@ -1,0 +1,162 @@
+{
+  "schema_version": "1.0.0",
+  "generated_basenames": [
+    "uv.lock"
+  ],
+  "generated_globs": [
+    "**/__snapshots__/**",
+    "**/*.snap"
+  ],
+  "test_paths": [
+    "tests/**",
+    "**/tests/**",
+    "**/test_*.py",
+    "**/*_test.py",
+    "script/verify-*.py",
+    "script/verify/**",
+    "script/check-*.py",
+    ".agents/skills/verify-*/**"
+  ],
+  "test_case_patterns": [
+    "^\\s*(?:if|elif)\\s+name\\s*==\\s*[\"']([a-z0-9-]+)[\"']\\s*:",
+    "^\\s*[\"']([a-z0-9-]+)[\"']\\s*:\\s*\\("
+  ],
+  "area_paths": {
+    "Infra / Deploy & CI": [
+      ".github/**",
+      "ratchets/**",
+      ".basedpyright/**",
+      "services/gateway/Dockerfile",
+      "services/gateway/service.yaml",
+      "Dockerfile",
+      "Dockerfile.*",
+      "Makefile"
+    ],
+    "Docs / Skills": [
+      "docs/**",
+      ".agents/**",
+      ".claude/**",
+      "AGENTS.md",
+      "CLAUDE.md",
+      "GEMINI.md",
+      "README.md",
+      "**/*.md"
+    ],
+    "CLI / SDK": [
+      "dungeness",
+      "src/dungeness/**",
+      "adapters/**"
+    ],
+    "Backend / API & Workers": [
+      "services/gateway/**",
+      "runtime-contract.json",
+      "policies/**"
+    ],
+    "Scripts / Tooling": [
+      "script/**",
+      "scripts/**",
+      "tools/**",
+      "pyproject.toml",
+      "uv.lock"
+    ]
+  },
+  "deployables": [
+    {
+      "name": "Dungeness gateway (services/gateway)",
+      "patterns": [
+        "services/gateway/**",
+        "runtime-contract.json",
+        "policies/**"
+      ]
+    },
+    {
+      "name": "Dungeness CLI / runtime (dungeness, src/dungeness)",
+      "patterns": [
+        "dungeness",
+        "src/dungeness/**",
+        "adapters/**"
+      ]
+    }
+  ],
+  "importance": {
+    "critical": [
+      {
+        "label": "gateway admission, spend, or runtime contract touched",
+        "patterns": [
+          "services/gateway/gateway.py",
+          "services/gateway/gateway_usage.py",
+          "services/gateway/gateway_runtime.py",
+          "services/gateway/gateway_pricing.py",
+          "services/gateway/gateway_provider_cost.py",
+          "services/gateway/gateway_reservations.py",
+          "services/gateway/gateway_request_policy.py",
+          "services/gateway/gateway_stream.py",
+          "services/gateway/pricing.yaml",
+          "services/gateway/model-access.json",
+          "services/gateway/model_access.py",
+          "services/gateway/requirements.txt",
+          "runtime-contract.json",
+          "policies/budget/**"
+        ]
+      },
+      {
+        "label": "gateway security, credentials, or access control touched",
+        "patterns": [
+          "services/gateway/gateway_auth.py",
+          "services/gateway/gateway_security.py",
+          "services/gateway/access_*.py",
+          "src/dungeness/credential_access.py"
+        ]
+      },
+      {
+        "label": "deploy, CI, ratchet, or container config touched",
+        "patterns": [
+          ".github/workflows/**",
+          ".github/CODEOWNERS",
+          "CODEOWNERS",
+          "ratchets/constraints.py",
+          "services/gateway/Dockerfile",
+          "services/gateway/service.yaml",
+          "Dockerfile",
+          "Dockerfile.*"
+        ]
+      }
+    ],
+    "high": [
+      {
+        "label": "root agent instructions touched",
+        "patterns": [
+          "AGENTS.md",
+          "CLAUDE.md",
+          "GEMINI.md"
+        ]
+      },
+      {
+        "label": "runtime compiler, contracts, records, or execution boundary touched",
+        "patterns": [
+          "src/dungeness/compiler.py",
+          "src/dungeness/contracts.py",
+          "src/dungeness/records.py",
+          "src/dungeness/execution/**",
+          "src/dungeness/package/**"
+        ]
+      }
+    ],
+    "env_reads_critical": true
+  },
+  "ratchets": {
+    "guarded_files": [
+      "ratchets/constraints.py",
+      "ratchets/versions.json",
+      ".agents/pr-intel.json",
+      ".agents/skills/create-pr/scripts/pr_intel.py",
+      ".github/workflows/ratchet.yml",
+      "script/verify-runtime.py"
+    ],
+    "fault_file": "script/verify-runtime.py",
+    "fault_pattern": "^\\s*\"([a-z0-9-]+)\"\\s*:\\s*\\(",
+    "tla_checks": [
+      ".agents/skills/gateway-restarts-keep-spend-ledger/check.py"
+    ]
+  }
+}

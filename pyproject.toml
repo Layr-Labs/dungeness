@@ -33,3 +33,19 @@ gateway = [
 ]
 harbor = ["harbor==0.18.0", "litellm==1.88.6"]
 google-sdk = ["google-genai==3.6.1"]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E9", "F82", "F63", "F7", "F404"]
+
+[tool.basedpyright]
+pythonVersion = "3.12"
+include = ["src", "services/gateway"]
+exclude = ["**/tests", "**/__pycache__"]
+extraPaths = ["src", "services/gateway"]
+typeCheckingMode = "standard"
+reportMissingImports = "none"
+reportMissingModuleSource = "none"
+baselineFile = ".basedpyright/baseline.json"

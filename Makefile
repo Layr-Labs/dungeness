@@ -1,4 +1,4 @@
-.PHONY: check check-core check-harbor check-run-isolation check-package-eval verify
+.PHONY: check check-core check-harbor check-run-isolation check-package-eval lint pr-intel verify
 
 check: check-core check-harbor
 
@@ -16,3 +16,13 @@ check-package-eval:
 
 verify:
 	python3 script/verify-runtime.py $(if $(filter 1,$(PROVE)),--prove)
+
+lint:
+	@RUFF_VER=$$(python3 -c 'import json; print(json.load(open("ratchets/versions.json"))["ruff"])'); \
+	PYRIGHT_VER=$$(python3 -c 'import json; print(json.load(open("ratchets/versions.json"))["basedpyright"])'); \
+	uvx --from "ruff==$$RUFF_VER" ruff check . && \
+	uvx --from "basedpyright==$$PYRIGHT_VER" basedpyright --level error && \
+	uv run --locked python ratchets/constraints.py origin/main
+
+pr-intel:
+	python3 .agents/skills/create-pr/scripts/pr_intel.py --base origin/main $(if $(wildcard .verify/evidence.json),--evidence .verify/evidence.json)
