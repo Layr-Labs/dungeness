@@ -1,7 +1,9 @@
 ---
 name: verify-dungeness
-description: Run Dungeness Runtime verification after changes to launch, gateway routing, isolation, usage, or scoring. Drive the offline Harbor fixture and detect seeded faults at their expected assertions.
+description: Run Dungeness Runtime verification after changes to launch, gateway routing, isolation, usage, package runs, evaluator gateway, or scoring. Drive the offline Harbor fixture, package E2E probe, and seeded fault assertions.
 ---
+
+Read the [feature map](features/README.md) before driving a specific feature so you pick the right verification legs and report any skipped prerequisites accurately.
 
 # Launch
 
@@ -30,6 +32,7 @@ Run `python3 script/verify-runtime.py --doctor` to print the image, Docker and C
 1. Run `make verify`. Read the results for the core and Harbor tests, route discovery, run file recovery, Docker gateway isolation, scored Harbor run, pinned Google SDK, and Linux run isolation.
 2. Run `make verify PROVE=1`. The loop requires a clean pass before it creates a separate copy for each fault. A command failure must show the expected assertion.
 3. Use `python3 script/verify-runtime.py --leg scored-run` or `--leg gateway-isolation` to diagnose a single leg. Use `--leg faults` for all fault assertions or `--fault NAME` for one. These commands do not establish a full pass.
+4. For `dungeness run-package` and interactive `/evaluate`, follow [features/package-runner.md](features/package-runner.md) (`make check-package-eval TOOLS_DIR=/path/to/openrsi-problems [VERIFY_GATEWAY_IMAGE=<sha256:…>]`).
 
 The scored run writes a candidate from the local Anthropic Messages response. The stock adapter retries one settled 429. The gateway rejects the next request after the synthetic charge exhausts the run budget. The offline verifier records score 42 for the expected candidate. The evidence records both gateway and provider counts.
 

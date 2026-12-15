@@ -657,3 +657,27 @@ class RuntimeVerificationTests(unittest.TestCase):
         self.assertIs(caught.exception, primary)
         thread.join.assert_called_once_with(2)
         self.assertIn("Host listener thread did not stop.", stderr.getvalue())
+
+    def test_all_seeded_faults_apply_cleanly_and_mutate_sources(self):
+        faults = self.loop["FAULTS"]
+        self.assertTrue(faults)
+        trees = ("services/gateway", "src/dungeness")
+        ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "tests")
+        for fault in faults:
+            with self.subTest(fault=fault):
+                mutated = self.root / f"fault-{fault}"
+                for rel in trees:
+                    shutil.copytree(REPOSITORY / rel, mutated / rel, ignore=ignore)
+                self.loop["seed"](mutated, fault)
+                changed = [
+                    path.relative_to(mutated)
+                    for path in mutated.rglob("*")
+                    if path.is_file() and (REPOSITORY / path.relative_to(mutated)).read_bytes() != path.read_bytes()
+                ]
+                self.assertTrue(changed, f"Seeded fault {fault!r} did not change any source file.")
+                for relative in changed:
+                    path = mutated / relative
+                    if path.suffix == ".py":
+                        compile(path.read_text(encoding="utf-8"), str(relative), "exec")
+                    elif path.suffix == ".json":
+                        json.loads(path.read_text(encoding="utf-8"))
