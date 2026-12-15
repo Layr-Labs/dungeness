@@ -1,4 +1,4 @@
-.PHONY: check check-core check-harbor check-run-isolation verify
+.PHONY: check check-core check-harbor check-run-isolation check-package-eval verify
 
 check: check-core check-harbor
 
@@ -10,6 +10,9 @@ check-harbor:
 
 check-run-isolation:
 	uv run --locked --group gateway python script/check-run-isolation.py --ipv6 $(if $(VERIFY_GATEWAY_IMAGE),--image $(VERIFY_GATEWAY_IMAGE))
+
+check-package-eval:
+	python3 script/check-package-interactive-eval.py $(if $(TOOLS_DIR),--tools $(TOOLS_DIR)) $(if $(VERIFY_GATEWAY_IMAGE),--gateway-image $(VERIFY_GATEWAY_IMAGE))
 
 verify:
 	python3 script/verify-runtime.py $(if $(filter 1,$(PROVE)),--prove)

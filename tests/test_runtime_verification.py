@@ -657,3 +657,59 @@ class RuntimeVerificationTests(unittest.TestCase):
         self.assertIs(caught.exception, primary)
         thread.join.assert_called_once_with(2)
         self.assertIn("Host listener thread did not stop.", stderr.getvalue())
+
+    def test_replace_rejects_noop_substitution(self):
+        target = self.root / "sample.py"
+        target.write_text("value = 1\n", encoding="utf-8")
+        with self.assertRaisesRegex(self.loop["VerificationError"], "makes no change"):
+            self.loop["replace"](self.root, "sample.py", "value = 1", "value = 1")
+
+    def test_all_seeded_faults_apply_cleanly_and_mutate_sources(self):
+        faults = self.loop["FAULTS"]
+        self.assertTrue(faults)
+        skip_top = {".git", ".venv", ".verify", "assets", "docs", "runs", "tests", "uv.lock"}
+        ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
+        base = self.root / "source-snapshot"
+        base.mkdir()
+        for entry in REPOSITORY.iterdir():
+            if entry.name in skip_top:
+                continue
+            destination = base / entry.name
+            if entry.is_dir():
+                if entry.name == "services":
+                    shutil.copytree(
+                        entry,
+                        destination,
+                        ignore=lambda src, names: {
+                            name for name in names
+                            if name == "__pycache__" or name.endswith(".pyc")
+                            or (Path(src) == entry / "gateway" and name == "tests")
+                        },
+                    )
+                else:
+                    shutil.copytree(entry, destination, ignore=ignore)
+            elif entry.is_file() and not entry.is_symlink():
+                shutil.copy2(entry, destination)
+
+        originals = {
+            path.relative_to(base): path.read_bytes()
+            for path in base.rglob("*")
+            if path.is_file()
+        }
+        for fault in faults:
+            with self.subTest(fault=fault):
+                mutated = self.root / f"fault-{fault}"
+                shutil.copytree(base, mutated)
+                self.loop["seed"](mutated, fault)
+                changed = [
+                    path.relative_to(mutated)
+                    for path in mutated.rglob("*")
+                    if path.is_file() and originals.get(path.relative_to(mutated)) != path.read_bytes()
+                ]
+                self.assertTrue(changed, f"Seeded fault {fault!r} did not change any source file.")
+                for relative in changed:
+                    path = mutated / relative
+                    if path.suffix == ".py":
+                        compile(path.read_text(encoding="utf-8"), str(relative), "exec")
+                    elif path.suffix == ".json":
+                        json.loads(path.read_text(encoding="utf-8"))

@@ -682,6 +682,7 @@ def route_check(root, evidence, name, env):
 def replace(root, relative, before, after):
     path = root / relative
     source = path.read_text()
+    need(before != after, f"The verification substitution for {relative} makes no change.")
     need(source.count(before) == 1, f"The verification substitution no longer matches {relative}.")
     path.write_text(source.replace(before, after))
 
@@ -726,12 +727,16 @@ def seed(root, name):
                 '        error.details.update(retryable=True, run_action="continue")\n'
                 '    permanent = not error.details["retryable"]')
     elif name == "replay-after-cut":
-        for indent in (" " * 16, " " * 12):
-            replace(root, "services/gateway/gateway_usage.py",
-                    f'\n{indent}if self.model_accounting_incomplete:\n'
-                    f'{indent}    raise BudgetExceeded("model accounting is incomplete",'
-                    ' code="model_accounting_incomplete", action="check_accounting")',
-                    '')
+        replace(root, "services/gateway/gateway_usage.py",
+                '\n                if self.model_accounting_incomplete:\n'
+                '                    raise BudgetExceeded("model accounting is incomplete",'
+                ' code="model_accounting_incomplete", action="check_accounting")',
+                '')
+        replace(root, "services/gateway/gateway_usage.py",
+                '\n            if self.model_accounting_incomplete:\n'
+                '                raise BudgetExceeded("Model accounting is incomplete; no new calls can start.",\n'
+                '                    code="model_accounting_incomplete", action="check_accounting")',
+                '')
     elif name == "wrong-policy-digest":
         replace(root, "src/dungeness/contracts.py", '"sha256": policy_digest(registry)', '"sha256": "0" * 64')
     elif name == "failed-run-boundary":

@@ -1,7 +1,9 @@
 ---
 name: verify-dungeness
-description: Run Dungeness Runtime verification after changes to launch, gateway routing, isolation, usage, or scoring. Drive the offline Harbor fixture and detect seeded faults at their expected assertions.
+description: Run Dungeness Runtime verification after changes to launch, gateway routing, isolation, usage, package runs, evaluator gateway, or scoring. Drive the offline Harbor fixture, package E2E probe, and seeded fault assertions.
 ---
+
+Read the [feature map](features/README.md) before driving a specific feature so you pick the right verification legs and report any skipped prerequisites accurately.
 
 # Launch
 
@@ -30,6 +32,7 @@ Run `python3 script/verify-runtime.py --doctor` to print the image, Docker and C
 1. Run `make verify`. Read the results for the core and Harbor tests, route discovery, run file recovery, Docker gateway isolation, scored Harbor run, pinned Google SDK, and Linux run isolation.
 2. Run `make verify PROVE=1`. The loop requires a clean pass before it creates a separate copy for each fault. A command failure must show the expected assertion.
 3. Use `python3 script/verify-runtime.py --leg scored-run` or `--leg gateway-isolation` to diagnose a single leg. Use `--leg faults` for all fault assertions or `--fault NAME` for one. These commands do not establish a full pass.
+4. For `dungeness run-package` and interactive `/evaluate`, run `python3 script/check-package-interactive-eval.py --tools /path/to/openrsi-problems [--gateway-image <sha256:…>]` (or `make check-package-eval TOOLS_DIR=/path/to/openrsi-problems [VERIFY_GATEWAY_IMAGE=<sha256:…>]`). Prerequisites: local Docker daemon and a local `openrsi-problems` checkout containing `script/problem_check.py` (default `../openrsi-problems`). Pass `--gateway-image` to stay offline; without it, the script builds `services/gateway` via Docker. It runs four zero-paid-LLM Docker checks (interactive isolation + `/evaluate` refund/invalid/score + independent final grading + zero leaked containers/networks, Rule 6 `final_scorer_env` refusal in interactive mode, Rule 5 `evaluator.research` refusal, and non-interactive `final_scorer_env` isolation) and removes its temporary tags on exit. This check is not wired into `.github/workflows/check.yml` because CI does not check out `openrsi-problems`.
 
 The scored run writes a candidate from the local Anthropic Messages response. The stock adapter retries one settled 429. The gateway rejects the next request after the synthetic charge exhausts the run budget. The offline verifier records score 42 for the expected candidate. The evidence records both gateway and provider counts.
 
@@ -60,4 +63,5 @@ The loop removes its scratch copies and Docker resources after each run. Evidenc
 - The scored CLI and Harbor run sends only non-streaming Anthropic Messages requests to the HTTP mock. The Docker gateway isolation check uses an HTTP mock for nine non-Bedrock routes. Route discovery checks all eleven registered routes, including `amazon-bedrock-claude`, `amazon-bedrock-runtime`, and `typesafe`. Gateway unit tests mock the upstream for each Bedrock route.
 - After an intentional registry change, update `ROUTES` and `EXPECTED_POLICY_SHA256` in `script/verify-runtime.py`. Get the route IDs and digest from `dungeness providers --details`.
 - GitHub Actions skips the runtime verification job until `RUNTIME_VERIFY_CACHE_KEY` is set and fails the restore if the cache is missing. GitHub evicts caches that go unused for seven days. A maintainer must recreate an evicted cache from the default branch.
+- GitHub Actions does not run `script/check-package-interactive-eval.py` because `.github/workflows/check.yml` does not check out `openrsi-problems`. Run it locally when modifying `src/dungeness/package/` or `services/gateway/gateway_evaluator.py`, and report it as skipped when no `openrsi-problems` checkout is available.
 - On macOS, `PROVE=1` stops before seeding faults while gateway isolation fails. Use `--leg faults` to diagnose the seeded assertions.
