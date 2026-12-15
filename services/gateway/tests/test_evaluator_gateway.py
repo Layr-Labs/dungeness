@@ -880,6 +880,8 @@ class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
                 raise httpx.ReadTimeout("timed out")
             if body == b"upstream-500":
                 return httpx.Response(500, json={"error": "boom"})
+            if body == b"upstream-503":
+                return httpx.Response(503, json={"error": "Evaluation cancelled."})
             raise httpx.ConnectError("connection lost")
 
         with tempfile.TemporaryDirectory() as folder, patch.dict(
@@ -888,7 +890,7 @@ class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
                 "TESTBED_RUN_ID": "queue-wait-telemetry-run",
                 "TESTBED_USAGE_DIR": folder,
                 "DUNGENESS_EVALUATOR_PORT": "8090",
-                "DUNGENESS_MAX_SUBMISSIONS": "5",
+                "DUNGENESS_MAX_SUBMISSIONS": "6",
                 "DUNGENESS_MAX_PARALLEL_EVALUATIONS": "1",
             },
         ):
@@ -921,9 +923,11 @@ class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(r_timeout.status_code, 504)
                         r_500 = await client.post("/evaluator/score", content=b"upstream-500")
                         self.assertEqual(r_500.status_code, 502)
+                        r_503 = await client.post("/evaluator/score", content=b"upstream-503")
+                        self.assertEqual(r_503.status_code, 502)
                         r_conn = await client.post("/evaluator/score", content=b"conn-err")
                         self.assertEqual(r_conn.status_code, 502)
-                        # 6th call exceeds MAX_SUBMISSIONS=5 -> budget_rejected
+                        # 7th call exceeds MAX_SUBMISSIONS=6 -> budget_rejected
                         r_budget = await client.post("/evaluator/score", content=b"budget-over")
                         self.assertEqual(r_budget.status_code, 429)
 
@@ -940,7 +944,7 @@ class EvaluatorMediationTests(unittest.IsolatedAsyncioTestCase):
                 ]
                 self.assertEqual(
                     [e["data"]["status"] for e in eval_events],
-                    ["ok", "ok", "timeout", "error", "error", "budget_rejected"],
+                    ["ok", "ok", "timeout", "error", "error", "error", "budget_rejected"],
                 )
                 for ev in eval_events:
                     qwait = ev["data"]["queue_wait_ms"]

@@ -105,7 +105,7 @@ def make_handler(channel: Path, max_bytes: int):
             if p.query:
                 return self._send(400, {"error": "Evaluator requests do not accept query parameters."})
             if shutdown_path.exists():
-                return self._send(503, {"error": "Evaluator bridge is shutting down."})
+                return self._send(499, {"error": "Evaluation cancelled."})
             ctype = ((self.headers.get("Content-Type") or "application/octet-stream").partition(";")[0].strip().lower()) or "application/octet-stream"
             if ctype not in ALLOWED_CONTENT_TYPES:
                 return self._send(400, {"error": "Unsupported candidate content-type."})
@@ -158,7 +158,7 @@ def make_handler(channel: Path, max_bytes: int):
                     if shutdown_path.exists():
                         try:
                             _atomic_write(cancel_path, b"shutdown\n")
-                            self._send(503, {"error": "Evaluator bridge is shutting down."})
+                            self._send(499, {"error": "Evaluation cancelled."})
                         except OSError: pass
                         return
                     time.sleep(0.025)
