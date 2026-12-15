@@ -28,13 +28,14 @@ Preconditions:
 - **Offline unit coverage.** Run `PYTHONPATH=src:services/gateway uv run --locked --group gateway python -m unittest discover -s tests -p 'test_package_*.py'` (also included in `make check`). Both modules (`test_package_runner.py` and `test_package_interactive_eval.py`) exit `0`, exercising spec validation, candidate capture, engine cancellation, and bridge contracts without Docker.
 - **Full real-Docker 4-check E2E probe.** Run `python3 script/check-package-interactive-eval.py --tools /path/to/openrsi-problems` (or `make check-package-eval TOOLS_DIR=/path/to/openrsi-problems [VERIFY_GATEWAY_IMAGE=sha256:…]`). Stdout prints:
   - `[1/4]` interactive run: harness verifies no Docker socket, no `HELD_OUT_BONUS`, blocked `dev-scorer:8090` and `1.1.1.1:80`, `/run/openrsi/evaluate --status` (`submissions_limit=5`), corrupt tar `400` refund (`submissions_used=0`), invalid candidate detail, valid score `500`, and final independent grading overriding to score `250`, with `evaluation.refunded` + `evaluation.completed` in sequence order in `usage/events.jsonl` and zero leaked `dungeness-pkg-*` containers/networks.
-  - `[2/4]` Rule 6 refusal: interactive spec with `final_scorer_env` raises `ValueError` mentioning `final_scorer_env`.
-  - `[3/4]` Rule 5 refusal: interactive spec with `evaluator.research` raises `ValueError` mentioning `evaluator.research`.
+  - `[2/4]` rejects an interactive spec that sets `final_scorer_env` (`ValueError` mentioning `final_scorer_env`).
+  - `[3/4]` rejects an interactive spec that sets `evaluator.research` (`ValueError` mentioning `evaluator.research`).
   - `[4/4]` non-interactive `final_scorer_env` isolation: final scorer receives `HELD_OUT_BONUS=10` and yields score `260` while build stage and harness never see the secret.
   - Final line: `>> ALL 4 real-Docker E2E checks PASSED!` with exit code `0`.
 
 ## Gotchas
 
 - `.github/workflows/check.yml` does not check out `openrsi-problems`, so `script/check-package-interactive-eval.py` is not run in CI yet; run it locally whenever changing `src/dungeness/package/` or `services/gateway/gateway_evaluator.py`, and report it as skipped if no `openrsi-problems` checkout is available.
+- On macOS with Colima VirtioFS, the gateway container can exit `1` if it cannot `chmod` the bind-mounted `/usage` directory; treat that engine limitation as an environment blocker and verify on Linux x86-64.
 - Without `--gateway-image`, the script builds `services/gateway` using network access and removes the temporary tags in its `finally` block.
 - `script/verify-runtime.py` does not currently include a seeded fault targeting `src/dungeness/package/`; do not treat `make verify PROVE=1` alone as proof of `run-package`.

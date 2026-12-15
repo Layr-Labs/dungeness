@@ -21,7 +21,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 ## Proof and skip reporting
 
 - Full-loop proof records commit SHA, fixture/image/lock digests, tool versions, test counts, usage state, and cleanup status in `.verify/evidence.json` (plus `.verify/<mode>/evidence.json` and redacted command logs).
-- Standalone Docker probes report explicit `PASS:` lines and exit code `0`; keep stdout/stderr transcripts alongside the command run.
+- Standalone Docker probes report explicit success lines (`PASS:` for isolation probes, `>> ALL 4 real-Docker E2E checks PASSED!` for `check-package-interactive-eval.py`) and exit code `0`; keep stdout/stderr transcripts alongside the command run.
 - Report any skipped platform or prerequisite leg (for example, Linux x86-64 `run-isolation` on macOS, or missing `openrsi-problems` checkout for package E2E) with the exact unmet precondition.
 - Never claim a skipped entry point was verified through unit tests or another leg.
 

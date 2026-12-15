@@ -27,7 +27,7 @@ Preconditions:
 - **Gateway hardening and cut-stream probe.** Run `python3 script/check-gateway-isolation.py` (or `python3 script/verify-runtime.py --leg gateway-isolation` offline). Stdout prints `PASS: Nine synthetic routes, including Jev with ChatGPT, and interrupted-stream accounting...`, confirming credential redaction, `0700`/`0600` usage permissions, denied untrusted UID reads, `410` on `/web/*`, `incomplete` state on cut stream, and `model_accounting_incomplete` on replay.
 - **Scored Harbor budget cutoff and leak scan.** Run `python3 script/verify-runtime.py --leg scored-run`. The offline Anthropic fixture settles at 2 upstream requests, 1 `model_budget_exhausted` rejection, score `42`, zero canary leaks in output/artifacts, and clean container/image/staging teardown in `.verify/scored-run/evidence.json`.
 - **Two-run host and cross-run isolation (Linux x86-64).** Run `make check-run-isolation`. Stdout prints `PASS: two simultaneous generated run topologies; no paid inference`, proving own gateway/problem/scorer access works while host listeners, other runs, direct scorer/provider access, private mounts, and raw sockets are blocked.
-- **Seeded-fault proof.** Run `make verify PROVE=1` (or `python3 script/verify-runtime.py --fault replay-after-cut`). Each fault fails at its expected `VERIFY:` assertion with zero cleanup errors, recorded in `.verify/prove/evidence.json`.
+- **Seeded-fault proof.** Run `make verify PROVE=1` (writes `.verify/prove/evidence.json`) or a single fault with `python3 script/verify-runtime.py --fault replay-after-cut` (writes `.verify/<fault>/evidence.json`). Each fault fails at its expected assertion with zero cleanup errors.
 
 ## Gotchas
 

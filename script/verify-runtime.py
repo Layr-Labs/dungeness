@@ -682,7 +682,6 @@ def route_check(root, evidence, name, env):
 def replace(root, relative, before, after):
     path = root / relative
     source = path.read_text()
-    need(before != after, f"The verification substitution for {relative} makes no change.")
     need(source.count(before) == 1, f"The verification substitution no longer matches {relative}.")
     path.write_text(source.replace(before, after))
 

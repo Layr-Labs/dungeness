@@ -29,5 +29,5 @@ Preconditions:
 ## Gotchas
 
 - `make verify`'s `scored-run` leg disables the full-benchmark evaluation sidecar, so `scored-run` does not exercise `/evaluator/*`.
-- `make check-run-isolation` requires Linux x86-64; on macOS use `script/check-package-interactive-eval.py` (with `openrsi-problems`) plus the offline unit tests, and explicitly report `run-isolation` as skipped.
+- `make check-run-isolation` requires Linux x86-64; on macOS, use `script/check-package-interactive-eval.py` (with `openrsi-problems`) plus the offline unit tests, and explicitly report `run-isolation` as skipped. Note that on Colima VirtioFS the gateway container can fail to `chmod` the bind-mounted `/usage` directory, requiring Linux x86-64 for the real-Docker probe.
 - `script/verify-runtime.py` does not currently seed a fault in `services/gateway/gateway_evaluator.py`.
