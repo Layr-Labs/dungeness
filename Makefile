@@ -20,9 +20,11 @@ verify:
 lint:
 	@RUFF_VER=$$(python3 -c 'import json; print(json.load(open("ratchets/versions.json"))["ruff"])'); \
 	PYRIGHT_VER=$$(python3 -c 'import json; print(json.load(open("ratchets/versions.json"))["basedpyright"])'); \
-	uv run --locked --group gateway python ratchets/constraints.py origin/main && \
+	BASE_SHA=$$(git merge-base origin/main HEAD 2>/dev/null || echo origin/main); \
+	GATEWAY_PY=$$(uv run --locked --group gateway python -c 'import sys; print(sys.executable)'); \
+	uv run --locked --group gateway python ratchets/constraints.py "$$BASE_SHA" && \
 	uvx --from "ruff==$$RUFF_VER" ruff check . && \
-	uvx --from "basedpyright==$$PYRIGHT_VER" basedpyright --level error
+	uvx --from "basedpyright==$$PYRIGHT_VER" basedpyright --pythonpath "$$GATEWAY_PY" --level error
 
 pr-intel:
 	python3 .agents/skills/create-pr/scripts/pr_intel.py --base origin/main $(if $(wildcard .verify/evidence.json),--evidence .verify/evidence.json)

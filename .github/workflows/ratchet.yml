@@ -1,10 +1,11 @@
 name: Ratchets
 
-# Posture gates that may only tighten against main. A deliberate loosening carries
-# the `constraints-loosened` label on the pull request.
+# Posture gates that may only tighten against the event base commit. A deliberate
+# loosening carries the `constraints-loosened` label on the pull request.
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
 
@@ -29,21 +30,52 @@ jobs:
 
       - name: Check that constraints only tighten
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
           LOOSENED: ${{ contains(github.event.pull_request.labels.*.name, 'constraints-loosened') && '--allow-loosening' || '' }}
         run: |
-          BASE="origin/${{ github.event.pull_request.base.ref || github.ref_name }}"
-          git fetch -q origin "${{ github.event.pull_request.base.ref || github.ref_name }}"
-          uv run --locked --group gateway python ratchets/constraints.py "$BASE" $LOOSENED
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE="$PR_BASE_SHA"
+          elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            BASE="$PUSH_BEFORE_SHA"
+          else
+            BASE="$(git rev-parse --verify HEAD~1)"
+          fi
+          if [ -z "$BASE" ]; then
+            echo "FAIL: could not determine base commit SHA" >&2
+            exit 2
+          fi
+          if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            git fetch -q origin "$BASE"
+          fi
+          git rev-parse --verify --end-of-options "${BASE}^{commit}" >/dev/null
+
+          FLAGS=()
+          if [ -n "$LOOSENED" ]; then
+            FLAGS+=("$LOOSENED")
+          fi
+
+          if git cat-file -e "${BASE}:ratchets/constraints.py" 2>/dev/null; then
+            BASE_CHECKER="$RUNNER_TEMP/base-constraints.py"
+            git show "${BASE}:ratchets/constraints.py" > "$BASE_CHECKER"
+            uv run --locked --group gateway python "$BASE_CHECKER" --repo . "$BASE" "${FLAGS[@]}"
+          fi
+          uv run --locked --group gateway python ratchets/constraints.py "$BASE" "${FLAGS[@]}"
 
       - name: Test ratchets and PR intelligence
         run: uv run --locked --group gateway python -m unittest discover -s ratchets/tests -v
 
       - name: Ruff correctness lint
         run: |
+          set -euo pipefail
           RUFF_VER=$(python3 -c 'import json; print(json.load(open("ratchets/versions.json"))["ruff"])')
           uvx --from "ruff==$RUFF_VER" ruff check .
 
       - name: basedpyright baseline typecheck
         run: |
+          set -euo pipefail
           PYRIGHT_VER=$(python3 -c 'import json; print(json.load(open("ratchets/versions.json"))["basedpyright"])')
-          uvx --from "basedpyright==$PYRIGHT_VER" basedpyright --level error
+          GATEWAY_PY=$(uv run --locked --group gateway python -c 'import sys; print(sys.executable)')
+          uvx --from "basedpyright==$PYRIGHT_VER" basedpyright --pythonpath "$GATEWAY_PY" --level error

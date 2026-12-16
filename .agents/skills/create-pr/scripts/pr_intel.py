@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Source: Layr-Labs/yukon .agents/skills/create-pr/scripts/pr_intel.py @ cf202b87aeedd43a70039b821d94e82b219b9de0
+# Adapted for OpenRSI / Dungeness from Layr-Labs/yukon .agents/skills/create-pr/scripts/pr_intel.py
 """Zero-config PR architecture diff, scope inventory, and review-tier classifier.
 
 Provides deterministic, source-backed PR intelligence without requiring LLM calls
@@ -1378,14 +1378,20 @@ def diff_architecture(
         env_required_added |= (h_arch["env_required"] - b_arch["env_required"])
         flagged_env_added |= (h_arch["flagged_env_refs"] - b_arch["flagged_env_refs"])
         for ek, (ev, eline) in sorted(h_arch["env_configs"].items()):
+            is_dotenv = ek.split(":", 1)[0].rsplit("/", 1)[-1].startswith(".env")
             if ek not in b_arch["env_configs"]:
-                env_config_changes.append({"key": ek, "change": "added", "value": ev, "line": eline})
+                env_config_changes.append({
+                    "key": ek,
+                    "change": "added",
+                    "value": "<redacted>" if is_dotenv else ev,
+                    "line": eline,
+                })
             elif b_arch["env_configs"][ek][0] != ev:
                 env_config_changes.append({
                     "key": ek,
                     "change": "modified",
-                    "before": b_arch["env_configs"][ek][0],
-                    "after": ev,
+                    "before": "<redacted>" if is_dotenv else b_arch["env_configs"][ek][0],
+                    "after": "<redacted>" if is_dotenv else ev,
                     "line": eline,
                 })
         external_hosts_added |= (h_arch["external_hosts"] - b_arch["external_hosts"])
@@ -2494,13 +2500,16 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
         return [f"PR body file does not exist: {body_path}"]
     body = body_path.read_text(encoding="utf-8", errors="replace")
 
-    # 1. Required structural headers & scope table
-    if "## TL;DR" not in body:
+    # 1. Required structural headers & visible scope table directly inside `## TL;DR`
+    tldr_sec = extract_markdown_section(body, "TL;DR")
+    if not tldr_sec:
         errors.append("Missing `## TL;DR` section.")
-    if "| Area | Changed? |" not in body:
-        errors.append("Missing generated `| Area | Changed? |` scope table in `## TL;DR`.")
-    elif re.search(r"<details>\s*<summary>\s*Scope\s*</summary>.*?\|\s*Area\s*\|\s*Changed\?\s*\|", body, re.I | re.S):
-        errors.append("Generated `| Area | Changed? |` scope table must be visible directly under `## TL;DR`, not hidden inside `<details>`.")
+    else:
+        tldr_visible = re.sub(r"<details\b[^>]*>.*?</details>", "", tldr_sec, flags=re.I | re.S)
+        if "| Area | Changed? |" not in tldr_sec:
+            errors.append("Missing generated `| Area | Changed? |` scope table inside `## TL;DR`.")
+        elif "| Area | Changed? |" not in tldr_visible:
+            errors.append("Generated `| Area | Changed? |` scope table must be visible directly under `## TL;DR`, not hidden inside `<details>`.")
     if "## Blast radius & review tier" not in body:
         errors.append("Missing `## Blast radius & review tier` section.")
 
@@ -2553,7 +2562,7 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
                     "UI screenshots in `## Screenshots` are embedded without a `before-*` companion, `| Before | After |` table, or `new surface` / `before omitted: <reason>` caption."
                 )
 
-    # 5. Machine-readable review tier metadata & upward-only floor enforcement
+    # 5. Machine-readable review tier metadata & current-report consistency
     m = re.search(r"^\s*<!--\s*pr-review-meta:\s*(\{.*?\})\s*-->\s*$", body, re.M)
     if not m:
         errors.append("Missing `<!-- pr-review-meta: {...} -->` metadata block in `## Blast radius & review tier`.")
@@ -2563,6 +2572,30 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
             floor_tier = report["tier"]["script_floor_tier"]
             claimed_floor = int(meta.get("script_floor_tier", 0))
             claimed_final = int(meta.get("final_tier", 0))
+            claimed_head = str(meta.get("head") or "")
+            actual_head = str(report.get("head_commit") or "")
+            if not claimed_head or len(claimed_head) < 7 or not actual_head.startswith(claimed_head):
+                errors.append(
+                    f"`pr-review-meta` `head` ({claimed_head or 'missing'}) does not match current HEAD ({actual_head[:12]}); re-run `pr_intel.py`."
+                )
+            claimed_base = str(meta.get("base") or "")
+            actual_base = str(report.get("base_ref") or "")
+            if actual_base and claimed_base != actual_base:
+                errors.append(
+                    f"`pr-review-meta` `base` ({claimed_base or 'missing'}) does not match current base ({actual_base}); re-run `pr_intel.py`."
+                )
+            if meta.get("magnitude") != report["tier"]["magnitude"]:
+                errors.append(
+                    f"`pr-review-meta` `magnitude` ({meta.get('magnitude')}) does not match current diff ({report['tier']['magnitude']}); re-run `pr_intel.py`."
+                )
+            if meta.get("importance") != report["tier"]["importance"]:
+                errors.append(
+                    f"`pr-review-meta` `importance` ({meta.get('importance')}) does not match current diff ({report['tier']['importance']}); re-run `pr_intel.py`."
+                )
+            if int(meta.get("hand_churn", -1)) != int(report["churn"]["hand_total"]):
+                errors.append(
+                    f"`pr-review-meta` `hand_churn` ({meta.get('hand_churn')}) does not match current diff ({report['churn']['hand_total']}); re-run `pr_intel.py`."
+                )
             if claimed_floor != floor_tier:
                 errors.append(
                     f"`pr-review-meta` `script_floor_tier` ({claimed_floor}) does not match current diff floor ({floor_tier}); re-run `pr_intel.py`."
@@ -2574,6 +2607,10 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
             if claimed_final > floor_tier and not meta.get("escalation_reason"):
                 errors.append(
                     f"Body escalates Tier {floor_tier} -> Tier {claimed_final} without setting `escalation_reason` in `pr-review-meta`."
+                )
+            if tldr_sec and not re.search(rf"\*\*Review tier:\*\*[^\n]*\bTier\s+{claimed_final}\b", tldr_sec, re.I):
+                errors.append(
+                    f"Visible `**Review tier:**` line in `## TL;DR` must state `Tier {claimed_final}` to match `pr-review-meta`."
                 )
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             errors.append(f"Invalid `pr-review-meta` JSON comment: {exc}")
@@ -2763,7 +2800,7 @@ def summarize_evidence_file(path: Path, head_commit: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {"path": str(path), "error": "evidence JSON is not an object", "matches_head": False}
     commit = str(data.get("commit") or data.get("git_head") or data.get("head") or "")
-    dirty = bool(data.get("dirty", False))
+    dirty = bool(data.get("dirty") or data.get("worktree_dirty"))
     mode = str(data.get("mode") or ("prove" if data.get("faults") else "verify"))
     faults = data.get("faults") or data.get("seeded_faults")
     fault_count = len(faults) if isinstance(faults, (list, dict)) else 0

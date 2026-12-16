@@ -3,19 +3,12 @@
   "generated_basenames": [
     "uv.lock"
   ],
-  "generated_globs": [
-    "**/__snapshots__/**",
-    "**/*.snap"
-  ],
+  "generated_globs": [],
   "test_paths": [
     "tests/**",
     "**/tests/**",
     "**/test_*.py",
-    "**/*_test.py",
-    "script/verify-*.py",
-    "script/verify/**",
-    "script/check-*.py",
-    ".agents/skills/verify-*/**"
+    "**/*_test.py"
   ],
   "test_case_patterns": [
     "^\\s*(?:if|elif)\\s+name\\s*==\\s*[\"']([a-z0-9-]+)[\"']\\s*:",
@@ -28,17 +21,11 @@
       ".basedpyright/**",
       "services/gateway/Dockerfile",
       "services/gateway/service.yaml",
-      "Dockerfile",
-      "Dockerfile.*",
       "Makefile"
     ],
     "Docs / Skills": [
       "docs/**",
       ".agents/**",
-      ".claude/**",
-      "AGENTS.md",
-      "CLAUDE.md",
-      "GEMINI.md",
       "README.md",
       "**/*.md"
     ],
@@ -54,7 +41,6 @@
     ],
     "Scripts / Tooling": [
       "script/**",
-      "scripts/**",
       "tools/**",
       "pyproject.toml",
       "uv.lock"
@@ -81,22 +67,11 @@
   "importance": {
     "critical": [
       {
-        "label": "gateway admission, spend, or runtime contract touched",
+        "label": "gateway, scoring, runtime contract, or policy touched",
         "patterns": [
-          "services/gateway/gateway.py",
-          "services/gateway/gateway_usage.py",
-          "services/gateway/gateway_runtime.py",
-          "services/gateway/gateway_pricing.py",
-          "services/gateway/gateway_provider_cost.py",
-          "services/gateway/gateway_reservations.py",
-          "services/gateway/gateway_request_policy.py",
-          "services/gateway/gateway_stream.py",
-          "services/gateway/pricing.yaml",
-          "services/gateway/model-access.json",
-          "services/gateway/model_access.py",
-          "services/gateway/requirements.txt",
+          "services/gateway/**",
           "runtime-contract.json",
-          "policies/budget/**"
+          "policies/**"
         ]
       },
       {
@@ -109,36 +84,36 @@
         ]
       },
       {
-        "label": "deploy, CI, ratchet, or container config touched",
+        "label": "deploy, CI, ratchet, gate policy, or verification config touched",
         "patterns": [
           ".github/workflows/**",
           ".github/CODEOWNERS",
-          "CODEOWNERS",
-          "ratchets/constraints.py",
+          "ratchets/**",
+          ".agents/pr-intel.json",
+          ".agents/skills/create-pr/scripts/pr_intel.py",
+          ".basedpyright/**",
+          "Makefile",
+          "pyproject.toml",
+          "script/check.py",
+          "script/check-*.py",
+          "script/verify-runtime.py",
+          "script/verify/**",
           "services/gateway/Dockerfile",
-          "services/gateway/service.yaml",
-          "Dockerfile",
-          "Dockerfile.*"
+          "services/gateway/service.yaml"
         ]
       }
     ],
     "high": [
       {
-        "label": "root agent instructions touched",
-        "patterns": [
-          "AGENTS.md",
-          "CLAUDE.md",
-          "GEMINI.md"
-        ]
-      },
-      {
         "label": "runtime compiler, contracts, records, or execution boundary touched",
         "patterns": [
+          "dungeness",
           "src/dungeness/compiler.py",
           "src/dungeness/contracts.py",
           "src/dungeness/records.py",
           "src/dungeness/execution/**",
-          "src/dungeness/package/**"
+          "src/dungeness/package/**",
+          "adapters/**"
         ]
       }
     ],
@@ -154,6 +129,7 @@
       "script/verify-runtime.py"
     ],
     "fault_file": "script/verify-runtime.py",
+    "fault_dict": "FAULTS",
     "fault_pattern": "^\\s*(?:if|elif)\\s+name\\s*==\\s*[\"']([a-z0-9-]+)[\"']\\s*:",
     "tla_checks": [
       ".agents/skills/gateway-restarts-keep-spend-ledger/check.py"
@@ -161,8 +137,12 @@
     "forbidden_imports": [
       {
         "roots": [
+          "dungeness",
           "src",
-          "services/gateway"
+          "adapters",
+          "agents",
+          "services/gateway",
+          "script"
         ],
         "modules": [
           "openrsi_space",
