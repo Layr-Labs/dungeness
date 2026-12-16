@@ -805,7 +805,7 @@ def extract_file_arch(
         "env_reads": set(),
         "env_required": set(),
         "env_configs": {},
-        "secrets_refs": set(),
+        "flagged_env_refs": set(),
         "deps": {},
         "external_hosts": set(),
     }
@@ -880,7 +880,7 @@ def extract_file_arch(
 
     if norm.startswith(".github/workflows/") and norm.endswith((".yml", ".yaml")):
         for m in re.finditer(r"\bsecrets\.([A-Z][A-Z0-9_]+)\b", text):
-            out["secrets_refs"].add(m.group(1))
+            out["flagged_env_refs"].add(m.group(1))
         return out
 
     if name.startswith(".env"):
@@ -888,9 +888,10 @@ def extract_file_arch(
             stripped = raw_line.strip()
             if stripped and not stripped.startswith("#") and "=" in stripped:
                 k, v = stripped.split("=", 1)
-                key = k.strip()
-                if re.match(r"^[A-Z][A-Z0-9_]+$", key):
-                    out["env_configs"][f"{norm}:{key}"] = (v.strip(), idx)
+                var_name = k.strip()
+                if re.match(r"^[A-Z][A-Z0-9_]+$", var_name):
+                    digest = hashlib.sha256(v.strip().encode("utf-8")).hexdigest()[:12]
+                    out["env_configs"][f"{norm}:{var_name}"] = (f"sha256:{digest}", idx)
         return out
 
     # 2. SQL migrations
@@ -914,7 +915,7 @@ def extract_file_arch(
             if var not in ("NODE_ENV", "CI", "PATH", "HOME", "PWD", "PORT", "TZ"):
                 out["env_reads"].add(var)
                 if any(tok in var for tok in ("SECRET", "TOKEN", "KEY", "PASSWORD", "PRIVATE", "DSN", "DATABASE_URL")):
-                    out["secrets_refs"].add(var)
+                    out["flagged_env_refs"].add(var)
     for m in REQUIRED_ENV_RE.finditer(text):
         var = next((g for g in m.groups() if g), None)
         if var:
@@ -1248,7 +1249,7 @@ def diff_architecture(
     env_added: set[str] = set()
     env_required_added: set[str] = set()
     env_config_changes: list[dict[str, Any]] = []
-    secrets_added: set[str] = set()
+    flagged_env_added: set[str] = set()
     external_hosts_added: set[str] = set()
 
     for cf in files:
@@ -1375,7 +1376,7 @@ def diff_architecture(
         # Env & secrets
         env_added |= (h_arch["env_reads"] - b_arch["env_reads"])
         env_required_added |= (h_arch["env_required"] - b_arch["env_required"])
-        secrets_added |= (h_arch["secrets_refs"] - b_arch["secrets_refs"])
+        flagged_env_added |= (h_arch["flagged_env_refs"] - b_arch["flagged_env_refs"])
         for ek, (ev, eline) in sorted(h_arch["env_configs"].items()):
             if ek not in b_arch["env_configs"]:
                 env_config_changes.append({"key": ek, "change": "added", "value": ev, "line": eline})
@@ -1414,7 +1415,7 @@ def diff_architecture(
         "env_added": sorted(env_added),
         "env_required_added": sorted(env_required_added),
         "env_config_changes": env_config_changes,
-        "secrets_added": sorted(secrets_added),
+        "flagged_env_added": sorted(flagged_env_added),
         "external_hosts_added": sorted(external_hosts_added),
     }
 
@@ -1911,10 +1912,10 @@ def classify_magnitude_and_tier(
     prod_env_config_changes = [c for c in arch["env_config_changes"] if not is_dev_only_config(c["key"].split(":", 1)[0])]
     dev_env_config_changes = [c for c in arch["env_config_changes"] if is_dev_only_config(c["key"].split(":", 1)[0])]
     critical_env_reads = arch["env_added"] if env_reads_critical else []
-    if arch["env_required_added"] or arch["secrets_added"] or prod_env_config_changes or critical_env_reads:
+    if arch["env_required_added"] or arch["flagged_env_added"] or prod_env_config_changes or critical_env_reads:
         parts: list[str] = []
-        if arch["secrets_added"]:
-            parts.append(f"secrets/keys: {', '.join(arch['secrets_added'][:4])}")
+        if arch["flagged_env_added"]:
+            parts.append(f"secrets/keys: {', '.join(arch['flagged_env_added'][:4])}")
         if arch["env_required_added"]:
             parts.append(f"required env: {', '.join(arch['env_required_added'][:4])}")
         if critical_env_reads:
@@ -2041,7 +2042,7 @@ def classify_magnitude_and_tier(
         + len(arch["env_added"])
         + len(arch["env_required_added"])
         + len(arch["env_config_changes"])
-        + len(arch["secrets_added"])
+        + len(arch["flagged_env_added"])
         + len(arch["external_hosts_added"])
     )
 
@@ -2144,7 +2145,7 @@ def build_area_table_markdown(files: list[ChangedFile], arch: dict[str, Any]) ->
         or arch["env_added"]
         or arch["env_required_added"]
         or arch["env_config_changes"]
-        or arch["secrets_added"]
+        or arch["flagged_env_added"]
     )
     db_active = bool(
         by_area.get("Database / Schema & Migrations")
@@ -2161,7 +2162,7 @@ def build_area_table_markdown(files: list[ChangedFile], arch: dict[str, Any]) ->
     for area in AREA_ORDER:
         items = by_area.get(area, [])
         if area == "Env / Secrets" and env_active and not items:
-            var_count = len(set(arch["env_added"]) | set(arch["env_required_added"]) | set(arch["secrets_added"])) + len(arch["env_config_changes"])
+            var_count = len(set(arch["env_added"]) | set(arch["env_required_added"]) | set(arch["flagged_env_added"])) + len(arch["env_config_changes"])
             lines.append(f"| 🔐 {area} | ✅ | {var_count} var(s) | (in code/config) | — |")
             continue
         if area == "Database / Schema & Migrations" and db_active and not items:
@@ -2276,14 +2277,14 @@ def build_arch_delta_markdown(arch: dict[str, Any], obs: dict[str, Any]) -> str:
     for host in arch["external_hosts_added"]:
         bullets.append(f"- **New external host referenced:** `{host}`")
 
-    if arch["env_added"] or arch["env_required_added"] or arch["secrets_added"] or arch["env_config_changes"]:
+    if arch["env_added"] or arch["env_required_added"] or arch["flagged_env_added"] or arch["env_config_changes"]:
         if arch["env_required_added"]:
             bullets.append(f"- **New fail-loud required env var(s):** `{', '.join(arch['env_required_added'])}`")
         optional_new = sorted(set(arch["env_added"]) - set(arch["env_required_added"]))
         if optional_new:
             bullets.append(f"- **New env var read(s):** `{', '.join(optional_new)}`")
-        if arch["secrets_added"]:
-            bullets.append(f"- **Secret/credential identifier(s) touched:** `{', '.join(arch['secrets_added'])}`")
+        if arch["flagged_env_added"]:
+            bullets.append(f"- **Secret/credential identifier(s) touched:** `{', '.join(arch['flagged_env_added'])}`")
         for cfg in arch["env_config_changes"]:
             if cfg["change"] == "added":
                 bullets.append(f"- **Env config added:** `{cfg['key']} = {cfg['value']}` (line {cfg['line']})")
@@ -2510,7 +2511,7 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
     arch = report["architecture_delta"]
     needs_env_callout = bool(
         arch["env_required_added"]
-        or arch["secrets_added"]
+        or arch["flagged_env_added"]
         or arch["env_config_changes"]
         or (report.get("env_reads_critical") and arch["env_added"])
     )
