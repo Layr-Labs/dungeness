@@ -88,15 +88,15 @@
         "patterns": [
           ".github/workflows/**",
           ".github/CODEOWNERS",
+          "CODEOWNERS",
           "ratchets/**",
           ".agents/pr-intel.json",
           ".agents/skills/create-pr/scripts/pr_intel.py",
           ".basedpyright/**",
           "Makefile",
           "pyproject.toml",
-          "script/check.py",
-          "script/check-*.py",
-          "script/verify-runtime.py",
+          "script/check*.py",
+          "script/verify*.py",
           "script/verify/**",
           "services/gateway/Dockerfile",
           "services/gateway/service.yaml"
@@ -142,7 +142,8 @@
           "adapters",
           "agents",
           "services/gateway",
-          "script"
+          "script",
+          "tools"
         ],
         "modules": [
           "openrsi_space",

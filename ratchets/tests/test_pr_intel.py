@@ -4,6 +4,8 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,31 +27,35 @@ class OpenRSIPrIntelTests(unittest.TestCase):
         assert cfg is not None
         self.assertIn("dungeness", cfg["area_paths"]["CLI / SDK"])
 
-    def test_critical_tier_covers_scoring_and_gate_files(self):
+    def test_critical_tier_covers_scoring_gate_and_renames(self):
         cfg = pr_intel.load_repo_config("layr-labs/dungeness", repo=ROOT)
         assert cfg is not None
         empty_arch = pr_intel.diff_architecture(ROOT, "HEAD", "HEAD", [])
         empty_tests = pr_intel.extract_tests_inventory(ROOT, "HEAD", "HEAD", [], repo_config=cfg)
-        for target in (
-            "services/gateway/gateway_evaluator.py",
-            "Makefile",
-            "ratchets/versions.json",
-            "script/verify-runtime.py",
-            "script/check.py",
-            ".agents/pr-intel.json",
-            "pyproject.toml",
-        ):
-            with self.subTest(target=target):
-                self.assertFalse(pr_intel.is_test_path(target, cfg))
+        cases = [
+            ("services/gateway/gateway_evaluator.py", None),
+            ("CODEOWNERS", None),
+            ("Makefile", None),
+            ("ratchets/versions.json", None),
+            ("script/verify-runtime.py", None),
+            ("script/verify-extra.py", None),
+            ("script/check.py", None),
+            ("script/check_extra.py", None),
+            (".agents/pr-intel.json", None),
+            ("pyproject.toml", None),
+            ("tests/test_evaluator.py", "services/gateway/gateway_evaluator.py"),
+        ]
+        for target, old_path in cases:
+            with self.subTest(target=target, old_path=old_path):
                 cf = pr_intel.ChangedFile(
                     path=target,
-                    old_path=None,
-                    status="M",
+                    old_path=old_path,
+                    status="R" if old_path else "M",
                     added=2,
                     deleted=1,
                     is_binary=False,
                     is_generated=False,
-                    area="Scripts / Tooling",
+                    area=pr_intel.classify_area(target, cfg),
                 )
                 tier = pr_intel.classify_magnitude_and_tier(
                     [cf],
@@ -62,23 +68,23 @@ class OpenRSIPrIntelTests(unittest.TestCase):
                 self.assertEqual(tier["importance"], "Critical", tier)
                 self.assertEqual(tier["script_floor_tier"], 3, tier)
 
-    def test_dotenv_changes_redacted_without_fingerprints(self):
+    def test_dotenv_changes_redacted_including_colon_paths(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
-            import subprocess
             subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
             subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
             subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
-            (repo / ".env.example").write_text("API_KEY=old-val\n")
+            (repo / "fixtures:v1").mkdir()
+            (repo / "fixtures:v1" / ".env.example").write_text("API_KEY=old-val\n")
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
             base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-            (repo / ".env.example").write_text("API_KEY=new-secret\n")
+            (repo / "fixtures:v1" / ".env.example").write_text("API_KEY=new-secret\n")
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "head"], check=True)
             head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
             cf = pr_intel.ChangedFile(
-                path=".env.example",
+                path="fixtures:v1/.env.example",
                 old_path=None,
                 status="M",
                 added=1,
@@ -159,71 +165,67 @@ def cli(sub):
             stale = pr_intel.summarize_evidence_file(ev_path, "999999999999999999999999")
             self.assertFalse(stale["matches_head"])
 
-    def test_verify_body_checks_current_head_tier_and_tldr_scope_table(self):
-        report = {
-            "base_ref": "origin/main",
-            "head_commit": "abcdef1234567890abcdef1234567890abcdef12",
-            "related_docs": [],
-            "files": [],
-            "ui_surface_files": [],
-            "env_reads_critical": False,
-            "architecture_delta": {
-                "env_required_added": [],
-                "flagged_env_added": [],
-                "env_config_changes": [],
-                "env_added": [],
-            },
-            "churn": {"hand_total": 42},
-            "tier": {
-                "magnitude": "S",
-                "importance": "Critical",
-                "script_floor_tier": 3,
-            },
-        }
-        meta = json.dumps({
-            "base": "origin/main",
-            "head": "abcdef123456",
-            "magnitude": "S",
-            "importance": "Critical",
-            "hand_churn": 42,
-            "script_floor_tier": 3,
-            "final_tier": 3,
-        })
-        valid = (
-            "## TL;DR\n\nSummary.\n\n**Review tier:** **Tier 3 — High-Impact**\n\n"
-            "| Area | Changed? | Files | Hand +/- | Generated +/- |\n| --- | :---: | ---: | ---: | ---: |\n\n"
-            f"## Blast radius & review tier\n\n<!-- pr-review-meta: {meta} -->\n"
-        )
+    def test_verify_body_end_to_end_with_real_analyze_pr(self):
         with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / ".agents").mkdir(parents=True)
+            (repo / "services" / "gateway").mkdir(parents=True)
+            (repo / ".agents" / "pr-intel.json").write_text(
+                (ROOT / ".agents" / "pr-intel.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (repo / "services" / "gateway" / "gateway_evaluator.py").write_text("SCORE = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+            base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            (repo / "services" / "gateway" / "gateway_evaluator.py").write_text("SCORE = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "feat: tweak score"], check=True)
+
+            report = pr_intel.analyze_pr(repo, base_ref=base_sha, allow_stale_base=True)
+            self.assertEqual(report["tier"]["final_tier"], 3)
+            meta_match = re.search(r"<!-- pr-review-meta: .* -->", report["markdown"]["blast_radius"])
+            assert meta_match is not None
+            meta_line = meta_match.group(0)
+            area_table = report["markdown"]["area_table"]
+            tldr_tier = report["markdown"]["tldr_tier"]
+            docs_block = "\n".join(f"- {d['path']}" for d in report["related_docs"])
+
+            valid = (
+                f"## TL;DR\n\nSummary.\n\n{tldr_tier}\n\n{area_table}\n\n"
+                f"## Related docs\n\n{docs_block}\n\n"
+                f"## Blast radius & review tier\n\n{meta_line}\n"
+            )
             p = Path(td) / "body.md"
             p.write_text(valid, encoding="utf-8")
             self.assertEqual(pr_intel.verify_pr_body(p, report), [])
 
             # Obsolete HEAD must fail.
-            p.write_text(valid.replace("abcdef123456", "000000000000"), encoding="utf-8")
+            p.write_text(valid.replace(report["head_commit"][:12], "000000000000"), encoding="utf-8")
             self.assertTrue(any("does not match current HEAD" in e for e in pr_intel.verify_pr_body(p, report)))
 
-            # Visible Tier 1 text for Tier 3 metadata must fail.
-            p.write_text(valid.replace("Tier 3 — High-Impact", "Tier 1 — Auto-merge"), encoding="utf-8")
-            self.assertTrue(any("Visible `**Review tier:**`" in e for e in pr_intel.verify_pr_body(p, report)))
+            # Wrong base_commit must fail.
+            p.write_text(valid.replace(report["base_commit"][:12], "111111111111"), encoding="utf-8")
+            self.assertTrue(any("base_commit" in e for e in pr_intel.verify_pr_body(p, report)))
 
-            # Scope table placed outside ## TL;DR must fail.
-            moved_table = (
-                "## TL;DR\n\nSummary.\n\n**Review tier:** **Tier 3 — High-Impact**\n\n"
-                "## Notes\n\n| Area | Changed? | Files | Hand +/- | Generated +/- |\n\n"
-                f"## Blast radius & review tier\n\n<!-- pr-review-meta: {meta} -->\n"
-            )
-            p.write_text(moved_table, encoding="utf-8")
-            self.assertTrue(any("inside `## TL;DR`" in e for e in pr_intel.verify_pr_body(p, report)))
+            # Bare table header without full generated table must fail.
+            p.write_text(valid.replace(area_table, "| Area | Changed? |"), encoding="utf-8")
+            self.assertTrue(any("does not match the full generated" in e for e in pr_intel.verify_pr_body(p, report)))
 
-            # Scope table hidden inside <details> inside ## TL;DR must fail.
-            hidden_table = (
-                "## TL;DR\n\nSummary.\n\n**Review tier:** **Tier 3 — High-Impact**\n\n"
-                "<details><summary>Details</summary>\n| Area | Changed? |\n</details>\n\n"
-                f"## Blast radius & review tier\n\n<!-- pr-review-meta: {meta} -->\n"
+            # Table inside HTML comment must fail.
+            p.write_text(valid.replace(area_table, f"<!--\n{area_table}\n-->"), encoding="utf-8")
+            self.assertTrue(any("not hidden inside `<details>` or HTML comments" in e for e in pr_intel.verify_pr_body(p, report)))
+
+            # Visible Tier 1 alongside collapsed Tier 3 must fail.
+            contradictory = valid.replace(
+                tldr_tier,
+                f"**Review tier:** **Tier 1 — Auto-merge**\n<details><summary>Tier</summary>\n{tldr_tier}\n</details>",
             )
-            p.write_text(hidden_table, encoding="utf-8")
-            self.assertTrue(any("not hidden inside `<details>`" in e for e in pr_intel.verify_pr_body(p, report)))
+            p.write_text(contradictory, encoding="utf-8")
+            self.assertTrue(any("must state only `Tier 3`" in e for e in pr_intel.verify_pr_body(p, report)))
 
 
 if __name__ == "__main__":

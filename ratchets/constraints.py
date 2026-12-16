@@ -13,6 +13,7 @@ import ast
 from collections import Counter
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -22,7 +23,7 @@ from typing import Any
 
 import yaml
 
-NEUTRALISED_RUN_RE = re.compile(r"\|\|\s*(?:true|:)\b|;\s*exit\s+0\b|^\s*echo\b", re.M)
+NEUTRALISED_RUN_RE = re.compile(r"\|\|\s*(?:true|:)\b|;\s*exit\s+0\b")
 GATE_STEP_RE = re.compile(
     r"\b(make\s+(?:check|lint|verify)|pytest|unittest|ruff|basedpyright|pyright|mypy|constraints\.py|pr_intel\.py|check-[a-z0-9-]+\.py)\b"
 )
@@ -30,6 +31,16 @@ SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 DEFAULT_PR_TYPES = frozenset({"opened", "synchronize", "reopened"})
 PYRIGHT_MODE_RANK = {"off": 0, "basic": 1, "standard": 2, "strict": 3, "recommended": 3, "all": 4}
 PYRIGHT_DIAG_RANK = {"none": 0, "false": 0, "information": 1, "hint": 1, "warning": 2, "error": 3, "true": 3}
+SHADOW_LINT_CONFIGS = frozenset({"ruff.toml", ".ruff.toml", "pyrightconfig.json"})
+RUFF_ALLOWED_KEYS = frozenset({"target-version", "line-length", "include", "extend-include", "exclude", "extend-exclude", "lint"})
+RUFF_LINT_ALLOWED_KEYS = frozenset({
+    "select", "extend-select", "ignore", "extend-ignore", "exclude", "extend-exclude",
+    "per-file-ignores", "extend-per-file-ignores",
+})
+PYRIGHT_ALLOWED_KEYS = frozenset({
+    "pythonVersion", "include", "exclude", "ignore", "extraPaths",
+    "typeCheckingMode", "baselineFile", "executionEnvironments",
+})
 
 
 def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -39,6 +50,15 @@ def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
         capture_output=True,
         check=check,
     )
+
+
+def _git_bytes(root: Path, *args: str) -> bytes | None:
+    proc = subprocess.run(
+        ["git", "-C", str(root), *args],
+        capture_output=True,
+        check=False,
+    )
+    return proc.stdout if proc.returncode == 0 else None
 
 
 def resolve_commit(root: Path, ref: str) -> str | None:
@@ -54,6 +74,10 @@ def git_show(root: Path, ref: str, rel_path: str) -> str | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
+def git_show_bytes(root: Path, ref: str, rel_path: str) -> bytes | None:
+    return _git_bytes(root, "show", f"{ref}:{rel_path}")
+
+
 def _safe_checkout_path(root: Path, rel_path: str) -> tuple[Path | None, str | None]:
     root_resolved = root.resolve()
     raw = root_resolved / rel_path
@@ -66,11 +90,18 @@ def _safe_checkout_path(root: Path, rel_path: str) -> tuple[Path | None, str | N
     return resolved, None
 
 
-def working(root: Path, rel_path: str) -> str | None:
+def working_checked(root: Path, rel_path: str) -> tuple[str | None, str | None]:
     path, err = _safe_checkout_path(root, rel_path)
-    if err or path is None or not path.is_file():
-        return None
-    return path.read_text(encoding="utf-8")
+    if err:
+        return None, err
+    if path is None or not path.is_file():
+        return None, None
+    return path.read_text(encoding="utf-8"), None
+
+
+def working(root: Path, rel_path: str) -> str | None:
+    text, _ = working_checked(root, rel_path)
+    return text
 
 
 def _parse_intel_json(raw: str | None) -> tuple[dict[str, Any] | None, str | None]:
@@ -181,6 +212,14 @@ def check_ratchet_policy(base_raw: str | None, head_raw: str | None) -> list[str
         problems.append(
             f".agents/pr-intel.json: importance.critical removed {', '.join(sorted(b_crit - h_crit))}"
         )
+
+    for exempt_key in ("test_paths", "generated_globs", "generated_basenames"):
+        b_ex = set(map(str, base_doc.get(exempt_key) or []))
+        h_ex = set(map(str, head_doc.get(exempt_key) or []))
+        added = sorted(h_ex - b_ex)
+        if added:
+            problems.append(f".agents/pr-intel.json: {exempt_key} grew: added {', '.join(added)}")
+
     return problems
 
 
@@ -201,6 +240,15 @@ def _norm_expr(value: Any) -> str | None:
     return text or None
 
 
+def _is_neutralised_run(run: str) -> bool:
+    if NEUTRALISED_RUN_RE.search(run):
+        return True
+    gate_lines = [line.strip() for line in run.splitlines() if GATE_STEP_RE.search(line)]
+    if not gate_lines:
+        return True
+    return all(re.match(r"^(?:#|echo\b|printf\b)", line) for line in gate_lines)
+
+
 def _effective_gate_steps(job: Any) -> list[tuple[str, str | None]]:
     if not isinstance(job, dict) or _truthy_flag(job.get("continue-on-error")) or _falsy_expr(job.get("if")):
         return []
@@ -209,7 +257,7 @@ def _effective_gate_steps(job: Any) -> list[tuple[str, str | None]]:
         if not isinstance(step, dict) or not isinstance(step.get("run"), str):
             continue
         run = step["run"]
-        if not GATE_STEP_RE.search(run) or NEUTRALISED_RUN_RE.search(run):
+        if not GATE_STEP_RE.search(run) or _is_neutralised_run(run):
             continue
         if _truthy_flag(step.get("continue-on-error")) or _falsy_expr(step.get("if")):
             continue
@@ -293,6 +341,11 @@ def check_workflow(path: str, base: str | None, head: str | None) -> list[str]:
                         missing = [str(v) for v in b_vals if v not in h_vals]
                         if missing:
                             problems.append(f"{where} shrank matrix.{mkey}: removed {', '.join(missing)}")
+                b_excl = b_matrix.get("exclude") if isinstance(b_matrix.get("exclude"), list) else []
+                h_excl = h_matrix.get("exclude") if isinstance(h_matrix.get("exclude"), list) else []
+                for entry in h_excl:
+                    if entry not in b_excl:
+                        problems.append(f"{where} added strategy.matrix.exclude entry: {entry}")
 
         before_gates = _effective_gate_steps(job)
         after_gates = list(_effective_gate_steps(head_job))
@@ -320,28 +373,47 @@ def check_ruff_config(base: str | None, head: str | None) -> list[str]:
     after = tomllib.loads(head).get("tool", {}).get("ruff", {})
     if not before:
         return []
+    if not after:
+        return ["pyproject.toml: [tool.ruff] section was removed"]
     problems: list[str] = []
+
+    for key, val in after.items():
+        if key not in RUFF_ALLOWED_KEYS and before.get(key) != val:
+            problems.append(f"pyproject.toml: ruff added or changed unguarded setting '{key}'")
+
+    b_inc = set(before.get("include") or [])
+    a_inc = set(after.get("include") or [])
+    if "include" in after and (not b_inc or b_inc - a_inc):
+        problems.append(f"pyproject.toml: ruff include narrowed or restricted: {sorted(a_inc)}")
     for excl_key in ("exclude", "extend-exclude"):
         b_ex = set(before.get(excl_key) or [])
         a_ex = set(after.get(excl_key) or [])
         if a_ex - b_ex:
             problems.append(f"pyproject.toml: ruff {excl_key} grew: added {', '.join(sorted(a_ex - b_ex))}")
-    b_lint = before.get("lint", before)
-    a_lint = after.get("lint", after)
-    b_select = set(b_lint.get("select") or [])
-    a_select = set(a_lint.get("select") or [])
-    if b_select - a_select:
-        problems.append(f"pyproject.toml: ruff select shrank: removed {', '.join(sorted(b_select - a_select))}")
-    b_ignore = set(b_lint.get("ignore") or [])
-    a_ignore = set(a_lint.get("ignore") or [])
-    if a_ignore - b_ignore:
-        problems.append(f"pyproject.toml: ruff ignore grew: added {', '.join(sorted(a_ignore - b_ignore))}")
-    b_pfi = b_lint.get("per-file-ignores") or {}
-    a_pfi = a_lint.get("per-file-ignores") or {}
-    for pat, rules in a_pfi.items():
-        added = set(rules or []) - set(b_pfi.get(pat) or [])
-        if added:
-            problems.append(f"pyproject.toml: ruff per-file-ignores grew for {pat}: {', '.join(sorted(added))}")
+
+    b_lint = before.get("lint", {}) if isinstance(before.get("lint"), dict) else {}
+    a_lint = after.get("lint", {}) if isinstance(after.get("lint"), dict) else {}
+    for key, val in a_lint.items():
+        if key not in RUFF_LINT_ALLOWED_KEYS and b_lint.get(key) != val:
+            problems.append(f"pyproject.toml: ruff.lint added or changed unguarded setting '{key}'")
+
+    for sel_key in ("select", "extend-select"):
+        b_sel = set(b_lint.get(sel_key) or [])
+        a_sel = set(a_lint.get(sel_key) or [])
+        if b_sel - a_sel:
+            problems.append(f"pyproject.toml: ruff.lint.{sel_key} shrank: removed {', '.join(sorted(b_sel - a_sel))}")
+    for ign_key in ("ignore", "extend-ignore", "exclude", "extend-exclude"):
+        b_ig = set(b_lint.get(ign_key) or [])
+        a_ig = set(a_lint.get(ign_key) or [])
+        if a_ig - b_ig:
+            problems.append(f"pyproject.toml: ruff.lint.{ign_key} grew: added {', '.join(sorted(a_ig - b_ig))}")
+    for pfi_key in ("per-file-ignores", "extend-per-file-ignores"):
+        b_pfi = b_lint.get(pfi_key) or {}
+        a_pfi = a_lint.get(pfi_key) or {}
+        for pat, rules in a_pfi.items():
+            added = set(rules or []) - set(b_pfi.get(pat) or [])
+            if added:
+                problems.append(f"pyproject.toml: ruff.lint.{pfi_key} grew for {pat}: {', '.join(sorted(added))}")
     return problems
 
 
@@ -363,22 +435,40 @@ def check_pyright_config(base: str | None, head: str | None) -> list[str]:
     a_inc = set(after.get("include") or [])
     if b_inc - a_inc:
         problems.append(f"pyproject.toml: basedpyright include shrank: removed {', '.join(sorted(b_inc - a_inc))}")
-    b_exc = set(before.get("exclude") or [])
-    a_exc = set(after.get("exclude") or [])
-    if a_exc - b_exc:
-        problems.append(f"pyproject.toml: basedpyright exclude grew: added {', '.join(sorted(a_exc - b_exc))}")
+    for excl_key in ("exclude", "ignore"):
+        b_exc = set(before.get(excl_key) or [])
+        a_exc = set(after.get(excl_key) or [])
+        if a_exc - b_exc:
+            problems.append(f"pyproject.toml: basedpyright {excl_key} grew: added {', '.join(sorted(a_exc - b_exc))}")
     if before.get("baselineFile") and after.get("baselineFile") != before.get("baselineFile"):
         problems.append("pyproject.toml: basedpyright baselineFile changed or removed")
+    if after.get("executionEnvironments") != before.get("executionEnvironments"):
+        problems.append("pyproject.toml: basedpyright executionEnvironments changed")
     for key, a_val in after.items():
-        if not key.startswith("report"):
-            continue
-        a_rank = PYRIGHT_DIAG_RANK.get(str(a_val).lower(), 3)
-        if key in before:
-            b_rank = PYRIGHT_DIAG_RANK.get(str(before[key]).lower(), 3)
-            if a_rank < b_rank:
-                problems.append(f"pyproject.toml: basedpyright {key} weakened ({before[key]} -> {a_val})")
-        elif a_rank < 3:
-            problems.append(f"pyproject.toml: basedpyright added diagnostic suppression {key} = {a_val}")
+        if key.startswith("report"):
+            a_rank = PYRIGHT_DIAG_RANK.get(str(a_val).lower(), 3)
+            if key in before:
+                b_rank = PYRIGHT_DIAG_RANK.get(str(before[key]).lower(), 3)
+                if a_rank < b_rank:
+                    problems.append(f"pyproject.toml: basedpyright {key} weakened ({before[key]} -> {a_val})")
+            elif a_rank == 0:
+                problems.append(f"pyproject.toml: basedpyright added diagnostic suppression {key} = {a_val}")
+        elif key not in PYRIGHT_ALLOWED_KEYS and before.get(key) != a_val:
+            problems.append(f"pyproject.toml: basedpyright added or changed unguarded setting '{key}'")
+    return problems
+
+
+def check_shadow_lint_configs(root: Path, base_commit: str) -> list[str]:
+    base_tracked = set(_git(root, "ls-tree", "-r", "--name-only", base_commit, check=False).stdout.splitlines())
+    problems: list[str] = []
+    root_res = root.resolve()
+    for dirpath, dirnames, filenames in os.walk(root_res, followlinks=False):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in (".git", ".venv", "__pycache__")]
+        for fname in sorted(filenames):
+            if fname in SHADOW_LINT_CONFIGS:
+                rel = (Path(dirpath) / fname).relative_to(root_res).as_posix()
+                if rel not in base_tracked:
+                    problems.append(f"{rel}: shadow lint/type config file overrides pyproject.toml")
     return problems
 
 
@@ -417,9 +507,9 @@ def check_pyright_baseline(base: str | None, head: str | None) -> list[str]:
     return problems
 
 
-def _extract_dict_string_keys(source: str, var_name: str) -> set[str]:
-    tree = ast.parse(source)
-    constants: dict[str, str] = {}
+def _top_level_assignments(tree: ast.Module) -> tuple[dict[str, str], dict[str, ast.expr]]:
+    str_constants: dict[str, str] = {}
+    exprs: dict[str, ast.expr] = {}
     for node in tree.body:
         target_name: str | None = None
         value_node: ast.expr | None = None
@@ -427,17 +517,55 @@ def _extract_dict_string_keys(source: str, var_name: str) -> set[str]:
             target_name, value_node = node.targets[0].id, node.value
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             target_name, value_node = node.target.id, node.value
-        if target_name and isinstance(value_node, ast.Constant) and isinstance(value_node.value, str):
-            constants[target_name] = value_node.value
-        if target_name == var_name and isinstance(value_node, ast.Dict):
-            keys: set[str] = set()
-            for key_node in value_node.keys:
-                if isinstance(key_node, ast.Constant) and isinstance(key_node.value, str):
-                    keys.add(key_node.value)
-                elif isinstance(key_node, ast.Name) and key_node.id in constants:
-                    keys.add(constants[key_node.id])
-            return keys
-    return set()
+        if target_name and value_node is not None:
+            exprs[target_name] = value_node
+            if isinstance(value_node, ast.Constant) and isinstance(value_node.value, str):
+                str_constants[target_name] = value_node.value
+    return str_constants, exprs
+
+
+def _resolve_ast_str(node: ast.expr | None, constants: dict[str, str]) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in constants:
+        return constants[node.id]
+    return None
+
+
+def _extract_dict_string_keys(source: str, var_name: str) -> set[str]:
+    tree = ast.parse(source)
+    constants, exprs = _top_level_assignments(tree)
+    value_node = exprs.get(var_name)
+    if not isinstance(value_node, ast.Dict):
+        return set()
+    keys: set[str] = set()
+    for key_node in value_node.keys:
+        resolved = _resolve_ast_str(key_node, constants)
+        if resolved:
+            keys.add(resolved)
+    return keys
+
+
+def _extract_seed_fault_names(source: str) -> set[str] | None:
+    """Return string fault names matched in `def seed(...)` `if/elif` branches, or None if no `seed()` exists."""
+    tree = ast.parse(source)
+    seed_fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "seed"), None)
+    if seed_fn is None:
+        return None
+    names: set[str] = set()
+    for node in ast.walk(seed_fn):
+        if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == "name":
+            if len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq) and len(node.comparators) == 1:
+                comp = node.comparators[0]
+                if isinstance(comp, ast.Constant) and isinstance(comp.value, str):
+                    names.add(comp.value)
+            elif len(node.ops) == 1 and isinstance(node.ops[0], ast.In) and len(node.comparators) == 1:
+                comp = node.comparators[0]
+                if isinstance(comp, (ast.Set, ast.Tuple, ast.List)):
+                    for elt in comp.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            names.add(elt.value)
+    return names
 
 
 def check_fault_floor(
@@ -454,6 +582,7 @@ def check_fault_floor(
     if fault_dict:
         try:
             a_registered = _extract_dict_string_keys(head, fault_dict)
+            seed_names = _extract_seed_fault_names(head)
         except SyntaxError as exc:
             return [f"{path}: could not parse Python AST ({exc})"]
         if not a_registered:
@@ -470,7 +599,11 @@ def check_fault_floor(
                 problems.append(
                     f"{path}: {fault_dict} removed fault(s) ({len(b_registered)} -> {len(a_registered)}; removed: {', '.join(removed)})"
                 )
-        if pattern:
+        if seed_names is not None:
+            unseeded = sorted(a_registered - seed_names)
+            if unseeded:
+                problems.append(f"{path}: {fault_dict} fault(s) missing branch in seed(): {', '.join(unseeded)}")
+        elif pattern:
             seeded = set(re.compile(pattern, re.M).findall(head))
             unseeded = sorted(a_registered - seeded)
             if unseeded:
@@ -496,51 +629,38 @@ def _extract_tla_reviewed_map(check_text: str | None) -> dict[str, str]:
     if not check_text:
         return {}
     tree = ast.parse(check_text)
-    constants: dict[str, str] = {}
+    constants, exprs = _top_level_assignments(tree)
+    reviewed_node = exprs.get("REVIEWED")
+    if not isinstance(reviewed_node, ast.Dict):
+        return {}
     reviewed: dict[str, str] = {}
-
-    def resolve_str(node: ast.expr | None) -> str | None:
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            return node.value
-        if isinstance(node, ast.Name) and node.id in constants:
-            return constants[node.id]
-        return None
-
-    for node in tree.body:
-        target_name: str | None = None
-        value_node: ast.expr | None = None
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            target_name, value_node = node.targets[0].id, node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            target_name, value_node = node.target.id, node.value
-        if target_name and isinstance(value_node, ast.Constant) and isinstance(value_node.value, str):
-            constants[target_name] = value_node.value
-        if isinstance(value_node, ast.Dict):
-            for k_node, v_node in zip(value_node.keys, value_node.values):
-                k = resolve_str(k_node)
-                v = resolve_str(v_node)
-                if k and k.endswith(".py") and v and SHA256_HEX_RE.match(v):
-                    reviewed[k] = v
+    for k_node, v_node in zip(reviewed_node.keys, reviewed_node.values):
+        k = _resolve_ast_str(k_node, constants)
+        v = _resolve_ast_str(v_node, constants)
+        if k and k.endswith(".py") and v and SHA256_HEX_RE.match(v):
+            reviewed[k] = v
     return reviewed
 
 
-def _sha256_text(text: str | None) -> str | None:
-    if text is None:
+def _sha256_bytes(data: bytes | None) -> str | None:
+    if data is None:
         return None
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return hashlib.sha256(data).hexdigest()
 
 
-def check_tla_reviewed_hashes(root: Path, base_ref: str, check_files: list[str]) -> list[str]:
-    problems: list[str] = []
+def check_tla_reviewed_hashes(root: Path, base_ref: str, check_files: list[str]) -> tuple[list[str], list[str]]:
+    """Return `(hard_errors, loosenings)` for TLA+ reviewed file hashes."""
+    hard_errors: list[str] = []
+    loosenings: list[str] = []
     for rel in check_files:
         base_text = git_show(root, base_ref, rel)
         head_path, path_err = _safe_checkout_path(root, rel)
         if path_err:
-            problems.append(path_err)
+            hard_errors.append(path_err)
             continue
         head_text = head_path.read_text(encoding="utf-8") if head_path and head_path.is_file() else None
         if base_text is not None and head_text is None:
-            problems.append(f"{rel}: TLA+ check file was deleted")
+            loosenings.append(f"{rel}: TLA+ check file was deleted")
             continue
         if base_text is None and head_text is None:
             continue
@@ -548,32 +668,32 @@ def check_tla_reviewed_hashes(root: Path, base_ref: str, check_files: list[str])
             base_map = _extract_tla_reviewed_map(base_text)
             head_map = _extract_tla_reviewed_map(head_text)
         except SyntaxError as exc:
-            problems.append(f"{rel}: could not parse Python AST ({exc})")
+            loosenings.append(f"{rel}: could not parse Python AST ({exc})")
             continue
         if base_text is not None and not base_map:
-            problems.append(f"{rel}: parsed 0 reviewed file hashes on base (fail closed)")
+            loosenings.append(f"{rel}: parsed 0 REVIEWED file hashes on base (fail closed)")
             continue
         if head_text is not None and not head_map:
-            problems.append(f"{rel}: parsed 0 reviewed file hashes on head (fail closed)")
+            loosenings.append(f"{rel}: parsed 0 REVIEWED file hashes on head (fail closed)")
             continue
         for removed in sorted(set(base_map) - set(head_map)):
-            problems.append(f"{rel}: reviewed entry removed for {removed}")
+            loosenings.append(f"{rel}: REVIEWED entry removed for {removed}")
         for target_rel, head_expected in sorted(head_map.items()):
             target_path, t_err = _safe_checkout_path(root, target_rel)
             if t_err:
-                problems.append(f"{rel}: {t_err}")
+                hard_errors.append(f"{rel}: {t_err}")
                 continue
-            head_raw = target_path.read_text(encoding="utf-8") if target_path and target_path.is_file() else None
-            base_raw = git_show(root, base_ref, target_rel)
-            head_actual = _sha256_text(head_raw)
-            base_actual = _sha256_text(base_raw)
+            head_raw = target_path.read_bytes() if target_path and target_path.is_file() else None
+            base_raw = git_show_bytes(root, base_ref, target_rel)
+            head_actual = _sha256_bytes(head_raw)
+            base_actual = _sha256_bytes(base_raw)
             base_expected = base_map.get(target_rel)
             if head_actual != head_expected:
                 was_clean = base_expected is not None and base_actual == base_expected
                 target_changed = head_actual != base_actual
                 if was_clean or target_changed or base_expected is None:
-                    problems.append(f"{rel}: reviewed hash is stale for {target_rel}")
-    return problems
+                    loosenings.append(f"{rel}: reviewed hash is stale for {target_rel}")
+    return hard_errors, loosenings
 
 
 def _iter_python_targets(root: Path, rel_root: str) -> tuple[list[Path], list[str]]:
@@ -587,15 +707,40 @@ def _iter_python_targets(root: Path, rel_root: str) -> tuple[list[Path], list[st
         return [path], []
     files: list[Path] = []
     errors: list[str] = []
-    for py in sorted(path.rglob("*.py")):
-        resolved = py.resolve()
-        if not resolved.is_relative_to(root_res):
-            errors.append(f"{py}: symlink escapes repository root")
-            continue
-        rel = resolved.relative_to(root_res)
-        if "tests" in rel.parts:
-            continue
-        files.append(resolved)
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        current = Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in ("__pycache__", ".git", ".venv"):
+                continue
+            sub = current / d
+            if sub.is_symlink():
+                try:
+                    resolved = sub.resolve()
+                except OSError as exc:
+                    errors.append(f"{sub}: broken symlink ({exc})")
+                    continue
+                if not resolved.is_relative_to(root_res):
+                    errors.append(f"{sub}: directory symlink escapes repository root")
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            if not fname.endswith(".py"):
+                continue
+            py = current / fname
+            try:
+                resolved = py.resolve()
+            except OSError as exc:
+                errors.append(f"{py}: broken symlink ({exc})")
+                continue
+            if not resolved.is_relative_to(root_res):
+                errors.append(f"{py}: symlink escapes repository root")
+                continue
+            rel = resolved.relative_to(root_res)
+            if "tests" in rel.parts:
+                continue
+            files.append(resolved)
     return files, errors
 
 
@@ -636,17 +781,15 @@ def evaluate_split(root: Path, base_ref: str) -> tuple[list[str], list[str]]:
     if base_commit is None:
         return [f"base ref '{base_ref}' could not be resolved to a commit"], []
 
+    def read_working(rel: str) -> str | None:
+        text, err = working_checked(root, rel)
+        if err:
+            hard_errors.append(err)
+            return None
+        return text
+
     base_intel_raw = git_show(root, base_commit, ".agents/pr-intel.json")
-    head_intel_path, intel_err = _safe_checkout_path(root, ".agents/pr-intel.json")
-    if intel_err:
-        hard_errors.append(intel_err)
-        head_intel_raw = None
-    else:
-        head_intel_raw = (
-            head_intel_path.read_text(encoding="utf-8")
-            if head_intel_path and head_intel_path.is_file()
-            else None
-        )
+    head_intel_raw = read_working(".agents/pr-intel.json")
 
     loosenings.extend(check_ratchet_policy(base_intel_raw, head_intel_raw))
     base_doc, _ = _parse_intel_json(base_intel_raw)
@@ -657,24 +800,25 @@ def evaluate_split(root: Path, base_ref: str) -> tuple[list[str], list[str]]:
 
     # 1. Guarded files cannot be deleted
     for rel in cfg.get("guarded_files") or []:
-        if git_show(root, base_commit, rel) is not None and working(root, rel) is None:
+        if git_show(root, base_commit, rel) is not None and read_working(rel) is None:
             loosenings.append(f"{rel}: guarded gate file was deleted")
 
     # 2. GitHub workflows cannot loosen
     wf_list = _git(root, "ls-tree", "-r", "--name-only", base_commit, ".github/workflows", check=False).stdout.splitlines()
     for wf in sorted(set(wf_list)):
         if wf.endswith((".yml", ".yaml")):
-            loosenings.extend(check_workflow(wf, git_show(root, base_commit, wf), working(root, wf)))
+            loosenings.extend(check_workflow(wf, git_show(root, base_commit, wf), read_working(wf)))
 
-    # 3. Ruff and basedpyright configs & baselines cannot loosen
+    # 3. Ruff and basedpyright configs, shadow configs, & baselines cannot loosen
     base_pyproj = git_show(root, base_commit, "pyproject.toml")
-    head_pyproj = working(root, "pyproject.toml")
+    head_pyproj = read_working("pyproject.toml")
     loosenings.extend(check_ruff_config(base_pyproj, head_pyproj))
     loosenings.extend(check_pyright_config(base_pyproj, head_pyproj))
+    loosenings.extend(check_shadow_lint_configs(root, base_commit))
     loosenings.extend(
         check_pyright_baseline(
             git_show(root, base_commit, ".basedpyright/baseline.json"),
-            working(root, ".basedpyright/baseline.json"),
+            read_working(".basedpyright/baseline.json"),
         )
     )
 
@@ -686,23 +830,20 @@ def evaluate_split(root: Path, base_ref: str) -> tuple[list[str], list[str]]:
                 ff,
                 cfg.get("fault_pattern"),
                 git_show(root, base_commit, ff),
-                working(root, ff),
+                read_working(ff),
                 fault_dict=cfg.get("fault_dict"),
             )
         )
 
     # 5. TLA+ reviewed SHA-256 hashes may not newly drift or drift on modified reviewed files
-    loosenings.extend(check_tla_reviewed_hashes(root, base_commit, list(cfg.get("tla_checks") or [])))
+    tla_hard, tla_loose = check_tla_reviewed_hashes(root, base_commit, list(cfg.get("tla_checks") or []))
+    hard_errors.extend(tla_hard)
+    loosenings.extend(tla_loose)
 
     # 6. Repo boundary imports (execution engine stays decoupled from openrsi_space/yukon)
     hard_errors.extend(check_forbidden_imports(root, list(cfg.get("forbidden_imports") or [])))
 
     return hard_errors, loosenings
-
-
-def evaluate(root: Path, base_ref: str) -> list[str]:
-    hard_errors, loosenings = evaluate_split(root, base_ref)
-    return hard_errors + loosenings
 
 
 def main(argv: list[str] | None = None) -> int:

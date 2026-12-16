@@ -1378,7 +1378,7 @@ def diff_architecture(
         env_required_added |= (h_arch["env_required"] - b_arch["env_required"])
         flagged_env_added |= (h_arch["flagged_env_refs"] - b_arch["flagged_env_refs"])
         for ek, (ev, eline) in sorted(h_arch["env_configs"].items()):
-            is_dotenv = ek.split(":", 1)[0].rsplit("/", 1)[-1].startswith(".env")
+            is_dotenv = ek.rsplit(":", 1)[0].rsplit("/", 1)[-1].startswith(".env")
             if ek not in b_arch["env_configs"]:
                 env_config_changes.append({
                     "key": ek,
@@ -1858,7 +1858,7 @@ def classify_magnitude_and_tier(
     high_reasons: list[str] = []
     medium_reasons: list[str] = []
 
-    changed_paths = [f.path for f in files]
+    changed_paths = list(dict.fromkeys(p for f in files for p in (f.path, f.old_path) if p))
 
     # Critical checks
     sql_migration_files = [p for p in changed_paths if (p.startswith(("drizzle/", "migrations/", "alembic/")) and p.endswith(".sql"))]
@@ -2332,6 +2332,7 @@ def build_blast_radius_markdown(
     obs: dict[str, Any],
     head_commit: str,
     base_ref: str,
+    base_commit: str = "",
 ) -> str:
     c = tier_info["counts"]
     gen_str = (
@@ -2361,6 +2362,7 @@ def build_blast_radius_markdown(
     meta_payload = {
         "schema": SCHEMA_VERSION,
         "base": base_ref,
+        "base_commit": base_commit[:12],
         "head": head_commit[:12],
         "magnitude": tier_info["magnitude"],
         "hand_churn": c["hand_added"] + c["hand_deleted"],
@@ -2502,14 +2504,25 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
 
     # 1. Required structural headers & visible scope table directly inside `## TL;DR`
     tldr_sec = extract_markdown_section(body, "TL;DR")
+    tldr_visible = ""
     if not tldr_sec:
         errors.append("Missing `## TL;DR` section.")
     else:
-        tldr_visible = re.sub(r"<details\b[^>]*>.*?</details>", "", tldr_sec, flags=re.I | re.S)
-        if "| Area | Changed? |" not in tldr_sec:
-            errors.append("Missing generated `| Area | Changed? |` scope table inside `## TL;DR`.")
+        tldr_visible = re.sub(r"<!--.*?-->", "", tldr_sec, flags=re.S)
+        tldr_visible = re.sub(r"<details\b[^>]*>.*?</details>", "", tldr_visible, flags=re.I | re.S)
+        expected_table = (report.get("markdown") or {}).get("area_table") or ""
+        if expected_table:
+            norm_visible = "\n".join(line.strip() for line in tldr_visible.splitlines())
+            norm_expected = "\n".join(line.strip() for line in expected_table.strip().splitlines())
+            if norm_expected not in norm_visible:
+                if "| Area | Changed? |" not in tldr_sec:
+                    errors.append("Missing generated `| Area | Changed? |` scope table inside `## TL;DR`.")
+                elif "| Area | Changed? |" not in tldr_visible:
+                    errors.append("Generated `| Area | Changed? |` scope table must be visible directly under `## TL;DR`, not hidden inside `<details>` or HTML comments.")
+                else:
+                    errors.append("Scope table under `## TL;DR` does not match the full generated `pr_intel.py` area table.")
         elif "| Area | Changed? |" not in tldr_visible:
-            errors.append("Generated `| Area | Changed? |` scope table must be visible directly under `## TL;DR`, not hidden inside `<details>`.")
+            errors.append("Generated `| Area | Changed? |` scope table must be visible directly under `## TL;DR`, not hidden inside `<details>` or HTML comments.")
     if "## Blast radius & review tier" not in body:
         errors.append("Missing `## Blast radius & review tier` section.")
 
@@ -2584,6 +2597,16 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
                 errors.append(
                     f"`pr-review-meta` `base` ({claimed_base or 'missing'}) does not match current base ({actual_base}); re-run `pr_intel.py`."
                 )
+            actual_base_commit = str(report.get("base_commit") or "")
+            claimed_base_commit = str(meta.get("base_commit") or "")
+            if actual_base_commit and (
+                not claimed_base_commit
+                or len(claimed_base_commit) < 7
+                or not actual_base_commit.startswith(claimed_base_commit)
+            ):
+                errors.append(
+                    f"`pr-review-meta` `base_commit` ({claimed_base_commit or 'missing'}) does not match resolved base ({actual_base_commit[:12]}); re-run `pr_intel.py`."
+                )
             if meta.get("magnitude") != report["tier"]["magnitude"]:
                 errors.append(
                     f"`pr-review-meta` `magnitude` ({meta.get('magnitude')}) does not match current diff ({report['tier']['magnitude']}); re-run `pr_intel.py`."
@@ -2592,9 +2615,11 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
                 errors.append(
                     f"`pr-review-meta` `importance` ({meta.get('importance')}) does not match current diff ({report['tier']['importance']}); re-run `pr_intel.py`."
                 )
-            if int(meta.get("hand_churn", -1)) != int(report["churn"]["hand_total"]):
+            counts = report["tier"]["counts"]
+            actual_hand_churn = int(counts["hand_added"]) + int(counts["hand_deleted"])
+            if int(meta.get("hand_churn", -1)) != actual_hand_churn:
                 errors.append(
-                    f"`pr-review-meta` `hand_churn` ({meta.get('hand_churn')}) does not match current diff ({report['churn']['hand_total']}); re-run `pr_intel.py`."
+                    f"`pr-review-meta` `hand_churn` ({meta.get('hand_churn')}) does not match current diff ({actual_hand_churn}); re-run `pr_intel.py`."
                 )
             if claimed_floor != floor_tier:
                 errors.append(
@@ -2608,10 +2633,20 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
                 errors.append(
                     f"Body escalates Tier {floor_tier} -> Tier {claimed_final} without setting `escalation_reason` in `pr-review-meta`."
                 )
-            if tldr_sec and not re.search(rf"\*\*Review tier:\*\*[^\n]*\bTier\s+{claimed_final}\b", tldr_sec, re.I):
-                errors.append(
-                    f"Visible `**Review tier:**` line in `## TL;DR` must state `Tier {claimed_final}` to match `pr-review-meta`."
-                )
+            if tldr_sec:
+                tier_lines = [
+                    line for line in tldr_visible.splitlines() if re.search(r"\*\*Review tier:\*\*", line, re.I)
+                ]
+                if len(tier_lines) != 1:
+                    errors.append(
+                        f"Visible `## TL;DR` must contain exactly one `**Review tier:**` line (found {len(tier_lines)})."
+                    )
+                else:
+                    found_tiers = set(re.findall(r"\bTier\s+([123])\b", tier_lines[0], re.I))
+                    if found_tiers != {str(claimed_final)}:
+                        errors.append(
+                            f"Visible `**Review tier:**` line in `## TL;DR` must state only `Tier {claimed_final}` to match `pr-review-meta`."
+                        )
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             errors.append(f"Invalid `pr-review-meta` JSON comment: {exc}")
 
@@ -2723,7 +2758,7 @@ def analyze_pr(
             "area_table": build_area_table_markdown(files, arch),
             "tldr_tier": build_tldr_tier_markdown(tier_info),
             "arch_delta": build_arch_delta_markdown(arch, obs),
-            "blast_radius": build_blast_radius_markdown(tier_info, obs, head_commit, resolved_base_label),
+            "blast_radius": build_blast_radius_markdown(tier_info, obs, head_commit, resolved_base_label, base_commit),
             "tests": build_tests_markdown(tests_inv),
         },
     }

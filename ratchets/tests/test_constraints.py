@@ -51,7 +51,6 @@ jobs:
       - run: make verify PROVE=1
 """
         self.assertEqual(constraints.check_workflow(".github/workflows/check.yml", base, base), [])
-        # Widening pull_request types (keeping default triggers + adding labeled/unlabeled) is allowed.
         widened_types = base.replace(
             "  pull_request:\n",
             "  pull_request:\n    types: [opened, synchronize, reopened, labeled, unlabeled]\n",
@@ -60,6 +59,7 @@ jobs:
 
         for mutated, expected in [
             (base.replace("make check-core", "make check-core || true"), "lost or altered gate step"),
+            (base.replace("make check-core", "echo make check-core"), "lost or altered gate step"),
             (base.replace("      - name: Harbor\n        if: matrix.python == '3.12'\n        run: make check-harbor\n", ""), "make check-harbor"),
             (base.replace("if: matrix.python == '3.12'", "if: false"), "make check-harbor"),
             (base.replace("if: vars.RUNTIME_VERIFY_CACHE_KEY != ''", "if: false"), "condition changed"),
@@ -68,21 +68,37 @@ jobs:
             (base.replace("pull_request:\n", "pull_request:\n    branches: [main]\n"), "branches filter"),
             (base.replace("pull_request:\n", "pull_request:\n    types: [labeled]\n"), "dropped types"),
             (base.replace('python: ["3.11", "3.12"]', 'python: ["3.12"]'), "shrank matrix.python"),
+            (base.replace('python: ["3.11", "3.12"]', 'python: ["3.11", "3.12"]\n        exclude:\n          - python: "3.12"'), "matrix.exclude"),
             (base.replace("offline:\n", "renamed:\n"), "was removed"),
         ]:
             with self.subTest(expected=expected):
                 problems = constraints.check_workflow(".github/workflows/check.yml", base, mutated)
                 self.assertTrue(any(expected in p for p in problems), problems)
 
-    def test_real_check_workflow_protects_conditional_steps(self):
-        real_wf = (ROOT / ".github" / "workflows" / "check.yml").read_text(encoding="utf-8")
-        self.assertEqual(constraints.check_workflow(".github/workflows/check.yml", real_wf, real_wf), [])
-        no_harbor = real_wf.replace("run: make check-harbor", "run: echo skipped")
-        self.assertTrue(constraints.check_workflow(".github/workflows/check.yml", real_wf, no_harbor))
-        disabled_rt = real_wf.replace("if: vars.RUNTIME_VERIFY_CACHE_KEY != ''", "if: false")
-        self.assertTrue(constraints.check_workflow(".github/workflows/check.yml", real_wf, disabled_rt))
+    def test_real_workflows_protect_conditional_and_ratchet_steps(self):
+        real_check = (ROOT / ".github" / "workflows" / "check.yml").read_text(encoding="utf-8")
+        self.assertEqual(constraints.check_workflow(".github/workflows/check.yml", real_check, real_check), [])
+        self.assertTrue(
+            constraints.check_workflow(".github/workflows/check.yml", real_check, real_check.replace("run: make check-harbor", "run: echo skipped"))
+        )
+        self.assertTrue(
+            constraints.check_workflow(".github/workflows/check.yml", real_check, real_check.replace("if: vars.RUNTIME_VERIFY_CACHE_KEY != ''", "if: false"))
+        )
+        # Real ratchet.yml main constraints step must itself be protected (not treated as neutralized).
+        real_ratchet = (ROOT / ".github" / "workflows" / "ratchet.yml").read_text(encoding="utf-8")
+        self.assertEqual(constraints.check_workflow(".github/workflows/ratchet.yml", real_ratchet, real_ratchet), [])
+        neutralised = real_ratchet.replace(
+            'uv run --locked --group gateway python ratchets/constraints.py "$BASE" "${FLAGS[@]}"',
+            'uv run --locked --group gateway python ratchets/constraints.py "$BASE" "${FLAGS[@]}" || true',
+        )
+        self.assertTrue(constraints.check_workflow(".github/workflows/ratchet.yml", real_ratchet, neutralised))
+        removed_step = real_ratchet.replace(
+            'uv run --locked --group gateway python ratchets/constraints.py "$BASE" "${FLAGS[@]}"',
+            'true',
+        )
+        self.assertTrue(constraints.check_workflow(".github/workflows/ratchet.yml", real_ratchet, removed_step))
 
-    def test_ruff_and_pyright_config_ratchets(self):
+    def test_ruff_and_pyright_config_ratchets_and_shadow_configs(self):
         base = (
             '[tool.ruff]\nexclude = []\n'
             '[tool.ruff.lint]\nselect = ["E9", "F82"]\nignore = []\n'
@@ -92,12 +108,40 @@ jobs:
         )
         self.assertEqual(constraints.check_ruff_config(base, base), [])
         self.assertEqual(constraints.check_pyright_config(base, base), [])
-        self.assertTrue(constraints.check_ruff_config(base, base.replace('["E9", "F82"]', '["E9"]')))
-        self.assertTrue(constraints.check_ruff_config(base, base.replace("ignore = []", 'ignore = ["F821"]')))
-        self.assertTrue(constraints.check_ruff_config(base, base.replace("exclude = []", 'exclude = ["src"]')))
-        self.assertTrue(constraints.check_pyright_config(base, base.replace('"standard"', '"off"')))
-        self.assertTrue(constraints.check_pyright_config(base, base.replace('["src", "services/gateway"]', '["src"]')))
-        self.assertTrue(constraints.check_pyright_config(base, base + 'reportArgumentType = "none"\n'))
+        # Tightening by adding a new warning/error rule is allowed.
+        self.assertEqual(constraints.check_pyright_config(base, base + 'reportUnusedImport = "warning"\n'), [])
+        # Ruff loosenings must fail.
+        for mutated in (
+            base.replace('["E9", "F82"]', '["E9"]'),
+            base.replace("ignore = []", 'ignore = ["F821"]'),
+            base.replace("ignore = []", 'ignore = []\nextend-ignore = ["F821"]'),
+            base.replace("exclude = []", 'exclude = ["src"]'),
+            base.replace("ignore = []", 'ignore = []\nexclude = ["src"]'),
+            base.replace("exclude = []", 'exclude = []\ninclude = ["nothing/**"]'),
+        ):
+            self.assertTrue(constraints.check_ruff_config(base, mutated), mutated)
+        # Basedpyright loosenings must fail.
+        for mutated in (
+            base.replace('"standard"', '"off"'),
+            base.replace('["src", "services/gateway"]', '["src"]'),
+            base + 'ignore = ["src/**"]\n',
+            base + 'reportArgumentType = "none"\n',
+            base + 'executionEnvironments = [{ root = "src", reportArgumentType = "none" }]\n',
+        ):
+            self.assertTrue(constraints.check_pyright_config(base, mutated), mutated)
+
+        # Shadow config files must fail.
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_git_repo(repo)
+            (repo / "src").mkdir()
+            (repo / "src" / "a.py").write_text("x = 1\n")
+            _git_commit_all(repo, "base")
+            self.assertEqual(constraints.check_shadow_lint_configs(repo, "HEAD"), [])
+            (repo / "src" / "ruff.toml").write_text('include = []\n')
+            (repo / "pyrightconfig.json").write_text('{"ignore": ["**"]}\n')
+            shadow = constraints.check_shadow_lint_configs(repo, "HEAD")
+            self.assertEqual(len(shadow), 2, shadow)
 
     def test_pyright_baseline_ratchet_per_file_and_code(self):
         base = json.dumps({"files": {"a.py": [{"code": "e1"}, {"code": "e2"}]}})
@@ -109,7 +153,7 @@ jobs:
         self.assertTrue(constraints.check_pyright_baseline(base, swapped))
         self.assertTrue(constraints.check_pyright_baseline(base, None))
 
-    def test_fault_floor_ratchet_checks_real_faults_registry(self):
+    def test_fault_floor_ratchet_checks_real_faults_registry_and_seed_ast(self):
         cfg = constraints.load_ratchet_config(ROOT)
         fault_file = cfg["fault_file"]
         fault_dict = cfg["fault_dict"]
@@ -119,7 +163,6 @@ jobs:
             constraints.check_fault_floor(fault_file, pattern, real_src, real_src, fault_dict=fault_dict),
             [],
         )
-        # Removing from FAULTS dict while leaving seed() intact must fail.
         removed_from_dict = real_src.replace(
             '    "unguarded-finalization": "AssertionError: VERIFY: interrupted finalization left the run without a terminal status",\n',
             "",
@@ -127,17 +170,18 @@ jobs:
         self.assertTrue(
             constraints.check_fault_floor(fault_file, pattern, real_src, removed_from_dict, fault_dict=fault_dict)
         )
-        # Swapping a fault name in FAULTS (same count) must fail.
         swapped_in_dict = real_src.replace('"unguarded-finalization":', '"noop-fault":')
         self.assertTrue(
             constraints.check_fault_floor(fault_file, pattern, real_src, swapped_in_dict, fault_dict=fault_dict)
         )
-        # Disabling seed() branch while leaving FAULTS intact must fail.
-        missing_seed = real_src.replace('elif name == "unguarded-finalization":', 'elif name_disabled == "unguarded-finalization":')
+        # Moving the branch into an unrelated function must still fail (seed() AST check).
+        moved_branch = real_src.replace(
+            'elif name == "unguarded-finalization":',
+            'elif name_disabled == "unguarded-finalization":',
+        ) + '\ndef decoy(name):\n    if name == "unguarded-finalization":\n        pass\n'
         self.assertTrue(
-            constraints.check_fault_floor(fault_file, pattern, real_src, missing_seed, fault_dict=fault_dict)
+            constraints.check_fault_floor(fault_file, pattern, real_src, moved_branch, fault_dict=fault_dict)
         )
-        # Missing dict fails closed.
         self.assertTrue(
             constraints.check_fault_floor(fault_file, pattern, real_src, real_src, fault_dict="NO_SUCH_DICT")
         )
@@ -147,7 +191,9 @@ jobs:
         self.assertEqual(constraints.check_forbidden_imports(ROOT, cfg["forbidden_imports"]), [])
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
-            outside = Path(td) / "outside.py"
+            outside_dir = Path(td) / "outside_dir"
+            outside_dir.mkdir()
+            outside = outside_dir / "outside.py"
             outside.write_text("x = 1\n")
             (repo / "src" / "tests").mkdir(parents=True)
             (repo / "adapters" / "harbor").mkdir(parents=True)
@@ -156,24 +202,34 @@ jobs:
             (repo / "adapters" / "harbor" / "agent.py").write_text("import openrsi_space\n")
             (repo / "src" / "tests" / "test_ok.py").write_text("import yukon\n")
             (repo / "src" / "escape.py").symlink_to(outside)
+            (repo / "src" / "linked_dir").symlink_to(outside_dir, target_is_directory=True)
             problems = constraints.check_forbidden_imports(
                 repo,
                 [{"roots": ["dungeness", "src", "adapters"], "modules": ["openrsi_space", "yukon"]}],
             )
-            self.assertEqual(len(problems), 5, problems)
+            self.assertEqual(len(problems), 6, problems)
             self.assertTrue(any("dungeness:" in p for p in problems), problems)
             self.assertTrue(any("adapters/harbor/agent.py:" in p for p in problems), problems)
-            self.assertTrue(any("escapes repository root" in p for p in problems), problems)
+            self.assertTrue(any("directory symlink escapes" in p for p in problems), problems)
 
-    def test_tla_hash_real_check_py_and_modified_stale_file(self):
+    def test_tla_hash_real_check_py_and_named_reviewed_only(self):
         real_check_rel = ".agents/skills/gateway-restarts-keep-spend-ledger/check.py"
         parsed = constraints._extract_tla_reviewed_map((ROOT / real_check_rel).read_text(encoding="utf-8"))
         self.assertEqual(
             set(parsed.keys()),
             {"services/gateway/gateway_usage.py", "services/gateway/gateway_runtime.py"},
         )
+        # An empty REVIEWED map must NOT pick up unrelated dicts.
+        decoy_sha = "a" * 64
+        self.assertEqual(
+            constraints._extract_tla_reviewed_map(f'OTHER = {{"src.py": "{decoy_sha}"}}\nREVIEWED = {{}}\n'),
+            {},
+        )
         with tempfile.TemporaryDirectory() as td:
-            repo = Path(td)
+            repo = Path(td) / "repo"
+            outside = Path(td) / "outside.py"
+            outside.write_text("x = 1\n")
+            repo.mkdir()
             _init_git_repo(repo)
             for rel in (
                 real_check_rel,
@@ -184,13 +240,17 @@ jobs:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / rel, dst)
             _git_commit_all(repo, "base")
-            # Unmodified checkout passes even if base has pre-existing drift.
-            self.assertEqual(constraints.check_tla_reviewed_hashes(repo, "HEAD", [real_check_rel]), [])
-            # Touching a reviewed file without updating REVIEWED must fail.
+            hard, loose = constraints.check_tla_reviewed_hashes(repo, "HEAD", [real_check_rel])
+            self.assertEqual((hard, loose), ([], []))
             usage_path = repo / "services/gateway/gateway_usage.py"
             usage_path.write_text(usage_path.read_text(encoding="utf-8") + "\n# touch\n", encoding="utf-8")
-            problems = constraints.check_tla_reviewed_hashes(repo, "HEAD", [real_check_rel])
-            self.assertTrue(any("gateway_usage.py" in p for p in problems), problems)
+            hard, loose = constraints.check_tla_reviewed_hashes(repo, "HEAD", [real_check_rel])
+            self.assertEqual(hard, [])
+            self.assertTrue(any("gateway_usage.py" in p for p in loose), loose)
+            # Escaping symlink for TLA check file must route to hard_errors.
+            (repo / "escape_check.py").symlink_to(outside)
+            hard, _ = constraints.check_tla_reviewed_hashes(repo, "HEAD", ["escape_check.py"])
+            self.assertTrue(any("escapes repository root" in p for p in hard), hard)
 
     def test_tla_hash_clean_base_becomes_stale(self):
         with tempfile.TemporaryDirectory() as td:
@@ -200,41 +260,46 @@ jobs:
             sha = hashlib.sha256(b"v = 1\n").hexdigest()
             (repo / "check.py").write_text(f'TARGET = "src.py"\nREVIEWED = {{TARGET: "{sha}"}}\n')
             _git_commit_all(repo, "base")
-            self.assertEqual(constraints.check_tla_reviewed_hashes(repo, "HEAD", ["check.py"]), [])
+            self.assertEqual(constraints.check_tla_reviewed_hashes(repo, "HEAD", ["check.py"]), ([], []))
             (repo / "src.py").write_text("v = 2\n")
-            problems = constraints.check_tla_reviewed_hashes(repo, "HEAD", ["check.py"])
-            self.assertTrue(any("src.py" in p for p in problems), problems)
+            hard, loose = constraints.check_tla_reviewed_hashes(repo, "HEAD", ["check.py"])
+            self.assertEqual(hard, [])
+            self.assertTrue(any("src.py" in p for p in loose), loose)
 
-    def test_policy_tampering_and_unresolvable_base_ref(self):
+    def test_policy_tampering_test_paths_and_unresolvable_base_ref(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             _init_git_repo(repo)
             (repo / ".agents").mkdir()
             (repo / "src").mkdir()
             (repo / "src" / "app.py").write_text("x = 1\n")
-            (repo / ".agents" / "pr-intel.json").write_text(
-                json.dumps(
-                    {
-                        "importance": {"critical": [{"label": "gw", "patterns": ["services/gateway/**"]}]},
-                        "ratchets": {
-                            "guarded_files": [".agents/pr-intel.json"],
-                            "forbidden_imports": [{"roots": ["src"], "modules": ["openrsi_space"]}],
-                        },
-                    }
-                )
-            )
+            base_cfg = {
+                "test_paths": ["tests/**"],
+                "generated_globs": [],
+                "generated_basenames": ["uv.lock"],
+                "importance": {"critical": [{"label": "gw", "patterns": ["services/gateway/**"]}]},
+                "ratchets": {
+                    "guarded_files": [".agents/pr-intel.json"],
+                    "forbidden_imports": [{"roots": ["src"], "modules": ["openrsi_space"]}],
+                },
+            }
+            (repo / ".agents" / "pr-intel.json").write_text(json.dumps(base_cfg))
             _git_commit_all(repo, "base")
-            # Unresolvable ref exits 2 even with --allow-loosening.
             self.assertEqual(constraints.main(["--repo", str(repo), "--allow-loosening", "no-such-ref"]), 2)
             self.assertEqual(constraints.main(["--repo", str(repo), ""]), 2)
-            # Emptying .agents/pr-intel.json AND adding a forbidden import fails both policy and hard import wall.
+            # Growing test_paths to exempt gateway must fail policy check.
+            tampered = json.loads(json.dumps(base_cfg))
+            tampered["test_paths"].append("services/gateway/**")
+            self.assertTrue(
+                any("test_paths grew" in p for p in constraints.check_ratchet_policy(json.dumps(base_cfg), json.dumps(tampered)))
+            )
+            # Emptying .agents/pr-intel.json AND adding forbidden import fails both policy and hard import wall.
             (repo / ".agents" / "pr-intel.json").write_text("{}\n")
             (repo / "src" / "app.py").write_text("import openrsi_space\n")
             hard, loose = constraints.evaluate_split(repo, "HEAD")
             self.assertTrue(any("openrsi_space" in p for p in hard), hard)
             self.assertTrue(any("ratchets section was removed" in p for p in loose), loose)
             self.assertTrue(any("importance.critical removed" in p for p in loose), loose)
-            # Hard errors are not bypassed by --allow-loosening.
             self.assertEqual(constraints.main(["--repo", str(repo), "--allow-loosening", "HEAD"]), 1)
 
 

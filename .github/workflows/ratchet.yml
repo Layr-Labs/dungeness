@@ -2,6 +2,8 @@ name: Ratchets
 
 # Posture gates that may only tighten against the event base commit. A deliberate
 # loosening carries the `constraints-loosened` label on the pull request.
+# Intentionally uses read-only `pull_request` (never `pull_request_target`);
+# workflow edits themselves require Tier 3 CODEOWNERS / branch-protection review.
 
 on:
   pull_request:
@@ -36,26 +38,30 @@ jobs:
           LOOSENED: ${{ contains(github.event.pull_request.labels.*.name, 'constraints-loosened') && '--allow-loosening' || '' }}
         run: |
           set -euo pipefail
+          FLAGS=()
           if [ "$EVENT_NAME" = "pull_request" ]; then
             BASE="$PR_BASE_SHA"
-          elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
-            BASE="$PUSH_BEFORE_SHA"
+            if [ -n "$LOOSENED" ]; then
+              FLAGS+=("$LOOSENED")
+            fi
           else
-            BASE="$(git rev-parse --verify HEAD~1)"
+            # Post-merge push on main has no PR labels; keep loosenings visible as warnings
+            # while non-overridable hard errors (boundary imports, escapes, bad base) still fail.
+            FLAGS+=("--allow-loosening")
+            if [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+              BASE="$PUSH_BEFORE_SHA"
+            else
+              BASE="$(git rev-parse --verify HEAD~1 2>/dev/null)" || { printf '%s\n' "FAIL: could not resolve HEAD~1" >&2; exit 2; }
+            fi
           fi
           if [ -z "$BASE" ]; then
-            echo "FAIL: could not determine base commit SHA" >&2
+            printf '%s\n' "FAIL: could not determine base commit SHA" >&2
             exit 2
           fi
           if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            git fetch -q origin "$BASE"
+            git fetch -q origin "$BASE" || { printf '%s\n' "FAIL: could not fetch base commit $BASE" >&2; exit 2; }
           fi
-          git rev-parse --verify --end-of-options "${BASE}^{commit}" >/dev/null
-
-          FLAGS=()
-          if [ -n "$LOOSENED" ]; then
-            FLAGS+=("$LOOSENED")
-          fi
+          git rev-parse --verify --end-of-options "${BASE}^{commit}" >/dev/null 2>&1 || { printf '%s\n' "FAIL: unresolvable base commit $BASE" >&2; exit 2; }
 
           if git cat-file -e "${BASE}:ratchets/constraints.py" 2>/dev/null; then
             BASE_CHECKER="$RUNNER_TEMP/base-constraints.py"
@@ -78,4 +84,4 @@ jobs:
           set -euo pipefail
           PYRIGHT_VER=$(python3 -c 'import json; print(json.load(open("ratchets/versions.json"))["basedpyright"])')
           GATEWAY_PY=$(uv run --locked --group gateway python -c 'import sys; print(sys.executable)')
-          uvx --from "basedpyright==$PYRIGHT_VER" basedpyright --pythonpath "$GATEWAY_PY" --level error
+          uvx --from "basedpyright==$PYRIGHT_VER" basedpyright --baselinemode lock --pythonpath "$GATEWAY_PY" --level error
