@@ -2499,6 +2499,8 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
         errors.append("Missing `## TL;DR` section.")
     if "| Area | Changed? |" not in body:
         errors.append("Missing generated `| Area | Changed? |` scope table in `## TL;DR`.")
+    elif re.search(r"<details>\s*<summary>\s*Scope\s*</summary>.*?\|\s*Area\s*\|\s*Changed\?\s*\|", body, re.I | re.S):
+        errors.append("Generated `| Area | Changed? |` scope table must be visible directly under `## TL;DR`, not hidden inside `<details>`.")
     if "## Blast radius & review tier" not in body:
         errors.append("Missing `## Blast radius & review tier` section.")
 

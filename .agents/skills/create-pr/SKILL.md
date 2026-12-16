@@ -21,7 +21,7 @@ Hard gates. If any box cannot be checked, STOP — fix the gap or get explicit u
 ## Hard rules
 
 - **Conventional title (`<= 70` chars):** `<type>(<scope>): <imperative summary>` (`feat`, `fix`, `refactor`, `docs`, `chore`, `test`, `ci`, `perf`, `build`), no `#123` number or commit hash.
-- **Slim top of PR:** Keep `## TL;DR` to 2–4 short sentences + **What to review first** (2–3 bullets) + 1-line **Review tier**, with the Scope table inside `<details><summary>Scope</summary>`.
+- **Slim top of PR:** Keep `## TL;DR` to 2–4 short sentences + **What to review first** (2–3 bullets) + 1-line **Review tier** + the generated Scope table directly visible under `## TL;DR` (never inside `<details>`).
 - **Single-pass `audit-pr`:** One compose -> one audit -> apply fixes -> verify. Never loop.
 - **Upward-only Review Tier:** Escalate only upward via `--escalate-to <2|3> --escalate-reason "..."`, never downward.
 

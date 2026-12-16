@@ -154,9 +154,21 @@
       "script/verify-runtime.py"
     ],
     "fault_file": "script/verify-runtime.py",
-    "fault_pattern": "^\\s*\"([a-z0-9-]+)\"\\s*:\\s*\\(",
+    "fault_pattern": "^\\s*(?:if|elif)\\s+name\\s*==\\s*[\"']([a-z0-9-]+)[\"']\\s*:",
     "tla_checks": [
       ".agents/skills/gateway-restarts-keep-spend-ledger/check.py"
+    ],
+    "forbidden_imports": [
+      {
+        "roots": [
+          "src",
+          "services/gateway"
+        ],
+        "modules": [
+          "openrsi_space",
+          "yukon"
+        ]
+      }
     ]
   }
 }

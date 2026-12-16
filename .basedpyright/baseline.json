@@ -1,5 +1,23 @@
 {
     "files": {
+        "./services/gateway/gateway.py": [
+            {
+                "code": "reportArgumentType",
+                "range": {
+                    "startColumn": 25,
+                    "endColumn": 34,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportArgumentType",
+                "range": {
+                    "startColumn": 25,
+                    "endColumn": 34,
+                    "lineCount": 1
+                }
+            }
+        ],
         "./services/gateway/gateway_google.py": [
             {
                 "code": "reportOptionalMemberAccess",

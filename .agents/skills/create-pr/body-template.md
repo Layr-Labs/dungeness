@@ -12,12 +12,7 @@ Keep every prose section short, plain, and non-repetitive. Keep all 8 level-2 he
 
 **Review tier:** {Paste exact 1-line Review tier callout from `pr_intel.py`.}
 
-<details>
-<summary>Scope</summary>
-
-{Paste exact `| Area | Changed? | Files | Hand +/- | Generated +/- |` table from `pr_intel.py`.}
-
-</details>
+{Paste exact `| Area | Changed? | Files | Hand +/- | Generated +/- |` table from `pr_intel.py` directly visible here.}
 
 ## Before and after
 

@@ -33,10 +33,10 @@ jobs:
         run: |
           BASE="origin/${{ github.event.pull_request.base.ref || github.ref_name }}"
           git fetch -q origin "${{ github.event.pull_request.base.ref || github.ref_name }}"
-          uv run --locked python ratchets/constraints.py "$BASE" $LOOSENED
+          uv run --locked --group gateway python ratchets/constraints.py "$BASE" $LOOSENED
 
       - name: Test ratchets and PR intelligence
-        run: uv run --locked python -m unittest discover -s ratchets/tests -v
+        run: uv run --locked --group gateway python -m unittest discover -s ratchets/tests -v
 
       - name: Ruff correctness lint
         run: |

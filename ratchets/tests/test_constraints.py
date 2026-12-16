@@ -56,12 +56,25 @@ jobs:
         self.assertTrue(constraints.check_pyright_baseline(base, None))
 
     def test_fault_floor_ratchet(self):
-        pattern = r'^\s*"([a-z0-9-]+)"\s*:\s*\('
-        base = 'FAULTS = {\n    "one": ("a",),\n    "two": ("b",),\n}\n'
-        fewer = 'FAULTS = {\n    "one": ("a",),\n}\n'
-        more = 'FAULTS = {\n    "one": ("a",),\n    "two": ("b",),\n    "three": ("c",),\n}\n'
-        self.assertEqual(constraints.check_fault_floor("script/verify-runtime.py", pattern, base, more), [])
-        self.assertTrue(constraints.check_fault_floor("script/verify-runtime.py", pattern, base, fewer))
+        cfg = constraints.load_ratchet_config(ROOT)
+        pattern = cfg["fault_pattern"]
+        real_src = (ROOT / cfg["fault_file"]).read_text(encoding="utf-8")
+        self.assertEqual(constraints.check_fault_floor(cfg["fault_file"], pattern, real_src, real_src), [])
+        fewer = real_src.replace('elif name == "unguarded-finalization":', 'elif name_disabled == "unguarded-finalization":')
+        self.assertTrue(constraints.check_fault_floor(cfg["fault_file"], pattern, real_src, fewer))
+        self.assertTrue(constraints.check_fault_floor(cfg["fault_file"], r"^NO_MATCH$", real_src, real_src))
+
+    def test_forbidden_imports_ratchet(self):
+        cfg = constraints.load_ratchet_config(ROOT)
+        self.assertEqual(constraints.check_forbidden_imports(ROOT, cfg["forbidden_imports"]), [])
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / "src" / "tests").mkdir()
+            (repo / "src" / "bad.py").write_text("import yukon\nfrom openrsi_space.contracts import x\n")
+            (repo / "src" / "tests" / "test_ok.py").write_text("import yukon\n")
+            problems = constraints.check_forbidden_imports(repo, [{"roots": ["src"], "modules": ["openrsi_space", "yukon"]}])
+            self.assertEqual(len(problems), 2, problems)
 
     def test_tla_hash_monotonic_detection(self):
         with tempfile.TemporaryDirectory() as td:

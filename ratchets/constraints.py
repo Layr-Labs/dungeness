@@ -9,6 +9,7 @@ Deliberate loosenings pass `--allow-loosening` (wired to the PR label
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 from pathlib import Path
@@ -180,6 +181,8 @@ def check_fault_floor(path: str, pattern: str, base: str | None, head: str | Non
         return [f"{path}: verification fault file was deleted"]
     rx = re.compile(pattern, re.M)
     b_faults = set(rx.findall(base))
+    if not b_faults:
+        return [f"{path}: fault_pattern matched 0 faults on base"]
     a_faults = set(rx.findall(head))
     if len(a_faults) < len(b_faults):
         removed = sorted(b_faults - a_faults)
@@ -207,6 +210,25 @@ def check_tla_reviewed_hashes(root: Path, base_ref: str, check_files: list[str])
         newly_stale = sorted(head_stale - base_stale)
         for target_rel in newly_stale:
             problems.append(f"{rel}: reviewed hash became stale for {target_rel}")
+    return problems
+
+
+def check_forbidden_imports(root: Path, rules: list[dict[str, Any]]) -> list[str]:
+    problems: list[str] = []
+    for rule in rules:
+        banned = set(rule.get("modules") or [])
+        for rel_root in rule.get("roots") or []:
+            base_dir = root / rel_root
+            for py in sorted(base_dir.rglob("*.py")) if base_dir.is_dir() else []:
+                rel = py.relative_to(root)
+                if "tests" in rel.parts:
+                    continue
+                tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+                for node in ast.walk(tree):
+                    names = [a.name for a in node.names] if isinstance(node, ast.Import) else ([node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+                    for name in names:
+                        if name.split(".")[0] in banned:
+                            problems.append(f"{rel}:{node.lineno}: forbidden import '{name}'")
     return problems
 
 
@@ -241,6 +263,9 @@ def evaluate(root: Path, base_ref: str) -> list[str]:
 
     # 5. TLA+ reviewed SHA-256 hashes may not newly drift
     problems.extend(check_tla_reviewed_hashes(root, base_ref, list(cfg.get("tla_checks") or [])))
+
+    # 6. Repo boundary imports (e.g. execution engine stays decoupled from openrsi_space/yukon)
+    problems.extend(check_forbidden_imports(root, list(cfg.get("forbidden_imports") or [])))
 
     return problems
 
