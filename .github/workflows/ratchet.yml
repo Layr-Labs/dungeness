@@ -3,7 +3,8 @@ name: Ratchets
 # Posture gates that may only tighten against the event base commit. A deliberate
 # loosening carries the `constraints-loosened` label on the pull request.
 # Intentionally uses read-only `pull_request` (never `pull_request_target`);
-# workflow edits themselves require Tier 3 CODEOWNERS / branch-protection review.
+# pair with branch protection requiring `Constraints & Static Lint` and
+# `.github/CODEOWNERS` review on `main` (workflow edits are guarded by owners).
 
 on:
   pull_request:
@@ -77,7 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           RUFF_VER=$(python3 -c 'import json; print(json.load(open("ratchets/versions.json"))["ruff"])')
-          uvx --from "ruff==$RUFF_VER" ruff check .
+          uvx --from "ruff==$RUFF_VER" ruff check --config pyproject.toml .
 
       - name: basedpyright baseline typecheck
         run: |

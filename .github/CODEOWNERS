@@ -1,0 +1,9 @@
+# Maintainer review required for CI workflows, ratchets, lint baselines, and PR gate policy.
+/.github/CODEOWNERS @bxue-l2 @yudduy
+/.github/workflows/ @bxue-l2 @yudduy
+/ratchets/ @bxue-l2 @yudduy
+/.agents/pr-intel.json @bxue-l2 @yudduy
+/.agents/skills/create-pr/ @bxue-l2 @yudduy
+/.basedpyright/ @bxue-l2 @yudduy
+/pyproject.toml @bxue-l2 @yudduy
+/Makefile @bxue-l2 @yudduy

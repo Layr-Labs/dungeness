@@ -121,6 +121,7 @@
   },
   "ratchets": {
     "guarded_files": [
+      ".github/CODEOWNERS",
       "ratchets/constraints.py",
       "ratchets/versions.json",
       ".agents/pr-intel.json",

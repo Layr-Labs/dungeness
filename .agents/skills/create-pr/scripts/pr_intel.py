@@ -1915,8 +1915,8 @@ def classify_magnitude_and_tier(
         if gov_deploy_files:
             critical_reasons.append(f"deploy, CI, ratchet, or repo governance config touched ({', '.join(gov_deploy_files[:3])})")
 
-    prod_env_config_changes = [c for c in arch["env_config_changes"] if not is_dev_only_config(c["key"].split(":", 1)[0])]
-    dev_env_config_changes = [c for c in arch["env_config_changes"] if is_dev_only_config(c["key"].split(":", 1)[0])]
+    prod_env_config_changes = [c for c in arch["env_config_changes"] if not is_dev_only_config(c["key"].rsplit(":", 1)[0])]
+    dev_env_config_changes = [c for c in arch["env_config_changes"] if is_dev_only_config(c["key"].rsplit(":", 1)[0])]
     critical_env_reads = arch["env_added"] if env_reads_critical else []
     if arch["env_required_added"] or arch["flagged_env_added"] or prod_env_config_changes or critical_env_reads:
         parts: list[str] = []
@@ -2503,28 +2503,32 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
     body = body_path.read_text(encoding="utf-8", errors="replace")
 
     # 1. Required structural headers & visible scope table directly inside `## TL;DR`
-    tldr_sec = extract_markdown_section(body, "TL;DR")
-    tldr_visible = ""
-    if not tldr_sec:
-        errors.append("Missing `## TL;DR` section.")
+    def _strip_hidden(md: str) -> str:
+        out = re.sub(r"<!--.*?-->", "", md, flags=re.S)
+        out = re.sub(r"<!--.*$", "", out, flags=re.S)
+        out = re.sub(r"(?m)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]*\1[ \t]*$|\Z)", "", out, flags=re.S)
+        out = re.sub(r"<details\b[^>]*>.*?</details>", "", out, flags=re.I | re.S)
+        out = re.sub(r"<details\b[^>]*>.*$", "", out, flags=re.I | re.S)
+        return out
+
+    visible_body = _strip_hidden(body)
+    tldr_visible = extract_markdown_section(visible_body, "TL;DR")
+    if not tldr_visible:
+        errors.append("Missing visible `## TL;DR` section.")
     else:
-        tldr_visible = re.sub(r"<!--.*?-->", "", tldr_sec, flags=re.S)
-        tldr_visible = re.sub(r"<details\b[^>]*>.*?</details>", "", tldr_visible, flags=re.I | re.S)
         expected_table = (report.get("markdown") or {}).get("area_table") or ""
         if expected_table:
             norm_visible = "\n".join(line.strip() for line in tldr_visible.splitlines())
             norm_expected = "\n".join(line.strip() for line in expected_table.strip().splitlines())
             if norm_expected not in norm_visible:
-                if "| Area | Changed? |" not in tldr_sec:
-                    errors.append("Missing generated `| Area | Changed? |` scope table inside `## TL;DR`.")
-                elif "| Area | Changed? |" not in tldr_visible:
-                    errors.append("Generated `| Area | Changed? |` scope table must be visible directly under `## TL;DR`, not hidden inside `<details>` or HTML comments.")
+                if "| Area | Changed? |" not in tldr_visible:
+                    errors.append("Generated `| Area | Changed? |` scope table must be visible directly under `## TL;DR`, not hidden inside `<details>`, code fences, or HTML comments.")
                 else:
                     errors.append("Scope table under `## TL;DR` does not match the full generated `pr_intel.py` area table.")
         elif "| Area | Changed? |" not in tldr_visible:
-            errors.append("Generated `| Area | Changed? |` scope table must be visible directly under `## TL;DR`, not hidden inside `<details>` or HTML comments.")
-    if "## Blast radius & review tier" not in body:
-        errors.append("Missing `## Blast radius & review tier` section.")
+            errors.append("Generated `| Area | Changed? |` scope table must be visible directly under `## TL;DR`, not hidden inside `<details>`, code fences, or HTML comments.")
+    if not extract_markdown_section(visible_body, "Blast radius & review tier"):
+        errors.append("Missing visible `## Blast radius & review tier` section.")
 
     # 2. Related docs completeness
     for doc in report["related_docs"]:
@@ -2582,7 +2586,8 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
     else:
         try:
             meta = json.loads(m.group(1))
-            floor_tier = report["tier"]["script_floor_tier"]
+            floor_tier = int(report["tier"]["script_floor_tier"])
+            expected_final = int(report["tier"]["final_tier"])
             claimed_floor = int(meta.get("script_floor_tier", 0))
             claimed_final = int(meta.get("final_tier", 0))
             claimed_head = str(meta.get("head") or "")
@@ -2629,11 +2634,15 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
                 errors.append(
                     f"Tier downgrade forbidden: body claims Tier {claimed_final}, below script floor Tier {floor_tier}."
                 )
+            if expected_final > floor_tier and claimed_final != expected_final:
+                errors.append(
+                    f"`pr-review-meta` `final_tier` ({claimed_final}) does not match escalated report tier ({expected_final})."
+                )
             if claimed_final > floor_tier and not meta.get("escalation_reason"):
                 errors.append(
                     f"Body escalates Tier {floor_tier} -> Tier {claimed_final} without setting `escalation_reason` in `pr-review-meta`."
                 )
-            if tldr_sec:
+            if tldr_visible:
                 tier_lines = [
                     line for line in tldr_visible.splitlines() if re.search(r"\*\*Review tier:\*\*", line, re.I)
                 ]
@@ -2642,10 +2651,14 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
                         f"Visible `## TL;DR` must contain exactly one `**Review tier:**` line (found {len(tier_lines)})."
                     )
                 else:
-                    found_tiers = set(re.findall(r"\bTier\s+([123])\b", tier_lines[0], re.I))
-                    if found_tiers != {str(claimed_final)}:
+                    lead_match = re.match(
+                        r"^\s*\*\*Review tier:\*\*\s*\*{0,2}\s*Tier\s+([123])\b",
+                        tier_lines[0],
+                        re.I,
+                    )
+                    if not lead_match or int(lead_match.group(1)) != claimed_final:
                         errors.append(
-                            f"Visible `**Review tier:**` line in `## TL;DR` must state only `Tier {claimed_final}` to match `pr-review-meta`."
+                            f"Visible `**Review tier:**` line in `## TL;DR` must declare `Tier {claimed_final}` to match `pr-review-meta`."
                         )
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             errors.append(f"Invalid `pr-review-meta` JSON comment: {exc}")

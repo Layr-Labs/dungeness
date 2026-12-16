@@ -31,7 +31,7 @@ SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 DEFAULT_PR_TYPES = frozenset({"opened", "synchronize", "reopened"})
 PYRIGHT_MODE_RANK = {"off": 0, "basic": 1, "standard": 2, "strict": 3, "recommended": 3, "all": 4}
 PYRIGHT_DIAG_RANK = {"none": 0, "false": 0, "information": 1, "hint": 1, "warning": 2, "error": 3, "true": 3}
-SHADOW_LINT_CONFIGS = frozenset({"ruff.toml", ".ruff.toml", "pyrightconfig.json"})
+SHADOW_LINT_CONFIGS = frozenset({"ruff.toml", ".ruff.toml", "pyrightconfig.json", ".ignore", ".ruffignore"})
 RUFF_ALLOWED_KEYS = frozenset({"target-version", "line-length", "include", "extend-include", "exclude", "extend-exclude", "lint"})
 RUFF_LINT_ALLOWED_KEYS = frozenset({
     "select", "extend-select", "ignore", "extend-ignore", "exclude", "extend-exclude",
@@ -212,6 +212,14 @@ def check_ratchet_policy(base_raw: str | None, head_raw: str | None) -> list[str
         problems.append(
             f".agents/pr-intel.json: importance.critical removed {', '.join(sorted(b_crit - h_crit))}"
         )
+
+    if "repos" in head_doc and "repos" not in base_doc:
+        problems.append(".agents/pr-intel.json: top-level 'repos' override key added")
+
+    b_imp_cfg = base_doc.get("importance") if isinstance(base_doc.get("importance"), dict) else {}
+    h_imp_cfg = head_doc.get("importance") if isinstance(head_doc.get("importance"), dict) else {}
+    if b_imp_cfg.get("env_reads_critical") is True and h_imp_cfg.get("env_reads_critical") is not True:
+        problems.append(".agents/pr-intel.json: importance.env_reads_critical was disabled")
 
     for exempt_key in ("test_paths", "generated_globs", "generated_basenames"):
         b_ex = set(map(str, base_doc.get(exempt_key) or []))
@@ -451,8 +459,10 @@ def check_pyright_config(base: str | None, head: str | None) -> list[str]:
                 b_rank = PYRIGHT_DIAG_RANK.get(str(before[key]).lower(), 3)
                 if a_rank < b_rank:
                     problems.append(f"pyproject.toml: basedpyright {key} weakened ({before[key]} -> {a_val})")
-            elif a_rank == 0:
-                problems.append(f"pyproject.toml: basedpyright added diagnostic suppression {key} = {a_val}")
+            elif a_rank < 3:
+                problems.append(
+                    f"pyproject.toml: basedpyright added below-error diagnostic setting {key} = {a_val}"
+                )
         elif key not in PYRIGHT_ALLOWED_KEYS and before.get(key) != a_val:
             problems.append(f"pyproject.toml: basedpyright added or changed unguarded setting '{key}'")
     return problems
@@ -465,10 +475,24 @@ def check_shadow_lint_configs(root: Path, base_commit: str) -> list[str]:
     for dirpath, dirnames, filenames in os.walk(root_res, followlinks=False):
         dirnames[:] = [d for d in sorted(dirnames) if d not in (".git", ".venv", "__pycache__")]
         for fname in sorted(filenames):
+            fpath = Path(dirpath) / fname
+            rel = fpath.relative_to(root_res).as_posix()
             if fname in SHADOW_LINT_CONFIGS:
-                rel = (Path(dirpath) / fname).relative_to(root_res).as_posix()
                 if rel not in base_tracked:
                     problems.append(f"{rel}: shadow lint/type config file overrides pyproject.toml")
+            elif fname == "pyproject.toml" and rel != "pyproject.toml" and rel not in base_tracked:
+                try:
+                    tool = tomllib.loads(fpath.read_text(encoding="utf-8")).get("tool", {})
+                except (OSError, tomllib.TOMLDecodeError):
+                    tool = {}
+                if isinstance(tool, dict) and any(k in tool for k in ("ruff", "basedpyright", "pyright")):
+                    problems.append(f"{rel}: nested pyproject.toml overrides ruff/pyright config")
+    ignored_tracked = [
+        p for p in _git(root, "ls-files", "-ci", "--exclude-standard", check=False).stdout.splitlines()
+        if p.endswith(".py")
+    ]
+    if ignored_tracked:
+        problems.append(f".gitignore hides tracked Python file(s) from ruff: {', '.join(ignored_tracked[:5])}")
     return problems
 
 
@@ -798,9 +822,10 @@ def evaluate_split(root: Path, base_ref: str) -> tuple[list[str], list[str]]:
     head_cfg = head_doc.get("ratchets") if isinstance(head_doc, dict) and isinstance(head_doc.get("ratchets"), dict) else {}
     cfg = _merge_ratchet_configs(base_cfg, head_cfg)
 
-    # 1. Guarded files cannot be deleted
+    # 1. Guarded files cannot escape checkout root or be deleted
     for rel in cfg.get("guarded_files") or []:
-        if git_show(root, base_commit, rel) is not None and read_working(rel) is None:
+        head_guarded = read_working(rel)
+        if git_show(root, base_commit, rel) is not None and head_guarded is None:
             loosenings.append(f"{rel}: guarded gate file was deleted")
 
     # 2. GitHub workflows cannot loosen

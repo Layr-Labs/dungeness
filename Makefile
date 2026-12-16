@@ -23,7 +23,7 @@ lint:
 	BASE_SHA=$$(git merge-base origin/main HEAD 2>/dev/null || echo origin/main); \
 	GATEWAY_PY=$$(uv run --locked --group gateway python -c 'import sys; print(sys.executable)'); \
 	uv run --locked --group gateway python ratchets/constraints.py "$$BASE_SHA" && \
-	uvx --from "ruff==$$RUFF_VER" ruff check . && \
+	uvx --from "ruff==$$RUFF_VER" ruff check --config pyproject.toml . && \
 	uvx --from "basedpyright==$$PYRIGHT_VER" basedpyright --baselinemode lock --pythonpath "$$GATEWAY_PY" --level error
 
 pr-intel:

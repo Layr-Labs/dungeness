@@ -217,7 +217,20 @@ def cli(sub):
 
             # Table inside HTML comment must fail.
             p.write_text(valid.replace(area_table, f"<!--\n{area_table}\n-->"), encoding="utf-8")
-            self.assertTrue(any("not hidden inside `<details>` or HTML comments" in e for e in pr_intel.verify_pr_body(p, report)))
+            self.assertTrue(any("not hidden inside `<details>`" in e for e in pr_intel.verify_pr_body(p, report)))
+
+            # Entire ## TL;DR inside HTML comment must fail.
+            p.write_text(f"<!--\n## TL;DR\n\n{tldr_tier}\n\n{area_table}\n-->\n## Blast radius & review tier\n\n{meta_line}\n", encoding="utf-8")
+            self.assertTrue(any("Missing visible `## TL;DR`" in e for e in pr_intel.verify_pr_body(p, report)))
+
+            # Table and tier inside fenced code block must fail.
+            fenced = (
+                f"## TL;DR\n\n```markdown\n{tldr_tier}\n\n{area_table}\n```\n\n"
+                f"## Blast radius & review tier\n\n{meta_line}\n"
+            )
+            p.write_text(fenced, encoding="utf-8")
+            errs = pr_intel.verify_pr_body(p, report)
+            self.assertTrue(any("code fences" in e for e in errs), errs)
 
             # Visible Tier 1 alongside collapsed Tier 3 must fail.
             contradictory = valid.replace(
@@ -225,7 +238,53 @@ def cli(sub):
                 f"**Review tier:** **Tier 1 — Auto-merge**\n<details><summary>Tier</summary>\n{tldr_tier}\n</details>",
             )
             p.write_text(contradictory, encoding="utf-8")
-            self.assertTrue(any("must state only `Tier 3`" in e for e in pr_intel.verify_pr_body(p, report)))
+            self.assertTrue(any("must declare `Tier 3`" in e for e in pr_intel.verify_pr_body(p, report)))
+
+    def test_verify_body_handles_escalated_tier_both_ways(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / ".agents").mkdir(parents=True)
+            (repo / "docs").mkdir()
+            (repo / ".agents" / "pr-intel.json").write_text(
+                (ROOT / ".agents" / "pr-intel.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (repo / "docs" / "note.md").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+            base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            (repo / "docs" / "note.md").write_text("v2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "docs: update note"], check=True)
+
+            base_rep = pr_intel.analyze_pr(repo, base_ref=base_sha, allow_stale_base=True)
+            esc_rep = pr_intel.analyze_pr(
+                repo, base_ref=base_sha, allow_stale_base=True, escalate_to=3, escalate_reason="security-sensitive docs"
+            )
+            self.assertEqual(base_rep["tier"]["final_tier"], 1)
+            self.assertEqual(esc_rep["tier"]["final_tier"], 3)
+
+            def compose(rep):
+                meta = re.search(r"<!-- pr-review-meta: .* -->", rep["markdown"]["blast_radius"]).group(0)
+                docs = "\n".join(f"- {d['path']}" for d in rep["related_docs"])
+                return (
+                    f"## TL;DR\n\nSummary.\n\n{rep['markdown']['tldr_tier']}\n\n{rep['markdown']['area_table']}\n\n"
+                    f"## Related docs\n\n{docs}\n\n"
+                    f"## Blast radius & review tier\n\n{meta}\n"
+                )
+
+            p = Path(td) / "body.md"
+            # Generated escalated Tier 1 -> Tier 3 body must PASS (rationale naming Tier 1 is allowed).
+            p.write_text(compose(esc_rep), encoding="utf-8")
+            self.assertEqual(pr_intel.verify_pr_body(p, esc_rep), [])
+
+            # Unescalated Tier 1 body must FAIL against an escalated Tier 3 report.
+            p.write_text(compose(base_rep), encoding="utf-8")
+            errs = pr_intel.verify_pr_body(p, esc_rep)
+            self.assertTrue(any("does not match escalated report tier" in e for e in errs), errs)
 
 
 if __name__ == "__main__":
