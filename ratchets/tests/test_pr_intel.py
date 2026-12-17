@@ -215,10 +215,19 @@ def cli(sub):
             p.write_text(valid.replace(area_table, "| Area | Changed? |"), encoding="utf-8")
             self.assertTrue(any("scope table must appear verbatim" in e for e in pr_intel.verify_pr_body(p, report)))
 
-            # 4-space indented code block masquerading as table must fail.
-            indented_table = "\n".join("    " + row for row in area_table.splitlines())
-            p.write_text(valid.replace(area_table, indented_table), encoding="utf-8")
-            self.assertTrue(any("scope table must appear verbatim" in e for e in pr_intel.verify_pr_body(p, report)))
+            # 4-space or space+tab indented table, or missing blank separator after tier callout must fail.
+            for bad_body, needle in [
+                (valid.replace(area_table, "\n".join("    " + row for row in area_table.splitlines())), "scope table must appear verbatim"),
+                (valid.replace(area_table, "\n".join(" \t" + row for row in area_table.splitlines())), "scope table must appear verbatim"),
+                (valid.replace(f"{tldr_tier}\n\n{area_table}", f"{tldr_tier}\n{area_table}"), "blank line"),
+                (
+                    f"## TL;DR\n\n{tldr_tier}\n\n{area_table}\n\n```markdown\n## Blast radius & review tier\n```\n\n{meta_line}\n",
+                    "Missing `## Blast radius & review tier`",
+                ),
+            ]:
+                p.write_text(bad_body, encoding="utf-8")
+                errs = pr_intel.verify_pr_body(p, report)
+                self.assertTrue(any(needle in e for e in errs), errs)
 
             # Table inside HTML comment must fail.
             p.write_text(valid.replace(area_table, f"<!--\n{area_table}\n-->"), encoding="utf-8")
@@ -289,19 +298,29 @@ def cli(sub):
                 encoding="utf-8",
             )
             (repo / "README.md").write_text("base\n", encoding="utf-8")
+            (repo / "services" / "gateway" / "a.py").write_text("L1\nL2\nL3\n", encoding="utf-8")
+            (repo / "services" / "gateway" / 'b"c.py').write_text("\n".join(f"v{i}" for i in range(1, 25)) + "\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
             subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
             subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
             base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-            for fname in ("café.py", 'a"b.py'):
-                (repo / "services" / "gateway" / fname).write_text("X = 1\n", encoding="utf-8")
-                subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
-                subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", f"add {fname}"], check=True)
-                rep = pr_intel.analyze_pr(repo, base_ref=base_sha, allow_stale_base=True)
-                self.assertEqual(rep["tier"]["importance"], "Critical", (fname, rep["tier"]))
-                self.assertEqual(rep["tier"]["final_tier"], 3, (fname, rep["tier"]))
+            # Edit a.py at line 2 and b"c.py at line 20 simultaneously, plus add non-ASCII café.py.
+            (repo / "services" / "gateway" / "a.py").write_text("L1\nL2_EDITED\nL3\n", encoding="utf-8")
+            lines_bc = [f"v{i}" for i in range(1, 25)]
+            lines_bc[19] = "v20_EDITED"
+            (repo / "services" / "gateway" / 'b"c.py').write_text("\n".join(lines_bc) + "\n", encoding="utf-8")
+            (repo / "services" / "gateway" / "café.py").write_text("X = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "edit non-ascii and quoted"], check=True)
+            rep = pr_intel.analyze_pr(repo, base_ref=base_sha, allow_stale_base=True)
+            self.assertEqual(rep["tier"]["importance"], "Critical", rep["tier"])
+            self.assertEqual(rep["tier"]["final_tier"], 3, rep["tier"])
+            by_path = {f["path"]: f["ranges"] for f in rep["files"]}
+            self.assertEqual(by_path["services/gateway/a.py"], "L2")
+            self.assertEqual(by_path['services/gateway/b"c.py'], "L20")
+            self.assertEqual(by_path["services/gateway/café.py"], "L1")
 
     def test_verify_body_handles_escalated_tier_both_ways(self):
         with tempfile.TemporaryDirectory() as td:

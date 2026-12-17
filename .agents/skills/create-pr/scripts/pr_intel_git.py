@@ -622,14 +622,42 @@ def collect_changed_files(
     return files
 
 
+def _unescape_git_cquote(quoted: str) -> str:
+    """Decode a Git C-quoted path (without surrounding double quotes)."""
+    raw = bytearray()
+    i = 0
+    n = len(quoted)
+    escapes = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
+    while i < n:
+        ch = quoted[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = quoted[i + 1]
+            if nxt in escapes:
+                raw.append(escapes[nxt])
+                i += 2
+                continue
+            if i + 3 < n and all(c in "01234567" for c in quoted[i + 1 : i + 4]):
+                raw.append(int(quoted[i + 1 : i + 4], 8))
+                i += 4
+                continue
+        raw.extend(ch.encode("utf-8"))
+        i += 1
+    return raw.decode("utf-8", errors="replace")
+
+
 def collect_hunk_ranges(repo: Path, base_commit: str, head_commit: str) -> dict[str, list[tuple[int, int]]]:
     diff_res = run_git(repo, "-c", "core.quotepath=off", "diff", "-U0", "-M", base_commit, head_commit)
     ranges: dict[str, list[tuple[int, int]]] = defaultdict(list)
     current_path: str | None = None
     hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
     for line in diff_res.stdout.splitlines():
-        if line.startswith("+++ b/"):
+        if line.startswith("diff --git "):
+            current_path = None
+        elif line.startswith("+++ b/"):
             current_path = line[6:]
+        elif line.startswith('+++ "') and line.endswith('"'):
+            decoded = _unescape_git_cquote(line[5:-1])
+            current_path = decoded[2:] if decoded.startswith("b/") else None
         elif line.startswith("+++ /dev/null"):
             current_path = None
         elif current_path and line.startswith("@@ "):

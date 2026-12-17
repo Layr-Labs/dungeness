@@ -398,31 +398,50 @@ def _verify_tldr_prefix(body: str, expected_table: str) -> tuple[int | None, lis
         return None, ["First non-blank line under `## TL;DR` must be the `**Review tier:**` callout."]
     declared_tier = int(lead_match.group(1))
     i += 1
+    saw_blank = False
     while i < n and not lines[i].strip():
+        saw_blank = True
         i += 1
+    if not saw_blank:
+        errors.append("Require a blank line between `**Review tier:**` and the generated Scope table.")
     expected_rows = (
         [row.strip() for row in expected_table.strip().splitlines() if row.strip()] if expected_table else []
     )
     if expected_rows:
         actual_slice = lines[i : i + len(expected_rows)]
         table_ok = len(actual_slice) == len(expected_rows) and all(
-            not (row.startswith("\t") or row.startswith("    ")) and row.strip() == exp
-            for row, exp in zip(actual_slice, expected_rows)
+            row.rstrip() == exp for row, exp in zip(actual_slice, expected_rows)
         )
         if not table_ok:
             errors.append(
                 "Generated `| Area | Changed? |` scope table must appear verbatim and unindented immediately after `**Review tier:**` under `## TL;DR`."
             )
-    elif (
-        i >= n
-        or lines[i].startswith("\t")
-        or lines[i].startswith("    ")
-        or not lines[i].strip().startswith("| Area | Changed? |")
-    ):
+    elif i >= n or not lines[i].startswith("| Area | Changed? |"):
         errors.append(
             "Generated `| Area | Changed? |` scope table must appear directly after `**Review tier:**` under `## TL;DR`."
         )
     return declared_tier, errors
+
+
+def _has_top_level_heading(body: str, heading: str) -> bool:
+    """Return True if `## <heading>` appears outside fenced code blocks."""
+    heading_re = re.compile(rf"^[ ]{{0,3}}##\s+{re.escape(heading)}[ \t]*$")
+    fence_char = ""
+    fence_len = 0
+    for raw in body.splitlines():
+        if not fence_char:
+            m_open = re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", raw)
+            if m_open and not (m_open.group(1)[0] == "`" and "`" in m_open.group(2)):
+                fence_char = m_open.group(1)[0]
+                fence_len = len(m_open.group(1))
+                continue
+            if heading_re.match(raw):
+                return True
+        else:
+            if re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", raw):
+                fence_char = ""
+                fence_len = 0
+    return False
 
 
 def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
@@ -435,7 +454,7 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
     expected_table = (report.get("markdown") or {}).get("area_table") or ""
     declared_tier, prefix_errors = _verify_tldr_prefix(body, expected_table)
     errors.extend(prefix_errors)
-    if not re.search(r"^[ ]{0,3}##\s+Blast radius & review tier[ \t]*$", body, re.M):
+    if not _has_top_level_heading(body, "Blast radius & review tier"):
         errors.append("Missing `## Blast radius & review tier` section.")
 
     # 2. Related docs completeness
