@@ -4,6 +4,7 @@ Live admission uses accounted spending, never these byte-based estimates.
 """
 import json
 import math
+from access_config import ACCESS_ROUTES
 
 GENERATION = {'responses', 'chat/completions', 'completions', 'messages', 'generateContent', 'streamGenerateContent'}
 
@@ -21,6 +22,8 @@ def validate_generation(provider, operation, payload, pricing, *, maximum=65536,
     """
     from gateway_request_policy import validate_model_request
     validate_model_request(provider, operation, payload)
+    if ACCESS_ROUTES.get(provider, {}).get("allow_bounded_requests", True) is False:
+        return dict(payload), None, None
     return bounded_request(payload, operation, pricing, maximum=maximum, available_usd=available_usd)
 
 

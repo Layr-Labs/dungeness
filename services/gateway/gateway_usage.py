@@ -54,7 +54,9 @@ def private_directory(path: Path) -> None:
     path.mkdir(parents=True, mode=0o700, exist_ok=True)
     if path.is_symlink():
         raise ValueError("Usage directory must not be a symlink.")
-    path.chmod(0o700)
+    # A private bind mount may permit writes while its mapped owner prevents chmod.
+    if stat.S_IMODE(path.stat().st_mode) != 0o700:
+        path.chmod(0o700)
 
 
 def private_file(path: Path, *, append=False):
@@ -826,7 +828,10 @@ class UsageLedger:
             if self.limits["model_tokens"] is not None and self.counts["model_tokens"] >= self.limits["model_tokens"]:
                 raise BudgetExceeded("model token budget is exhausted", code="model_token_budget_exhausted")
             if self.limits["model_requests"] is not None and self.counts["model_requests"] >= self.limits["model_requests"]:
-                raise BudgetExceeded("budget exhausted for model_requests", code="request_budget_exhausted")
+                limit = self.limits["model_requests"]
+                message = ("This run has used its 1 allowed model request; no new calls can start."
+                           if limit == 1 else f"Model request limit reached ({limit}); no new calls can start.")
+                raise BudgetExceeded(message, code="request_budget_exhausted")
 
     def admit_model(self, request_id: str, *, tokens: int | None = 0) -> None:
         """Atomically admit against actual spend and simultaneous request slots.

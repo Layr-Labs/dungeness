@@ -1473,6 +1473,8 @@ def build_compose(
     if provider == "openai-chatgpt" and command_policy is None:
         raise ValueError("ChatGPT access requires command model_access; native subscription agents are retired.")
     providers = {model["provider"] for model in command_policy["models"]} if command_policy else {provider}
+    if any(MODEL_ACCESS.get(name, {}).get("execution_scope") == "local_package" for name in providers):
+        raise ValueError("This access route requires the local package runner.")
     selections = model_selections(MODEL_ACCESS, command_policy["models"]) if command_policy else {}
     access_inputs = credential_requirements(providers, selections)
     provider_secret_env = {

@@ -113,7 +113,8 @@ class RequestInstrumentationMiddleware(BaseHTTPMiddleware):
     async def dispatch(
         self, request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
-        request_id = safe_request_id(request.headers.get("x-request-id"))
+        raw_request_id = None if gateway.local_openai_oauth else request.headers.get("x-request-id")
+        request_id = safe_request_id(raw_request_id)
         request.state.request_id = request_id
         started = time.monotonic()
         status = 500
@@ -382,8 +383,12 @@ def model_request_rejected(request, error):
     log_event("model_request_rejected", request_id=identity, **details)
     # Generic validators may include arbitrary submitted keys in their messages.
     message = str(error) if isinstance(error, (HistoryPolicyError, OutputLimitError, GatewayPolicyError)) else "Request rejected by gateway policy; check the documented model, tool and request limits."
+    status = 401 if details["code"] == "gateway_authentication_required" else 400
+    headers = {"x-should-retry": "false"}
+    if status == 401:
+        headers["WWW-Authenticate"] = "Bearer"
     return JSONResponse({"error": message, "diagnostic": {**details, "request_id": identity}},
-                        status_code=400, headers={"x-should-retry": "false"})
+                        status_code=status, headers=headers)
 
 
 def model_transport_failed(request):

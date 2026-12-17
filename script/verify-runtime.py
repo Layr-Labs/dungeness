@@ -28,9 +28,9 @@ OUTPUT = ROOT / ".verify"
 ROUTES = {
     "amazon-bedrock-claude", "amazon-bedrock-runtime",
     "anthropic", "claude-subscription", "google", "google-vertex",
-    "openai", "openai-chatgpt", "openrouter", "typesafe", "xai",
+    "openai", "openai-chatgpt", "openai-oauth", "openrouter", "typesafe", "xai",
 }
-EXPECTED_POLICY_SHA256 = "2afb9b57da0a5afa7266d118f8e53b6eb6e16096acff44212c766e421a43f1f6"
+EXPECTED_POLICY_SHA256 = "e39ac55781d150fafb72c50c70b8693ba25febab2a13532876ba21fcb18b3f05"
 STOCK_COMMIT = "ac5b68b4268f94fd10d011e923526086d8973ef4"
 STOCK_SHA256 = "f42b48c62bda371bed37af04f90e7846e85e2f628e9885c163557debd9d647e0"
 CANARY = "dungeness-verify-synthetic-provider-key"
@@ -191,8 +191,7 @@ def stage_gateway(root, base, env, owner, *, scoring=False):
     if scoring:
         registry = gateway / "model-access.json"
         document = json.loads(registry.read_text())
-        for route, config in document["access_routes"].items():
-            config["upstream_default"] = f"https://127.0.0.1:8443/{route}/v1"
+        document["access_routes"]["anthropic"]["upstream_default"] = "https://127.0.0.1:8443/anthropic/v1"
         registry.write_text(json.dumps(document))
         legacy = gateway / "providers.json"
         if legacy.exists():
@@ -736,6 +735,18 @@ def seed(root, name):
                 '                raise BudgetExceeded("Model accounting is incomplete; no new calls can start.",\n'
                 '                    code="model_accounting_incomplete", action="check_accounting")',
                 '')
+    elif name == "openai-oauth-stores-response":
+        replace(root, "services/gateway/gateway_request_policy.py",
+                'payload.get("stream") is not True or payload.get("store") is not False',
+                'payload.get("stream") is not True')
+    elif name == "openai-oauth-public-gateway":
+        replace(root, "services/gateway/gateway_runtime.py",
+                "            if not compare_digest(supplied, expected):",
+                "            if False:")
+    elif name == "chmod-private-usage-mount":
+        replace(root, "services/gateway/gateway_usage.py",
+                "    if stat.S_IMODE(path.stat().st_mode) != 0o700:\n        path.chmod(0o700)",
+                "    path.chmod(0o700)")
     elif name == "wrong-policy-digest":
         replace(root, "src/dungeness/contracts.py", '"sha256": policy_digest(registry)', '"sha256": "0" * 64')
     elif name == "failed-run-boundary":
@@ -766,6 +777,9 @@ FAULTS = {
     "cut-stream-unsettled": "AssertionError: VERIFY: cut stream left accounting unsettled",
     "repeated-budget-rejection": "AssertionError: VERIFY: scaffold repeated a rejected request",
     "replay-after-cut": "AssertionError: VERIFY: replay after ambiguous dispatch reached inference",
+    "openai-oauth-stores-response": "VERIFY: incompatible OpenAI OAuth request reached upstream",
+    "openai-oauth-public-gateway": "VERIFY: OpenAI OAuth gateway admitted an unauthorized request",
+    "chmod-private-usage-mount": "PermissionError: mount owner mapping",
     "wrong-policy-digest": "VERIFY: public policy digest does not match the registry",
     "failed-run-boundary": "AssertionError: Unexpected reachability: host",
     "fragile-run-reader": "AssertionError: VERIFY: finalization raised on damaged run files",
@@ -794,6 +808,18 @@ def proof(evidence, base, stock, env, *, fault=None):
                     code, log = scored_run(root, base, stock, case, name, env)
                 elif name in {"fragile-run-reader", "unguarded-finalization"}:
                     code, log = run_file_check(root, case, name, env)
+                elif name in {"openai-oauth-stores-response", "openai-oauth-public-gateway"}:
+                    code, log = record_command(case, name, [
+                        "uv", "run", "--locked", "--offline", "--python", "3.12", "--group", "gateway",
+                        "python", "-m", "unittest", "discover", "-s", "tests", "-p", "test_openai_oauth_gateway.py",
+                        "-k", "openai_oauth_gateway_through_package_spec",
+                    ], root, env)
+                elif name == "chmod-private-usage-mount":
+                    code, log = record_command(case, name, [
+                        "uv", "run", "--locked", "--offline", "--python", "3.12", "--group", "gateway",
+                        "python", "-m", "unittest", "discover", "-s", "services/gateway/tests",
+                        "-p", "test_usage_permissions.py", "-k", "test_private_bind_mount_does_not_require_chmod",
+                    ], root, {**env, "PYTHONPATH": str(root / "services/gateway")})
                 else:
                     code, log = gateway_check(root, base, case, name, env,
                                               linux=name == "failed-run-boundary")

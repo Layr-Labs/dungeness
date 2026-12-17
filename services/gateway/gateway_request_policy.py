@@ -6,7 +6,11 @@ JSON schemas are data: their vocabulary is not a search-policy signal.
 """
 from __future__ import annotations
 
+import json
+import math
+import re
 from typing import Any
+from access_config import ACCESS_ROUTES
 from gateway_errors import GatewayPolicyError
 from gateway_history_diagnostics import HistoryShapeError, history_at, known_type, describe
 
@@ -115,6 +119,11 @@ store metadata include user safety_identifier prompt_cache_key
 prompt_cache_retention service_tier background previous_response_id conversation
 max_tool_calls top_logprobs
 """.split())
+OPENAI_OAUTH_FIELDS = frozenset({"model", "input", "instructions", "stream", "store", "reasoning", "text"})
+OPENAI_OAUTH_REASONING_EFFORT = frozenset({"low", "medium", "high", "xhigh"})
+OPENAI_OAUTH_REASONING_SUMMARY = frozenset({"auto", "concise", "detailed"})
+OPENAI_OAUTH_TEXT_VERBOSITY = frozenset({"low", "medium", "high"})
+OPENAI_OAUTH_SCHEMA_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 CHAT_FIELDS = frozenset("""
 model messages tools tool_choice functions function_call parallel_tool_calls
 stream stream_options max_tokens max_completion_tokens temperature top_p n stop
@@ -452,8 +461,95 @@ def text_or_tokens(value: Any) -> None:
     raise ValueError("input must contain text or token IDs")
 
 
+def parse_model_request_json(raw: bytes | str) -> Any:
+    """Decode JSON request bodies while rejecting NaN, infinities, duplicate keys, and surrogates."""
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+
+    def reject_non_finite(_token: str):
+        raise ValueError("non-finite JSON constant")
+
+    def parse_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("non-finite JSON number")
+        return value
+
+    def unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    payload = json.loads(
+        text,
+        parse_constant=reject_non_finite,
+        parse_float=parse_finite_float,
+        object_pairs_hook=unique_object_pairs,
+    )
+    json.dumps(payload, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    return payload
+
+
+def validate_openai_oauth_request(payload: dict) -> None:
+    if payload.get("stream") is not True or payload.get("store") is not False:
+        raise ValueError("OpenAI OAuth requests require stream=true and store=false.")
+    if "instructions" in payload and not isinstance(payload["instructions"], str):
+        raise ValueError("OpenAI OAuth instructions must be text.")
+    if "reasoning" in payload:
+        reasoning = fields(payload["reasoning"], {"effort", "summary"}, "reasoning")
+        if "effort" in reasoning and (not isinstance(reasoning["effort"], str) or reasoning["effort"] not in OPENAI_OAUTH_REASONING_EFFORT):
+            raise ValueError("OpenAI OAuth reasoning.effort must be a supported level.")
+        if "summary" in reasoning and (not isinstance(reasoning["summary"], str) or reasoning["summary"] not in OPENAI_OAUTH_REASONING_SUMMARY):
+            raise ValueError("OpenAI OAuth reasoning.summary must be a supported mode.")
+    if "text" in payload:
+        text_cfg = fields(payload["text"], {"format", "verbosity"}, "text")
+        if "verbosity" in text_cfg and (not isinstance(text_cfg["verbosity"], str) or text_cfg["verbosity"] not in OPENAI_OAUTH_TEXT_VERBOSITY):
+            raise ValueError("OpenAI OAuth text.verbosity must be low, medium, or high.")
+        if "format" in text_cfg:
+            fmt = fields(text_cfg["format"], {"type", "name", "description", "schema", "strict"}, "text format")
+            kind = fmt.get("type")
+            if kind == "json_schema":
+                name = fmt.get("name")
+                if not isinstance(name, str) or not OPENAI_OAUTH_SCHEMA_NAME_RE.fullmatch(name):
+                    raise ValueError("OpenAI OAuth json_schema format requires a valid name.")
+                if not isinstance(fmt.get("schema"), dict) or fmt["schema"].get("type") != "object":
+                    raise ValueError("OpenAI OAuth json_schema format requires an object schema.")
+                if "description" in fmt and not isinstance(fmt["description"], str):
+                    raise ValueError("OpenAI OAuth json_schema description must be text.")
+                if "strict" in fmt and type(fmt["strict"]) is not bool:
+                    raise ValueError("OpenAI OAuth json_schema strict must be a boolean.")
+            elif kind in ("text", "json_object"):
+                fields(fmt, {"type"}, "text format")
+            else:
+                raise ValueError("unsupported text format")
+    items = sequence(payload.get("input"), "input")
+    if not items:
+        raise ValueError("OpenAI OAuth requests require explicit input messages.")
+    for item in items:
+        message = fields(item, {"type", "role", "content"}, "input message")
+        role = message.get("role")
+        if message.get("type", "message") != "message" or role not in ("developer", "user", "assistant"):
+            raise ValueError("OpenAI OAuth input supports developer, user and assistant messages.")
+        content = message.get("content")
+        if isinstance(content, str):
+            continue
+        blocks = sequence(content, "message content")
+        expected_type = "output_text" if role == "assistant" else "input_text"
+        if not blocks:
+            raise ValueError("OpenAI OAuth input supports text only.")
+        for block in blocks:
+            part = fields(block, {"type", "text"}, "message content block")
+            if part.get("type") != expected_type or not isinstance(part.get("text"), str):
+                raise ValueError("OpenAI OAuth input supports role-matched text blocks only.")
+
+
 def validate_model_request(provider: str, operation: str, payload: Any) -> None:
     """All model routes call this before accounting, translation or forwarding."""
+    profile = ACCESS_ROUTES.get(provider, {}).get("request_profile", "standard")
+    if profile == "openai-oauth" and operation != "responses":
+        raise ValueError("OpenAI OAuth access supports Responses only.")
     if operation == "messages/count_tokens":
         raise GatewayPolicyError("model_operation_unsupported",
             "Token-count requests are not supported by this metered gateway; send a generation request instead.")
@@ -472,7 +568,7 @@ def validate_model_request(provider: str, operation: str, payload: Any) -> None:
         validate_request(payload)
         return
     if operation == "responses":
-        allowed = RESPONSES_FIELDS
+        allowed = OPENAI_OAUTH_FIELDS if profile == "openai-oauth" else RESPONSES_FIELDS
     elif operation == "responses/compact":
         allowed = frozenset({"model", "input", "instructions"})
     elif operation == "chat/completions":
@@ -497,6 +593,12 @@ def validate_model_request(provider: str, operation: str, payload: Any) -> None:
         elif isinstance(value, list):
             stack.extend((entry, depth + 1) for entry in value)
     fields(payload, allowed, f"{operation} request")
+    if profile == "openai-oauth":
+        model = payload.get("model")
+        if not isinstance(model, str) or not model:
+            raise ValueError("model must be a nonempty string")
+        validate_openai_oauth_request(payload)
+        return
     if "extra_body" in payload:
         google_thinking(payload)
     model = payload.get("model")

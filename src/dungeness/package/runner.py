@@ -15,6 +15,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import signal
 import sys
 import tempfile
@@ -95,6 +96,20 @@ def _validate_final_scorer_env(raw: Any) -> dict[str, str]:
             raise ValueError(f"Invalid final_scorer_env value for {k}.")
         result[k] = v
     return result
+
+
+def _local_package_route(allowed: list[list[str]]) -> tuple[str, dict[str, Any]] | None:
+    if not allowed:
+        return None
+    gateway_dir = str(REPO_ROOT / "services/gateway")
+    if gateway_dir not in sys.path:
+        sys.path.insert(0, gateway_dir)
+    registry = importlib.import_module("access_config").ACCESS_ROUTES
+    for provider, _ in allowed:
+        config = registry.get(provider)
+        if config and config.get("execution_scope") == "local_package":
+            return provider, config
+    return None
 
 
 def validate_package_spec(raw: Any) -> dict[str, Any]:
@@ -213,10 +228,18 @@ def validate_package_spec(raw: Any) -> dict[str, Any]:
     if (mode == "live" or interactive["enabled"]) and package["gateway_image"] is None:
         raise ValueError("package.gateway_image is required when mode is 'live' or interactive_evaluation is enabled.")
 
+    local_route = _local_package_route(allowed)
+    max_parallel = _int(ma.get("max_parallel_requests", 1 if local_route else 2),
+                        "model_access.max_parallel_requests", 1, 64)
+    if local_route is not None:
+        _, route_config = local_route
+        models = route_config.get("models") or {}
+        if len(allowed) != 1 or allowed[0][1] not in models or max_parallel != 1 or proxy is not None:
+            raise ValueError("Local package access route requires one supported model, one request at a time, and no model proxy.")
     req_t = ma.get("model_request_timeout_seconds")
     model_access = {
         "mode": mode, "primary_model": primary, "allowed_models": allowed,
-        "max_parallel_requests": _int(ma.get("max_parallel_requests", 2), "model_access.max_parallel_requests", 1, 64),
+        "max_parallel_requests": max_parallel,
         "model_request_timeout_seconds": None if req_t is None else _num(req_t, "model_access.model_request_timeout_seconds", 1.0),
         **{k: _abs_path(ma.get(k), f"model_access.{k}", optional=True)
            for k in ("provider_env", "credentials_file", "codex_auth_file", "pricing_file")},
@@ -407,13 +430,19 @@ def build_gateway_environment(spec: dict[str, Any], *, env: dict[str, Any], eval
     }
     if ma["mode"] == "live":
         providers = {p[0] for p in ma["allowed_models"]}
-        # Match dungeness run (compiler.py): actual-spend admission keeps bounded requests off
-        # by default; never inject max_output_tokens for openai-chatgpt (Codex rejects it).
-        bounded = "1" if limits["max_model_tokens"] is not None and "openai-chatgpt" not in providers else "0"
+        local_route = _local_package_route(ma["allowed_models"])
+        route_config = local_route[1] if local_route else {}
+        run_key_route = route_config.get("client_auth") == "run_key"
+        # The OpenAI account routes reject max_output_tokens.
+        bounded = "1" if (
+            limits["max_model_tokens"] is not None
+            and "openai-chatgpt" not in providers
+            and route_config.get("allow_bounded_requests", True)
+        ) else "0"
         result.update({
             "MAX_MODEL_USD": str(limits["max_model_credits"]),
             "MAX_MODEL_TOKENS": str(limits["max_model_tokens"] or ""),
-            "MAX_MODEL_REQUESTS": "1000000",
+            "MAX_MODEL_REQUESTS": str(route_config.get("max_requests", 1000000)),
             "DUNGENESS_ALLOWED_MODELS": json.dumps(ma["allowed_models"]),
             "DUNGENESS_REQUIRE_MODEL_ALLOWLIST": "1",
             "DUNGENESS_BOUNDED_REQUESTS": bounded,
@@ -421,6 +450,7 @@ def build_gateway_environment(spec: dict[str, Any], *, env: dict[str, Any], eval
             "DUNGENESS_REQUEST_RESERVATION_USD": "0.1",
             "DUNGENESS_MODEL_REQUEST_TIMEOUT_SECONDS": str(ma["model_request_timeout_seconds"] or min(3600, limits["max_seconds"])),
             "DUNGENESS_CREDENTIALS_FILE": "/run/dungeness/credentials.json",
+            **({"DUNGENESS_LOCAL_OPENAI_OAUTH": "1"} if run_key_route else {}),
             **({"DUNGENESS_ACCESS_SELECTION": json.dumps(ma["access_selection"])} if ma.get("access_selection") else {}),
             **({"MODEL_PRICING_PATH": "/run/dungeness/pricing.yaml"} if ma.get("pricing_file") else {}),
             **({"DUNGENESS_OPENROUTER_INFERENCE_ONLY": "1"} if ma.get("openrouter_inference_only") else {}),
@@ -592,6 +622,9 @@ def _run_harness_phase(*, author, checks, engine, spec: dict[str, Any], source: 
     gateway_url = gateway_model_url(ma) if live else None
     eval_url = "http://gateway:8080/evaluator" if ie["enabled"] else None
     primary = ma.get("primary_model") or {"provider": "none", "name": "none", "reasoning_effort": "none"}
+    local_route = _local_package_route(ma["allowed_models"]) if live else None
+    oauth_gateway_key = (secrets.token_urlsafe(32)
+                         if local_route and local_route[1].get("client_auth") == "run_key" else None)
     task_path = stage / "task.json"
     author.write_json(task_path, {
         "problem": {"id": definition["id"], "release": definition["release"], "files": "/problem"},
@@ -614,7 +647,7 @@ def _run_harness_phase(*, author, checks, engine, spec: dict[str, Any], source: 
 
     usage_dir = output / "usage"
     usage_dir.mkdir(mode=0o700, exist_ok=True)
-    agent_net = problem_net = gw_name = harness_name = session = None
+    agent_net = problem_net = egress_net = gw_name = harness_name = session = None
 
     with ExitStack() as stack:
         try:
@@ -632,6 +665,10 @@ def _run_harness_phase(*, author, checks, engine, spec: dict[str, Any], source: 
             if need_gateway:
                 gw_name = "dungeness-pkg-gateway-" + uuid.uuid4().hex
                 gw_env = build_gateway_environment(spec, env=env, evaluator_port=session.port if session else None)
+                if oauth_gateway_key is not None:
+                    egress_net = "dungeness-pkg-egress-" + uuid.uuid4().hex
+                    author.docker("network", "create", "--driver", "bridge", egress_net)
+                    gw_env["DUNGENESS_OPENAI_OAUTH_GATEWAY_KEY"] = oauth_gateway_key
                 gw_mounts: list[tuple[str, str, bool]] = [(str(usage_dir), "/usage", True)]
                 if live:
                     reqs = credential_requirements(sorted({p[0] for p in ma["allowed_models"]}), ma.get("access_selection"))
@@ -643,7 +680,7 @@ def _run_harness_phase(*, author, checks, engine, spec: dict[str, Any], source: 
                     if ma.get("pricing_file"):
                         gw_mounts.append((ma["pricing_file"], "/run/dungeness/pricing.yaml", False))
                 gw_args = hardened_container_args(
-                    gw_name, package["architecture"], "bridge" if live else agent_net,
+                    gw_name, package["architecture"], (egress_net or "bridge") if live else agent_net,
                     alias=None if live else "gateway", memory="1g", cpus="2", tmp_size="128m",
                     workdir="/app", mounts=gw_mounts, env_vars=gw_env,
                 )
@@ -666,7 +703,7 @@ def _run_harness_phase(*, author, checks, engine, spec: dict[str, Any], source: 
                 "DUNGENESS_AGENT_TIMEOUT_SEC": str(limits["max_seconds"]),
                 "DUNGENESS_AGENT_DEADLINE_EPOCH": str(time.time() + limits["max_seconds"]),
                 **({"TESTBED_GATEWAY_URL": "http://gateway:8080"} if need_gateway else {}),
-                **({"OPENAI_BASE_URL": gateway_url, "OPENAI_API_KEY": "testbed",
+                **({"OPENAI_BASE_URL": gateway_url, "OPENAI_API_KEY": oauth_gateway_key or "testbed",
                     "ANTHROPIC_BASE_URL": gateway_url.removesuffix("/v1"), "ANTHROPIC_API_KEY": "testbed",
                     **({"ANTHROPIC_AUTH_TOKEN": "testbed"} if primary["provider"] == "claude-subscription" else {})}
                    if live and gateway_url else {}),
@@ -724,7 +761,8 @@ def _run_harness_phase(*, author, checks, engine, spec: dict[str, Any], source: 
                     pass
             return workspace.resolve() / relative, harness_meta, summary
         finally:
-            _cleanup_docker(author, session=session, containers=(harness_name, gw_name), networks=(problem_net, agent_net))
+            _cleanup_docker(author, session=session, containers=(harness_name, gw_name),
+                            networks=(problem_net, agent_net, egress_net))
 
 
 def run_package(spec_or_path: dict[str, Any] | Path | str, *, validate_only: bool = False,

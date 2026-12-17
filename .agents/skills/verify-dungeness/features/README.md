@@ -39,4 +39,4 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Gateway spend and isolation](./gateway-spend-isolation.md) covers budget enforcement, interrupted-stream latching, credential non-disclosure, container/network isolation, and run-file recovery.
 - [Package runner and interactive evaluation](./package-runner.md) covers `dungeness run-package` spec validation, isolated container execution, live `/evaluate` round-trips, and independent final grading.
 - [Evaluator gateway](./evaluator-gateway.md) covers gateway-mediated `/evaluator/status` and `/evaluator/score`, submission caps, refunds, canonical event ordering, and `dungeness evals`.
-- [Local subscriptions and access routes](./local-subscriptions.md) covers `dungeness providers --details`, `openai-chatgpt` and `claude-subscription` credential staging, expiry enforcement, and no-fallback routing.
+- [Local subscriptions and access routes](./local-subscriptions.md) covers `dungeness providers --details`, subscription credential staging, expiry enforcement, and the OpenAI OAuth route.

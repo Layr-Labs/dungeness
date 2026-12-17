@@ -51,7 +51,7 @@ The loop removes its scratch copies and Docker resources after each run. Evidenc
 # Gotchas
 
 - The host-bridge isolation leg and fault require Linux x86-64. Docker on macOS puts that bridge inside a Linux VM.
-- Colima VirtioFS can map the bind owner to a different UID and GID. The unmodified gateway then fails to change permissions on its usage directory. The scored fixture uses Docker's reported owner and records the override as `patched`. The scored leg can pass on its own. Both full modes record a failure whenever the override is used.
+- Colima VirtioFS can map a bind mount owner to a different UID and GID. The package runner prepares the usage directory with mode `0700` so the gateway can use it without changing its mode. The scored Harbor fixture uses Docker's reported owner if it differs from the host UID or GID, records the override as `patched`, and fails both full modes when it uses that override.
 - Image preflight requires a preloaded local image. The verification loop makes zero paid model calls.
 - A fixture score and simulated charges establish local behavior. Live entitlements, provider billing, signed Mac execution, and official verifier receipts require separate runs.
 - The runner rewrites provider destinations in the scratch fixture. The score applies to that fixture route. Adjacent consumers and their deployed pins require their own loops.
@@ -60,7 +60,7 @@ The loop removes its scratch copies and Docker resources after each run. Evidenc
 - The loop starts the CLI with `python dungeness` in the locked environment. This bypasses the CLI shebang.
 - The scored fixture removes the full-benchmark evaluation stanza. The evaluation sidecar stays off.
 - The gateway image uses preloaded dependencies. The loop does not run the production image's `pip install`.
-- The scored CLI and Harbor run sends only non-streaming Anthropic Messages requests to the HTTP mock. The Docker gateway isolation check uses an HTTP mock for nine non-Bedrock routes. Route discovery checks all eleven registered routes, including `amazon-bedrock-claude`, `amazon-bedrock-runtime`, and `typesafe`. Gateway unit tests mock the upstream for each Bedrock route.
+- The scored CLI and Harbor run sends only non-streaming Anthropic Messages requests to the HTTP mock. The Docker gateway isolation check uses an HTTP mock for nine non-Bedrock routes. Route discovery checks all twelve registered routes. Offline tests mock the upstream for both Bedrock routes and the OpenAI OAuth package route.
 - After an intentional registry change, update `ROUTES` and `EXPECTED_POLICY_SHA256` in `script/verify-runtime.py`. Get the route IDs and digest from `dungeness providers --details`.
 - GitHub Actions skips the runtime verification job until `RUNTIME_VERIFY_CACHE_KEY` is set and fails the restore if the cache is missing. GitHub evicts caches that go unused for seven days. A maintainer must recreate an evicted cache from the default branch.
 - On macOS, `PROVE=1` stops before seeding faults while gateway isolation fails. Use `--leg faults` to diagnose the seeded assertions.

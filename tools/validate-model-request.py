@@ -9,6 +9,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'services/gateway'))
+from gateway_request_policy import parse_model_request_json
 from gateway_reservations import validate_generation
 from model_access import MODEL_ACCESS, upstream_model
 
@@ -26,7 +27,7 @@ try:
         raise ValueError('Unknown access route; inspect dungeness providers --details')
     if args.operation not in MODEL_ACCESS[args.provider]['routes']:
         raise ValueError('Operation is not supported by the selected access route')
-    payload = json.loads(args.request.read_text())
+    payload = parse_model_request_json(args.request.read_text())
     if not isinstance(payload, dict):
         raise ValueError('Request must be a JSON object')
     schedule = yaml.safe_load(args.pricing.read_text())
