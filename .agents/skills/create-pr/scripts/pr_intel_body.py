@@ -441,7 +441,6 @@ def _verify_tldr_prefix(body: str, expected_table: str) -> tuple[int | None, lis
 def _has_top_level_heading(body: str, heading: str) -> bool:
     """Return True if `## <heading>` appears outside fenced code blocks, HTML comments, and `<details>`."""
     heading_re = re.compile(rf"^[ ]{{0,3}}##[ \t]+{re.escape(heading)}[ \t]*$")
-    token_re = re.compile(r"<!--|-->|</?details\b[^>]*>", re.I)
     fence_char = ""
     fence_len = 0
     in_comment = False
@@ -461,18 +460,48 @@ def _has_top_level_heading(body: str, heading: str) -> bool:
             if details_depth == 0 and heading_re.match(raw):
                 return True
         masked = re.sub(r"`[^`]*`", "", raw)
-        for tok in token_re.findall(masked):
-            low = tok.lower()
+        low_line = masked.lower()
+        pos = 0
+        while pos < len(low_line):
             if in_comment:
-                if low == "-->":
-                    in_comment = False
-            elif low == "<!--":
+                end = low_line.find("-->", pos)
+                if end == -1:
+                    break
+                in_comment = False
+                pos = end + 3
+                continue
+            candidates = []
+            for marker, kind in (("<!--", "comment"), ("<details", "open"), ("</details", "close")):
+                idx = low_line.find(marker, pos)
+                if idx != -1:
+                    candidates.append((idx, marker, kind))
+            if not candidates:
+                break
+            idx, marker, kind = min(candidates)
+            if kind == "comment":
                 in_comment = True
-            elif low.startswith("</details"):
-                if details_depth > 0:
-                    details_depth -= 1
+                pos = idx + 4
+            elif kind == "open":
+                after = idx + len(marker)
+                if after < len(low_line) and low_line[after] in " \t>/":
+                    gt = low_line.find(">", after)
+                    if gt == -1:
+                        break
+                    details_depth += 1
+                    pos = gt + 1
+                else:
+                    pos = after
             else:
-                details_depth += 1
+                after = idx + len(marker)
+                if after < len(low_line) and low_line[after] in " \t>":
+                    gt = low_line.find(">", after)
+                    if gt == -1:
+                        break
+                    if details_depth > 0:
+                        details_depth -= 1
+                    pos = gt + 1
+                else:
+                    pos = after
     return False
 
 

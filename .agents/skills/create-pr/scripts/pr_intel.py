@@ -183,11 +183,11 @@ def format_full_markdown_report(report: dict[str, Any]) -> str:
         out.append(f"- ⚠️ **Bundled scope detected:** {'; '.join(report['tier']['bundled_reasons'])} (use `## N · <change>` blocks)")
     out.extend([
         "",
-        "## 1. Scope Table & Tier Callout (paste into `## TL;DR`)",
-        "",
-        report["markdown"]["area_table"],
+        "## 1. Tier Callout & Scope Table (paste directly under `## TL;DR`)",
         "",
         report["markdown"]["tldr_tier"],
+        "",
+        report["markdown"]["area_table"],
         "",
         "## 2. Architecture & Backend Delta (paste/adapt into `## Architecture & backend delta`)",
         "",
