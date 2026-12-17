@@ -88,10 +88,24 @@ def validate_access_routes(entries):
     for name, config in entries.items():
         _require(_matches(r"[a-z][a-z0-9-]{0,47}", name))
         _require(isinstance(config, dict) and required <= set(config)
-                 and not set(config) - required - {"gateway_route", "models", "model_header", "transport", "project_header", "authentication_method", "error_contract"})
+                 and not set(config) - required - {
+                     "gateway_route", "models", "model_header", "transport", "project_header",
+                     "authentication_method", "error_contract", "execution_scope", "client_auth",
+                     "request_profile", "forced_accept", "max_requests", "allow_bounded_requests",
+                 })
         if "authentication_method" in config:
             _require(_matches(r"[a-z][a-z0-9-]{0,47}", config["authentication_method"]))
         _require(config.get("error_contract", "legacy") in ("legacy", "anthropic", "openai", "typesafe"))
+        _require(config.get("execution_scope", "any") in ("any", "local_package"))
+        _require(config.get("client_auth", "none") in ("none", "run_key"))
+        _require(config.get("request_profile", "standard") in ("standard", "openai-oauth"))
+        if "forced_accept" in config:
+            accept = config["forced_accept"]
+            _require(_text(accept) and bool(accept) and not any(c.isspace() for c in accept))
+        if "max_requests" in config:
+            _require(type(config["max_requests"]) is int and config["max_requests"] >= 1)
+        if "allow_bounded_requests" in config:
+            _require(type(config["allow_bounded_requests"]) is bool)
         url = config["upstream_default"]
         _require(_text(url) and bool(url) and " " not in url and "\\" not in url)
         parsed = urlsplit(url)
@@ -124,6 +138,41 @@ def validate_access_routes(entries):
             _matches(r"[a-z][a-z0-9_-]*", header) and header not in TRANSPORT_HEADERS
             for header in headers))
         _authentication(config["authentication"])
+        local_only_keys = {"client_auth", "request_profile", "forced_accept", "max_requests", "allow_bounded_requests"}
+        if (name == "openai-oauth"
+                or alias == "openai-oauth"
+                or config.get("execution_scope") == "local_package"
+                or config.get("authentication_method") == "openai-oauth-token"
+                or (local_only_keys & set(config))):
+            source = config["authentication"]["sources"][0]
+            auth_header = source["headers"].get("authorization")
+            expires_spec = source.get("expires_at")
+            _require(
+                name == "openai-oauth"
+                and alias == "openai-oauth"
+                and config.get("authentication_method") == "openai-oauth-token"
+                and config.get("execution_scope") == "local_package"
+                and config.get("client_auth") == "run_key"
+                and config.get("request_profile") == "openai-oauth"
+                and config.get("forced_accept") == "text/event-stream"
+                and config.get("max_requests") == 1
+                and config.get("allow_bounded_requests") is False
+                and config["routes"] == ["responses"]
+                and config["upstream_default"] == "https://api.openai.com/v1"
+                and config["passthrough"] == []
+                and config["billed"] is False
+                and config["usage_parser"] == "openai"
+                and config.get("error_contract") == "openai"
+                and isinstance(config.get("models"), dict) and bool(config["models"])
+                and len(config["authentication"]["sources"]) == 1
+                and set(source["headers"]) == {"authorization"}
+                and isinstance(auth_header, dict)
+                and set(auth_header) == {"env", "prefix"}
+                and auth_header["prefix"] == "Bearer "
+                and isinstance(expires_spec, dict)
+                and set(expires_spec) == {"env"}
+                and auth_header["env"] != expires_spec["env"]
+            )
         if "project_header" in config:
             # Vertex's project is caller-owned account configuration. Only a
             # trusted authentication header may supply this single path segment.

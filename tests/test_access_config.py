@@ -65,6 +65,17 @@ class AccessConfigurationTests(unittest.TestCase):
             ("model_header", "host"),
             ("model_header", "openai-beta"),
             ("project_header", "authorization"),
+            ("execution_scope", "remote-only"),
+            ("execution_scope", "local_package"),
+            ("client_auth", "cookie"),
+            ("client_auth", "run_key"),
+            ("request_profile", "arbitrary-profile"),
+            ("forced_accept", "text/event-stream\r\nX-Inject: 1"),
+            ("max_requests", 0),
+            ("max_requests", 5),
+            ("max_requests", True),
+            ("allow_bounded_requests", "false"),
+            ("allow_bounded_requests", False),
         ]
         for key, value in changes:
             with self.subTest(key=key, value=value):
@@ -73,6 +84,44 @@ class AccessConfigurationTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as error:
                     self.load(document)
                 self.assertNotIn("private-sentinel", str(error.exception))
+        oauth_keys = ("authentication_method", "execution_scope", "client_auth", "request_profile",
+                      "forced_accept", "max_requests", "allow_bounded_requests")
+        for drop_key in oauth_keys:
+            with self.subTest(drop_oauth_key=drop_key):
+                document = copy.deepcopy(self.document)
+                del document["access_routes"]["openai-oauth"][drop_key]
+                with self.assertRaises(ValueError):
+                    self.load(document)
+        document = copy.deepcopy(self.document)
+        for drop_key in oauth_keys:
+            del document["access_routes"]["openai-oauth"][drop_key]
+        with self.assertRaises(ValueError):
+            self.load(document)
+        for mutate in (
+            lambda c: c.__setitem__("upstream_default", "https://other.invalid/v1"),
+            lambda c: c["authentication"]["sources"][0].pop("expires_at"),
+            lambda c: c["authentication"].__setitem__("sources", []),
+            lambda c: c["authentication"]["sources"][0]["headers"]["authorization"].pop("prefix"),
+            lambda c: c["authentication"]["sources"][0].__setitem__("expires_at", {"literal": "2099-01-01T00:00:00Z"}),
+            lambda c: c.__setitem__("usage_parser", "anthropic"),
+            lambda c: c.pop("models"),
+            lambda c: c["authentication"]["sources"][0].__setitem__("expires_at", {"env": "OPENAI_OAUTH_ACCESS_TOKEN"}),
+            lambda c: c["authentication"]["sources"][0]["expires_at"].__setitem__("prefix", "expiry="),
+            lambda c: c.__setitem__("gateway_route", "renamed-oauth"),
+        ):
+            document = copy.deepcopy(self.document)
+            mutate(document["access_routes"]["openai-oauth"])
+            with self.assertRaises(ValueError):
+                self.load(document)
+        renamed = copy.deepcopy(self.document)
+        renamed["access_routes"]["renamed-oauth"] = renamed["access_routes"].pop("openai-oauth")
+        with self.assertRaises(ValueError):
+            self.load(renamed)
+        hijacked = copy.deepcopy(self.document)
+        del hijacked["access_routes"]["openai-oauth"]
+        hijacked["access_routes"]["openai"]["gateway_route"] = "openai-oauth"
+        with self.assertRaises(ValueError):
+            self.load(hijacked)
 
     def test_model_mapping_and_alias_are_configuration(self):
         config = copy.deepcopy(self.document["access_routes"]["openai"])

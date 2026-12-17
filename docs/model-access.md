@@ -66,6 +66,7 @@ The gateway ships built-in and configured access routes in
 | --- | --- | --- |
 | OpenAI API — API key | `openai` | OpenAI API key |
 | ChatGPT Codex — account access | `openai-chatgpt` | Temporary ChatGPT access token and account ID |
+| OpenAI OAuth — local package account subscription | `openai-oauth` | OpenAI OAuth access token and expiry |
 | Anthropic API — API key | `anthropic` | Anthropic API key |
 | Claude on Bedrock — native Messages | `amazon-bedrock-claude` | Bedrock API key or host-generated short-term token |
 | OpenAI on Bedrock — native Responses | `amazon-bedrock-runtime` | Bedrock API key or host-generated short-term token |
@@ -125,17 +126,38 @@ harness.
 | Route (`provider`) | Private caller input | Protocol |
 | --- | --- | --- |
 | `openai-chatgpt` | `DUNGENESS_CODEX_AUTH_FILE`: private JSON with `tokens.access_token` and `tokens.account_id` | Responses and compaction |
+| `openai-oauth` | `TESTBED_OPENAI_OAUTH_ACCESS_TOKEN` and `TESTBED_OPENAI_OAUTH_ACCESS_TOKEN_EXPIRES_AT` | Streaming Responses |
 | `claude-subscription` | `TESTBED_CLAUDE_ACCESS_TOKEN` and `TESTBED_CLAUDE_ACCESS_TOKEN_EXPIRES_AT` | Messages and token counting |
 
 Use the actual expiry supplied by the login flow; do not invent a future expiry
 to pass validation. Expiry is checked only where the recipe declares it.
-ChatGPT's recipe has no expiry field: the caller supplies valid access and
+The Codex account recipe has no expiry field: the caller supplies valid access and
 upstream authentication errors stop model access. No route silently refreshes,
 chooses another account or falls back to an API key.
 
 Google access uses `google` (Gemini API key) and `google-vertex` (Cloud OAuth);
 both use API billing, and Google subscription access is not supported. See
 [Google routes](integrating-model-access.md#installed-google-routes).
+
+### OpenAI OAuth route
+
+Use `openai-oauth` as the sole provider with `gpt-6.2-sol` in a local
+`dungeness run-package` spec. Supply the OpenAI account subscription token and
+its ISO 8601 expiry through the package runner's private credential inputs. The
+gateway sends at most one request to `https://api.openai.com/v1/responses`.
+Supply `stream: true`, `store: false` and an explicit array of text messages.
+Use `instructions` or a developer message for guidance.
+
+Use the supplied `OPENAI_BASE_URL` and `OPENAI_API_KEY` in the harness. The key
+authenticates the harness to this run's gateway. Only the gateway can read the
+OpenAI OAuth bearer. The harness stays on the internal network, and the gateway
+uses a separate egress network created for the run.
+
+The route records normalized reference costs for comparison. OpenAI accounts for
+the request against the user's OpenAI account subscription. An in-flight
+response can exceed the reference budget because this endpoint does not accept
+`max_output_tokens`.
+[Responses API preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
 
 ### Claude session route
 

@@ -11,6 +11,8 @@ from model_access import upstream_model, validate_upstream_settings, ACCESS_SELE
 from access_selection import selection_evidence
 import os
 from pathlib import Path
+import re
+from secrets import compare_digest
 import time
 from typing import Any
 
@@ -46,7 +48,7 @@ from gateway_pricing import (
     request_pricing_rates,
     request_usd,
 )
-from gateway_request_policy import validate_model_headers, validate_model_request, validate_model_transport
+from gateway_request_policy import parse_model_request_json, validate_model_headers, validate_model_request, validate_model_transport
 from gateway_usage import (
     METRICS,
     UsageLedger,
@@ -83,6 +85,23 @@ async def close_upstream(upstream):
             await upstream.aclose()
     except (TimeoutError, httpx.HTTPError):
         log_event("model_upstream_close_incomplete")
+
+
+def _redact_json_value(value, secret_filter):
+    if isinstance(value, str):
+        return secret_filter.feed(value.encode(), final=True).decode("utf-8", errors="replace")
+    if isinstance(value, dict):
+        return {
+            _redact_json_value(k, secret_filter): _redact_json_value(v, secret_filter)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_json_value(item, secret_filter) for item in value]
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        raw = str(value).encode()
+        if secret_filter.feed(raw, final=True) != raw:
+            return "[REDACTED]"
+    return value
 
 
 def transport_failure_category(error: BaseException) -> str:
@@ -213,6 +232,11 @@ class Gateway:
         if os.environ.get("DUNGENESS_REQUIRE_MODEL_ALLOWLIST") == "1" and not pairs:
             raise ValueError("Hosted command gateway requires an explicit model allowlist")
         self.allowed_models = {tuple(pair) for pair in pairs} if pairs else None
+        self.local_openai_oauth = os.environ.get("DUNGENESS_LOCAL_OPENAI_OAUTH") == "1"
+        self.openai_oauth_gateway_key = os.environ.get("DUNGENESS_OPENAI_OAUTH_GATEWAY_KEY", "")
+        only_run_key_routes = bool(pairs) and all(MODEL_PROVIDERS.get(provider, {}).get("client_auth") == "run_key" for provider, _ in pairs)
+        if self.local_openai_oauth or only_run_key_routes:
+            self._validate_local_run_key_config(pairs)
         if ACCESS_SELECTION:
             if not pairs or set(ACCESS_SELECTION) - {provider for provider, _ in pairs}:
                 raise ValueError("Selected model access requires a matching model allowlist.")
@@ -238,19 +262,47 @@ class Gateway:
     async def fetch(self, url, options=None, request_id="internal"):
         raise ValueError("External web search and fetch are disabled.")
 
+    def _validate_local_run_key_config(self, pairs: list[list[str]] | None) -> None:
+        pairs = pairs or []
+        route = MODEL_PROVIDERS.get(pairs[0][0], {}) if len(pairs) == 1 else {}
+        checks = (
+            (self.local_openai_oauth, "DUNGENESS_LOCAL_OPENAI_OAUTH=1 is required"),
+            (len(pairs) == 1 and route.get("client_auth") == "run_key", "allowlist must contain one run-key route"),
+            (re.fullmatch(r"[A-Za-z0-9_-]{32,128}", self.openai_oauth_gateway_key) is not None,
+             "missing or invalid run gateway key"),
+            (self.ledger.limits["model_requests"] == route.get("max_requests", 1), "model request limit mismatch"),
+            (self.ledger.max_parallel_requests == 1, "parallel requests must be 1"),
+            (bool(os.environ.get("DUNGENESS_CREDENTIALS_FILE")), "credentials file is required"),
+            (os.environ.get("DUNGENESS_BOUNDED_REQUESTS") != "1", "bounded requests must be disabled"),
+            (not os.environ.get("DUNGENESS_MODEL_HTTPS_PROXY"), "model proxy is not allowed"),
+        )
+        for ok, reason in checks:
+            if not ok:
+                raise ValueError(f"Invalid local OpenAI OAuth gateway configuration: {reason}.")
+
     async def admit_model(self, provider: str, request: Request, operation: str, path_model: str | None = None) -> dict:
         request.state.upstream_request_sent = False
+        config = MODEL_PROVIDERS[provider]
+        if config.get("client_auth") == "run_key":
+            if not self.local_openai_oauth:
+                raise GatewayPolicyError("local_package_required",
+                                         "OpenAI OAuth access requires the local package runner.")
+            expected = b"Bearer " + self.openai_oauth_gateway_key.encode("ascii")
+            supplied = request.headers.get("authorization", "").encode("latin-1")
+            if not compare_digest(supplied, expected):
+                raise GatewayPolicyError("gateway_authentication_required",
+                                         "Use the local run's gateway key.")
+        raw_body = await request.body()
         validate_model_transport(operation, request.method, list(request.query_params.multi_items()),
-                                 await request.body())
+                                 raw_body)
         validate_model_headers(request.headers)
         try:
-            payload = await request.json()
+            payload = parse_model_request_json(raw_body)
         except (ValueError, UnicodeError, RecursionError) as error:
             raise ValueError("model request body must be valid JSON") from error
         # Access policy is independent of command/legacy harness identity,
         # pricing mode, web budgets, and whether a model allowlist was supplied.
         validate_model_request(provider, operation, payload)
-        config = MODEL_PROVIDERS[provider]
         model = path_model if path_model is not None else payload["model"]
         request.state.model = model
         mapped_model = upstream_model(config, model)
@@ -258,6 +310,8 @@ class Gateway:
         try:
             private_values = set()
             request.state.provider_headers = provider_auth_headers(provider, private_values=private_values)
+            if config.get("client_auth") == "run_key":
+                private_values.add(self.openai_oauth_gateway_key)
             request.state.provider_private_values = private_values
             if config.get("transport", "passthrough") != "passthrough":
                 google_upstream_request(config, operation, mapped_model,
@@ -625,8 +679,8 @@ class Gateway:
             # Record how this agent composed the prompt (profile always; full
             # body only under TESTBED_CAPTURE_PROMPTS) -- lets us measure
             # cross-agent presentation bias from what actually hit the model.
-            safe_body = SecretFilter(private_values).feed(body, final=True)
-            safe_payload = json.loads(safe_body)
+            safe_payload = _redact_json_value(payload, SecretFilter(private_values)) if private_values else payload
+            safe_body = json.dumps(safe_payload, separators=(",", ":")).encode() if private_values else body
             capture_prompt(request_id, provider, normalized, model, safe_body, safe_payload)
             self.ledger.timeline(
                 {
@@ -656,7 +710,7 @@ class Gateway:
                 headers={
                     **profile_headers,
                     "content-type": "application/json",
-                    "accept": request.headers.get("accept", "application/json"),
+                    "accept": cfg.get("forced_accept") or request.headers.get("accept", "application/json"),
                     # Force uncompressed responses: we forward raw upstream bytes
                     # to the agent (only content-type, not content-encoding) and
                     # parse them for accounting, so a compressed body would be

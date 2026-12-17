@@ -24,6 +24,7 @@ def model_providers(root: Path, *, details: bool = False) -> dict:
                 "id": name,
                 "upstream": config["upstream_default"],
                 "authentication": config.get("authentication_method", name),
+                "execution_scope": config.get("execution_scope", "any"),
                 "operations": sorted(config["routes"]),
                 "credential_inputs": gateway["credential_requirements"]([name]),
             }

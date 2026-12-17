@@ -28,6 +28,7 @@ MODELS = {
     "claude-subscription": "example-model",
     "openrouter": "openai/gpt-5.6-sol",
     "openai-chatgpt": "gpt-6-astra",
+    "openai-oauth": "gpt-6.2-sol",
     "google": "gemini-4-carbon",
     "google-vertex": "gemini-4-carbon",
     "example-api": "example-model",
@@ -48,6 +49,9 @@ def request_body(provider, operation):
                 "questions": {"q": {"type": "noul", "instructions": "Is this promising?"}}}
     if operation in {"generateContent", "streamGenerateContent"}:
         return {"contents": [{"role": "user", "parts": [{"text": "solve locally"}]}]}
+    if provider == "openai-oauth":
+        return {"model": MODELS[provider], "stream": True, "store": False,
+                "input": [{"role": "user", "content": "solve locally"}]}
     payload = {"model": MODELS[provider]}
     if operation.startswith("messages") or operation == "chat/completions":
         payload["messages"] = [{"role": "user", "content": "solve locally"}]
@@ -393,6 +397,11 @@ class RequestBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 for provider, cfg in MODEL_PROVIDERS.items():
                     for operation in sorted(cfg["routes"] - {"models"}):
                         payload = request_body(provider, operation)
+                        if provider == "openai-oauth":
+                            reply = await client.post(route(provider, operation), json=payload)
+                            self.assertEqual(reply.status_code, 400, reply.text)
+                            self.assertEqual(reply.json()["diagnostic"]["code"], "local_package_required")
+                            continue
                         if operation in ("responses", "chat/completions"):
                             payload["tools"] = [{"type": "function", "name": "search_local_files",
                                                  "parameters": {"type": "object"}}] if operation == "responses" else [

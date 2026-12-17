@@ -273,6 +273,34 @@
       ],
       "usage_parser": "openai"
     },
+    "openai-oauth": {
+      "authentication_method": "openai-oauth-token",
+      "execution_scope": "local_package",
+      "client_auth": "run_key",
+      "request_profile": "openai-oauth",
+      "forced_accept": "text/event-stream",
+      "max_requests": 1,
+      "allow_bounded_requests": false,
+      "upstream_default": "https://api.openai.com/v1",
+      "upstream_env": "OPENAI_OAUTH_UPSTREAM_BASE_URL",
+      "routes": ["responses"],
+      "auth": "gateway_secret",
+      "billed": false,
+      "passthrough": [],
+      "usage_parser": "openai",
+      "error_contract": "openai",
+      "authentication": {
+        "sources": [{
+          "headers": {
+            "authorization": {"env": "OPENAI_OAUTH_ACCESS_TOKEN", "prefix": "Bearer "}
+          },
+          "expires_at": {"env": "OPENAI_OAUTH_ACCESS_TOKEN_EXPIRES_AT"}
+        }]
+      },
+      "models": {
+        "gpt-6.2-sol": {"upstream": "gpt-6.2-sol", "catalog": "openai/gpt-6.2-sol"}
+      }
+    },
     "openai-chatgpt": {
       "authentication_method": "bearer",
       "authentication": {

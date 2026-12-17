@@ -5,10 +5,18 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from gateway_usage import UsageLedger, append_jsonl_locked
+from gateway_usage import UsageLedger, append_jsonl_locked, private_directory
 
 
 class UsagePermissionsTests(unittest.TestCase):
+    def test_private_bind_mount_does_not_require_chmod(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o700)
+            with patch.object(Path, "chmod", side_effect=PermissionError("mount owner mapping")):
+                private_directory(root)
+            self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+
     def test_private_creation_and_existing_mode_repair(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
                 'MAX_SEARCHES': '0', 'MAX_FETCHES': '0', 'MAX_MODEL_REQUESTS': '10'}):
