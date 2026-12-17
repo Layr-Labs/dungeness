@@ -488,7 +488,7 @@ def check_shadow_lint_configs(root: Path, base_commit: str) -> list[str]:
                 if isinstance(tool, dict) and any(k in tool for k in ("ruff", "basedpyright", "pyright")):
                     problems.append(f"{rel}: nested pyproject.toml overrides ruff/pyright config")
     ignored_tracked = [
-        p for p in _git(root, "ls-files", "-ci", "--exclude-standard", check=False).stdout.splitlines()
+        p for p in _git(root, "ls-files", "-z", "-ci", "--exclude-standard", check=False).stdout.split("\0")
         if p.endswith(".py")
     ]
     if ignored_tracked:

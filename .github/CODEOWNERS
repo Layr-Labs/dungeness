@@ -7,3 +7,4 @@
 /.basedpyright/ @bxue-l2 @yudduy
 /pyproject.toml @bxue-l2 @yudduy
 /Makefile @bxue-l2 @yudduy
+/script/verify-runtime.py @bxue-l2 @yudduy

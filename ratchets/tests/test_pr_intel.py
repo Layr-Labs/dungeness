@@ -219,9 +219,32 @@ def cli(sub):
             p.write_text(valid.replace(area_table, f"<!--\n{area_table}\n-->"), encoding="utf-8")
             self.assertTrue(any("not hidden inside `<details>`" in e for e in pr_intel.verify_pr_body(p, report)))
 
-            # Entire ## TL;DR inside HTML comment must fail.
-            p.write_text(f"<!--\n## TL;DR\n\n{tldr_tier}\n\n{area_table}\n-->\n## Blast radius & review tier\n\n{meta_line}\n", encoding="utf-8")
-            self.assertTrue(any("Missing visible `## TL;DR`" in e for e in pr_intel.verify_pr_body(p, report)))
+            # Entire ## TL;DR inside HTML comment, CDATA, PI, or nested <details> must fail.
+            for label, hidden_body in [
+                ("comment", f"<!--\n## TL;DR\n\n{tldr_tier}\n\n{area_table}\n-->\n## Blast radius & review tier\n\n{meta_line}\n"),
+                ("cdata", f"<![CDATA[\n## TL;DR\n\n{tldr_tier}\n\n{area_table}\n]]>\n## Blast radius & review tier\n\n{meta_line}\n"),
+                ("pi", f"<?xml\n## TL;DR\n\n{tldr_tier}\n\n{area_table}\n?>\n## Blast radius & review tier\n\n{meta_line}\n"),
+                (
+                    "nested-details",
+                    f"<details><summary>Outer</summary>\n<details><summary>Inner</summary>x</details>\n"
+                    f"## TL;DR\n\n{tldr_tier}\n\n{area_table}\n</details>\n## Blast radius & review tier\n\n{meta_line}\n",
+                ),
+            ]:
+                with self.subTest(hidden=label):
+                    p.write_text(hidden_body, encoding="utf-8")
+                    errs = pr_intel.verify_pr_body(p, report)
+                    self.assertTrue(any("Missing visible `## TL;DR`" in e for e in errs), errs)
+
+            # Honest prose with backticked `<details>`, backticked `<!--`, or fenced `<!--` closed by longer fence must PASS.
+            honest_prose = (
+                f"## TL;DR\n\nMentions `<!--` in inline code.\n\n- {tldr_tier}\n\n{area_table}\n\n"
+                "## Limitations\n\nKeep bulky tables inside `<details>` blocks.\n\n"
+                "```markdown\n<!-- example comment\n````\n\n"
+                f"## Related docs\n\n{docs_block}\n\n"
+                f"## Blast radius & review tier\n\n{meta_line}\n"
+            )
+            p.write_text(honest_prose, encoding="utf-8")
+            self.assertEqual(pr_intel.verify_pr_body(p, report), [])
 
             # Table and tier inside fenced code block must fail.
             fenced = (

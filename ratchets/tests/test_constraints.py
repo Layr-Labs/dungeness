@@ -131,21 +131,27 @@ jobs:
         ):
             self.assertTrue(constraints.check_pyright_config(base, mutated), mutated)
 
-        # Shadow config files, nested pyproject.toml, .ignore, and .gitignore hiding tracked .py must fail.
+        # Shadow config files, nested pyproject.toml, .ignore, and .gitignore hiding tracked (including non-ASCII) .py must fail.
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             _init_git_repo(repo)
             (repo / "src").mkdir()
             (repo / "src" / "a.py").write_text("x = 1\n")
+            (repo / "src" / "café.py").write_text("y = 2\n")
             _git_commit_all(repo, "base")
             self.assertEqual(constraints.check_shadow_lint_configs(repo, "HEAD"), [])
             (repo / "src" / "ruff.toml").write_text('include = []\n')
             (repo / "src" / "pyproject.toml").write_text('[tool.ruff.lint]\nselect = ["E9"]\n')
             (repo / "pyrightconfig.json").write_text('{"ignore": ["**"]}\n')
             (repo / ".ignore").write_text("src/\n")
-            (repo / ".gitignore").write_text("src/\n")
+            (repo / ".gitignore").write_text("src/café.py\n")
             shadow = constraints.check_shadow_lint_configs(repo, "HEAD")
             self.assertEqual(len(shadow), 5, shadow)
+            self.assertTrue(any("src/ruff.toml" in s for s in shadow), shadow)
+            self.assertTrue(any("src/pyproject.toml" in s for s in shadow), shadow)
+            self.assertTrue(any("pyrightconfig.json" in s for s in shadow), shadow)
+            self.assertTrue(any(".ignore" in s for s in shadow), shadow)
+            self.assertTrue(any("café.py" in s for s in shadow), shadow)
 
     def test_pyright_baseline_ratchet_per_file_and_code(self):
         base = json.dumps({"files": {"a.py": [{"code": "e1"}, {"code": "e2"}]}})
