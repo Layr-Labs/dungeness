@@ -369,20 +369,29 @@ def summarize_pr_tier_overrides(prs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _split_ascii_lines(text: str) -> list[str]:
+    """Split on LF/CR only (matching CommonMark/GitHub), never U+2028/U+2029."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
+def _is_ascii_blank(line: str) -> bool:
+    return line.strip(" \t") == ""
+
+
 def _verify_tldr_prefix(body: str, expected_table: str) -> tuple[int | None, list[str]]:
     """Require the PR body to open directly with `## TL;DR`, one `**Review tier:**` line
-    (no `<` characters), and the exact unindented generated Scope table — so nothing
-    author-written can precede or hide them in GitHub's renderer."""
+    (no `<` characters), a blank line, and the exact unindented generated Scope table
+    followed by a blank line or EOF."""
     errors: list[str] = []
-    lines = body.splitlines()
+    lines = _split_ascii_lines(body)
     n = len(lines)
     i = 0
-    while i < n and not lines[i].strip():
+    while i < n and _is_ascii_blank(lines[i]):
         i += 1
-    if i >= n or not re.match(r"^[ ]{0,3}##\s+TL;DR[ \t]*$", lines[i]):
+    if i >= n or not re.match(r"^[ ]{0,3}##[ \t]+TL;DR[ \t]*$", lines[i]):
         return None, ["PR body must begin directly with `## TL;DR` (no preceding prose, HTML, or comments)."]
     i += 1
-    while i < n and not lines[i].strip():
+    while i < n and _is_ascii_blank(lines[i]):
         i += 1
     if i >= n:
         return None, ["Missing `**Review tier:**` line directly under `## TL;DR`."]
@@ -390,7 +399,7 @@ def _verify_tldr_prefix(body: str, expected_table: str) -> tuple[int | None, lis
     if "<" in tier_line:
         return None, ["`**Review tier:**` line directly under `## TL;DR` must not contain raw `<` HTML."]
     lead_match = re.match(
-        r"^[ ]{0,3}(?:[-*>]\s+)*\*\*Review tier:\*\*\s*\*{0,2}\s*Tier\s+([123])\b",
+        r"^[ ]{0,3}(?:[-*>][ \t]+)*\*\*Review tier:\*\*[ \t]*\*{0,2}[ \t]*Tier[ \t]+([123])\b",
         tier_line,
         re.I,
     )
@@ -399,23 +408,29 @@ def _verify_tldr_prefix(body: str, expected_table: str) -> tuple[int | None, lis
     declared_tier = int(lead_match.group(1))
     i += 1
     saw_blank = False
-    while i < n and not lines[i].strip():
+    while i < n and _is_ascii_blank(lines[i]):
         saw_blank = True
         i += 1
     if not saw_blank:
         errors.append("Require a blank line between `**Review tier:**` and the generated Scope table.")
     expected_rows = (
-        [row.strip() for row in expected_table.strip().splitlines() if row.strip()] if expected_table else []
+        [row.strip(" \t") for row in _split_ascii_lines(expected_table) if not _is_ascii_blank(row)]
+        if expected_table
+        else []
     )
     if expected_rows:
         actual_slice = lines[i : i + len(expected_rows)]
+        after_idx = i + len(expected_rows)
+        ended_cleanly = after_idx >= n or _is_ascii_blank(lines[after_idx])
         table_ok = len(actual_slice) == len(expected_rows) and all(
-            row.rstrip() == exp for row, exp in zip(actual_slice, expected_rows)
+            row.rstrip(" \t") == exp for row, exp in zip(actual_slice, expected_rows)
         )
         if not table_ok:
             errors.append(
                 "Generated `| Area | Changed? |` scope table must appear verbatim and unindented immediately after `**Review tier:**` under `## TL;DR`."
             )
+        elif not ended_cleanly:
+            errors.append("Require a blank line (or end of file) directly after the generated Scope table.")
     elif i >= n or not lines[i].startswith("| Area | Changed? |"):
         errors.append(
             "Generated `| Area | Changed? |` scope table must appear directly after `**Review tier:**` under `## TL;DR`."
@@ -424,23 +439,40 @@ def _verify_tldr_prefix(body: str, expected_table: str) -> tuple[int | None, lis
 
 
 def _has_top_level_heading(body: str, heading: str) -> bool:
-    """Return True if `## <heading>` appears outside fenced code blocks."""
-    heading_re = re.compile(rf"^[ ]{{0,3}}##\s+{re.escape(heading)}[ \t]*$")
+    """Return True if `## <heading>` appears outside fenced code blocks, HTML comments, and `<details>`."""
+    heading_re = re.compile(rf"^[ ]{{0,3}}##[ \t]+{re.escape(heading)}[ \t]*$")
+    token_re = re.compile(r"<!--|-->|</?details\b[^>]*>", re.I)
     fence_char = ""
     fence_len = 0
-    for raw in body.splitlines():
-        if not fence_char:
+    in_comment = False
+    details_depth = 0
+    for raw in _split_ascii_lines(body):
+        if fence_char:
+            if re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", raw):
+                fence_char = ""
+                fence_len = 0
+            continue
+        if not in_comment:
             m_open = re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", raw)
             if m_open and not (m_open.group(1)[0] == "`" and "`" in m_open.group(2)):
                 fence_char = m_open.group(1)[0]
                 fence_len = len(m_open.group(1))
                 continue
-            if heading_re.match(raw):
+            if details_depth == 0 and heading_re.match(raw):
                 return True
-        else:
-            if re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", raw):
-                fence_char = ""
-                fence_len = 0
+        masked = re.sub(r"`[^`]*`", "", raw)
+        for tok in token_re.findall(masked):
+            low = tok.lower()
+            if in_comment:
+                if low == "-->":
+                    in_comment = False
+            elif low == "<!--":
+                in_comment = True
+            elif low.startswith("</details"):
+                if details_depth > 0:
+                    details_depth -= 1
+            else:
+                details_depth += 1
     return False
 
 

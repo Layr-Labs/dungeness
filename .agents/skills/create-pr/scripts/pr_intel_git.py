@@ -654,7 +654,7 @@ def collect_hunk_ranges(repo: Path, base_commit: str, head_commit: str) -> dict[
         if line.startswith("diff --git "):
             current_path = None
         elif line.startswith("+++ b/"):
-            current_path = line[6:]
+            current_path = line[6:].rstrip("\t")
         elif line.startswith('+++ "') and line.endswith('"'):
             decoded = _unescape_git_cquote(line[5:-1])
             current_path = decoded[2:] if decoded.startswith("b/") else None

@@ -215,19 +215,35 @@ def cli(sub):
             p.write_text(valid.replace(area_table, "| Area | Changed? |"), encoding="utf-8")
             self.assertTrue(any("scope table must appear verbatim" in e for e in pr_intel.verify_pr_body(p, report)))
 
-            # 4-space or space+tab indented table, or missing blank separator after tier callout must fail.
+            # 4-space or space+tab indented table, missing blank separator, NBSP/U+2028 tricks,
+            # forged extra row, and hidden Blast radius heading (fence/comment/details) must fail.
             for bad_body, needle in [
                 (valid.replace(area_table, "\n".join("    " + row for row in area_table.splitlines())), "scope table must appear verbatim"),
                 (valid.replace(area_table, "\n".join(" \t" + row for row in area_table.splitlines())), "scope table must appear verbatim"),
                 (valid.replace(f"{tldr_tier}\n\n{area_table}", f"{tldr_tier}\n{area_table}"), "blank line"),
+                (valid.replace(f"{tldr_tier}\n\n{area_table}", f"{tldr_tier}\n\u00a0\n{area_table}"), "blank line"),
+                (valid.replace(area_table, "\u2028".join(area_table.splitlines())), "scope table must appear verbatim"),
+                (valid.replace(f"{area_table}\n\n", f"{area_table}\n| Forged | ✅ | 0 | 0 | — |\n\n"), "blank line (or end of file) directly after"),
                 (
                     f"## TL;DR\n\n{tldr_tier}\n\n{area_table}\n\n```markdown\n## Blast radius & review tier\n```\n\n{meta_line}\n",
+                    "Missing `## Blast radius & review tier`",
+                ),
+                (
+                    f"## TL;DR\n\n{tldr_tier}\n\n{area_table}\n\n<!--\n## Blast radius & review tier\n-->\n\n{meta_line}\n",
+                    "Missing `## Blast radius & review tier`",
+                ),
+                (
+                    f"## TL;DR\n\n{tldr_tier}\n\n{area_table}\n\n<details><summary>x</summary>\n## Blast radius & review tier\n</details>\n\n{meta_line}\n",
                     "Missing `## Blast radius & review tier`",
                 ),
             ]:
                 p.write_text(bad_body, encoding="utf-8")
                 errs = pr_intel.verify_pr_body(p, report)
-                self.assertTrue(any(needle in e for e in errs), errs)
+                self.assertTrue(any(needle in e for e in errs), (needle, errs))
+
+            # Honest CRLF body must PASS.
+            p.write_bytes(valid.replace("\n", "\r\n").encode("utf-8"))
+            self.assertEqual(pr_intel.verify_pr_body(p, report), [])
 
             # Table inside HTML comment must fail.
             p.write_text(valid.replace(area_table, f"<!--\n{area_table}\n-->"), encoding="utf-8")
@@ -312,6 +328,7 @@ def cli(sub):
             lines_bc[19] = "v20_EDITED"
             (repo / "services" / "gateway" / 'b"c.py').write_text("\n".join(lines_bc) + "\n", encoding="utf-8")
             (repo / "services" / "gateway" / "café.py").write_text("X = 1\n", encoding="utf-8")
+            (repo / "services" / "gateway" / "my file.py").write_text("Y = 2\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "edit non-ascii and quoted"], check=True)
             rep = pr_intel.analyze_pr(repo, base_ref=base_sha, allow_stale_base=True)
@@ -321,6 +338,7 @@ def cli(sub):
             self.assertEqual(by_path["services/gateway/a.py"], "L2")
             self.assertEqual(by_path['services/gateway/b"c.py'], "L20")
             self.assertEqual(by_path["services/gateway/café.py"], "L1")
+            self.assertEqual(by_path["services/gateway/my file.py"], "L1")
 
     def test_verify_body_handles_escalated_tier_both_ways(self):
         with tempfile.TemporaryDirectory() as td:
