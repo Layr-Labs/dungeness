@@ -1,17 +1,12 @@
 """Zero-config BASE vs HEAD architecture extractor for pr_intel."""
 from __future__ import annotations
 
-import argparse
-from collections import defaultdict
 import fnmatch
 import hashlib
 import json
-import os
 from pathlib import Path
 import posixpath
 import re
-import subprocess
-import sys
 from typing import Any
 from pr_intel_git import (
     ChangedFile,
@@ -804,5 +799,3 @@ def diff_architecture(
         "flagged_env_added": sorted(flagged_env_added),
         "external_hosts_added": sorted(external_hosts_added),
     }
-
-

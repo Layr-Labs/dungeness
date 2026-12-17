@@ -4,15 +4,15 @@ Keep every prose section short, plain, and non-repetitive. Keep all 8 level-2 he
 
 ## TL;DR
 
+**Review tier:** {Paste exact 1-line Review tier callout from `pr_intel.py` directly here.}
+
+{Paste exact `| Area | Changed? | Files | Hand +/- | Generated +/- |` table from `pr_intel.py` directly visible here.}
+
 {2-4 short sentences: what users or operators can now do, what came before, and the single caveat that affects reviewer trust.}
 
 **What to review first:**
 - {Highest-risk file or invariant to check first.}
 - {Second concrete thing to scrutinize (omit if only one).}
-
-**Review tier:** {Paste exact 1-line Review tier callout from `pr_intel.py`.}
-
-{Paste exact `| Area | Changed? | Files | Hand +/- | Generated +/- |` table from `pr_intel.py` directly visible here.}
 
 ## Before and after
 

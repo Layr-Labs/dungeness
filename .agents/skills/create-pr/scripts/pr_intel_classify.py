@@ -1,17 +1,12 @@
 """Observatory/CODEOWNERS enrichment, test inventory, and review-tier classifier for pr_intel."""
 from __future__ import annotations
 
-import argparse
 from collections import defaultdict
 import fnmatch
-import hashlib
 import json
-import os
 from pathlib import Path
 import posixpath
 import re
-import subprocess
-import sys
 from typing import Any
 from pr_intel_git import (
     CRITICAL_AUTH_PATTERNS,
@@ -741,5 +736,3 @@ def classify_magnitude_and_tier(
             "gen_deleted": gen_deleted,
         },
     }
-
-

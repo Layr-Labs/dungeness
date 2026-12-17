@@ -29,15 +29,11 @@ or repository-specific setup, while automatically enriching results when an
 
 from __future__ import annotations
 
-import argparse
 import fnmatch
-import hashlib
 import json
-import os
 import posixpath
 import re
 import subprocess
-import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -563,30 +559,49 @@ def collect_changed_files(
     head_commit: str,
     repo_config: dict[str, Any] | None = None,
 ) -> list[ChangedFile]:
-    status_res = run_git(repo, "diff", "--name-status", "-M", base_commit, head_commit)
+    status_res = run_git(repo, "diff", "--name-status", "-z", "-M", base_commit, head_commit)
     status_map: dict[str, tuple[str, str | None]] = {}
-    for line in status_res.stdout.splitlines():
-        if not line.strip():
+    tokens = status_res.stdout.split("\0")
+    idx = 0
+    while idx < len(tokens):
+        raw_status = tokens[idx]
+        if not raw_status:
+            idx += 1
             continue
-        parts = line.split("\t")
-        code = parts[0][0]
-        if code == "R" and len(parts) >= 3:
-            old_p, new_p = parts[1], parts[2]
-            status_map[new_p] = ("R", old_p)
-        elif len(parts) >= 2:
-            status_map[parts[1]] = (code, None)
+        code = raw_status[0]
+        if code in ("R", "C") and idx + 2 < len(tokens):
+            old_p, new_p = tokens[idx + 1], tokens[idx + 2]
+            status_map[new_p] = (code, old_p)
+            idx += 3
+        elif idx + 1 < len(tokens):
+            status_map[tokens[idx + 1]] = (code, None)
+            idx += 2
+        else:
+            break
 
-    numstat_res = run_git(repo, "diff", "--numstat", "-M", base_commit, head_commit)
+    numstat_res = run_git(repo, "diff", "--numstat", "-z", "-M", base_commit, head_commit)
     hunks_by_path = collect_hunk_ranges(repo, base_commit, head_commit)
 
     files: list[ChangedFile] = []
-    for line in numstat_res.stdout.splitlines():
-        parts = line.split("\t")
+    ntoks = numstat_res.stdout.split("\0")
+    i = 0
+    while i < len(ntoks):
+        entry = ntoks[i]
+        if not entry:
+            i += 1
+            continue
+        parts = entry.split("\t", 2)
         if len(parts) < 3:
+            i += 1
             continue
         raw_add, raw_del, raw_path = parts[0], parts[1], parts[2]
-        # Handle git rename formatting in numstat: "dir/{old => new}/file" or "old => new"
-        path = resolve_numstat_path(raw_path)
+        if raw_path == "" and i + 2 < len(ntoks):
+            # Rename/copy in `-z` format: "<add>\t<del>\t\0<old>\0<new>\0"
+            path = ntoks[i + 2]
+            i += 3
+        else:
+            path = raw_path
+            i += 1
         is_bin = raw_add == "-" or raw_del == "-"
         added = 0 if is_bin else int(raw_add)
         deleted = 0 if is_bin else int(raw_del)
@@ -607,18 +622,8 @@ def collect_changed_files(
     return files
 
 
-def resolve_numstat_path(raw_path: str) -> str:
-    if " => " not in raw_path:
-        return raw_path
-    brace_match = re.search(r"\{([^{}]*?) => ([^{}]*?)\}", raw_path)
-    if brace_match:
-        replaced = raw_path[: brace_match.start()] + brace_match.group(2) + raw_path[brace_match.end() :]
-        return posixpath.normpath(replaced)
-    return raw_path.split(" => ", 1)[1]
-
-
 def collect_hunk_ranges(repo: Path, base_commit: str, head_commit: str) -> dict[str, list[tuple[int, int]]]:
-    diff_res = run_git(repo, "diff", "-U0", "-M", base_commit, head_commit)
+    diff_res = run_git(repo, "-c", "core.quotepath=off", "diff", "-U0", "-M", base_commit, head_commit)
     ranges: dict[str, list[tuple[int, int]]] = defaultdict(list)
     current_path: str | None = None
     hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -638,5 +643,3 @@ def collect_hunk_ranges(repo: Path, base_commit: str, head_commit: str) -> dict[
                 else:
                     ranges[current_path].append((start, start + count - 1))
     return dict(ranges)
-
-

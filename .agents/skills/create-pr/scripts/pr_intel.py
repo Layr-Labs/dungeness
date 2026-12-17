@@ -5,14 +5,9 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
-import fnmatch
-import hashlib
 import json
-import os
 from pathlib import Path
-import posixpath
 import re
-import subprocess
 import sys
 from typing import Any
 
@@ -55,7 +50,6 @@ from pr_intel_classify import (
     inspect_repo_observatory,
 )
 from pr_intel_body import (
-    _strip_hidden_markdown,
     build_arch_delta_markdown,
     build_area_table_markdown,
     build_blast_radius_markdown,

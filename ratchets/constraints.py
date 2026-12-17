@@ -469,7 +469,9 @@ def check_pyright_config(base: str | None, head: str | None) -> list[str]:
 
 
 def check_shadow_lint_configs(root: Path, base_commit: str) -> list[str]:
-    base_tracked = set(_git(root, "ls-tree", "-r", "--name-only", base_commit, check=False).stdout.splitlines())
+    base_tracked = {
+        p for p in _git(root, "ls-tree", "-r", "-z", "--name-only", base_commit, check=False).stdout.split("\0") if p
+    }
     problems: list[str] = []
     root_res = root.resolve()
     for dirpath, dirnames, filenames in os.walk(root_res, followlinks=False):
@@ -829,7 +831,13 @@ def evaluate_split(root: Path, base_ref: str) -> tuple[list[str], list[str]]:
             loosenings.append(f"{rel}: guarded gate file was deleted")
 
     # 2. GitHub workflows cannot loosen
-    wf_list = _git(root, "ls-tree", "-r", "--name-only", base_commit, ".github/workflows", check=False).stdout.splitlines()
+    wf_list = [
+        p
+        for p in _git(
+            root, "ls-tree", "-r", "-z", "--name-only", base_commit, ".github/workflows", check=False
+        ).stdout.split("\0")
+        if p
+    ]
     for wf in sorted(set(wf_list)):
         if wf.endswith((".yml", ".yaml")):
             loosenings.extend(check_workflow(wf, git_show(root, base_commit, wf), read_working(wf)))

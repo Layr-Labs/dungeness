@@ -98,6 +98,25 @@ jobs:
         )
         self.assertTrue(constraints.check_workflow(".github/workflows/ratchet.yml", real_ratchet, removed_step))
 
+    def test_non_ascii_workflow_path_is_checked(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_git_repo(repo)
+            wf_dir = repo / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            wf = wf_dir / "déploy.yml"
+            wf.write_text(
+                "name: Deploy\non:\n  pull_request:\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make lint\n",
+                encoding="utf-8",
+            )
+            _git_commit_all(repo, "base")
+            wf.write_text(
+                "name: Deploy\non:\n  pull_request:\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n",
+                encoding="utf-8",
+            )
+            _, loose = constraints.evaluate_split(repo, "HEAD")
+            self.assertTrue(any("déploy.yml" in p for p in loose), loose)
+
     def test_ruff_and_pyright_config_ratchets_and_shadow_configs(self):
         base = (
             '[tool.ruff]\nexclude = []\n'

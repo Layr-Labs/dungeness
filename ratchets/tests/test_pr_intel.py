@@ -195,7 +195,7 @@ def cli(sub):
             docs_block = "\n".join(f"- {d['path']}" for d in report["related_docs"])
 
             valid = (
-                f"## TL;DR\n\nSummary.\n\n{tldr_tier}\n\n{area_table}\n\n"
+                f"## TL;DR\n\n{tldr_tier}\n\n{area_table}\n\nSummary.\n\n"
                 f"## Related docs\n\n{docs_block}\n\n"
                 f"## Blast radius & review tier\n\n{meta_line}\n"
             )
@@ -213,38 +213,42 @@ def cli(sub):
 
             # Bare table header without full generated table must fail.
             p.write_text(valid.replace(area_table, "| Area | Changed? |"), encoding="utf-8")
-            self.assertTrue(any("does not match the full generated" in e for e in pr_intel.verify_pr_body(p, report)))
+            self.assertTrue(any("scope table must appear verbatim" in e for e in pr_intel.verify_pr_body(p, report)))
+
+            # 4-space indented code block masquerading as table must fail.
+            indented_table = "\n".join("    " + row for row in area_table.splitlines())
+            p.write_text(valid.replace(area_table, indented_table), encoding="utf-8")
+            self.assertTrue(any("scope table must appear verbatim" in e for e in pr_intel.verify_pr_body(p, report)))
 
             # Table inside HTML comment must fail.
             p.write_text(valid.replace(area_table, f"<!--\n{area_table}\n-->"), encoding="utf-8")
-            self.assertTrue(any("not hidden inside `<details>`" in e for e in pr_intel.verify_pr_body(p, report)))
+            self.assertTrue(any("scope table must appear verbatim" in e for e in pr_intel.verify_pr_body(p, report)))
 
-            # Entire ## TL;DR inside HTML comment, CDATA, PI, or nested <details> must fail.
+            # Hidden/obfuscated TL;DR blocks (comments, CDATA, PI, nested details, DOCTYPE, stray backticks,
+            # tab-indented fence, escaped comment/details, comment with unmatched fence) must ALL fail.
+            block = f"## TL;DR\n\n{tldr_tier}\n\n{area_table}"
+            tail = f"\n## Blast radius & review tier\n\n{meta_line}\n"
             for label, hidden_body in [
-                ("comment", f"<!--\n## TL;DR\n\n{tldr_tier}\n\n{area_table}\n-->\n## Blast radius & review tier\n\n{meta_line}\n"),
-                ("cdata", f"<![CDATA[\n## TL;DR\n\n{tldr_tier}\n\n{area_table}\n]]>\n## Blast radius & review tier\n\n{meta_line}\n"),
-                ("pi", f"<?xml\n## TL;DR\n\n{tldr_tier}\n\n{area_table}\n?>\n## Blast radius & review tier\n\n{meta_line}\n"),
+                ("comment", f"<!--\n{block}\n-->{tail}"),
+                ("comment-with-fence", f"<!--\n```\n-->\n{block}{tail}"),
+                ("cdata", f"<![CDATA[\n{block}\n]]>{tail}"),
+                ("pi", f"<?xml\n{block}\n?>{tail}"),
+                ("doctype", f"<!DOCTYPE\n{block}\n>{tail}"),
+                ("stray-backtick-comment", f"Intro with stray ` backtick.\n\n<!--\n`\n{block}\n-->{tail}"),
+                ("tab-fence-comment", f"\t~~~\n<!--\n~~~\n{block}\n-->{tail}"),
+                ("stray-backtick-details", f"Intro with stray ` backtick.\n\n<details><summary>More ` </summary>\n\n{block}\n\n</details>{tail}"),
+                ("escaped-comment-details", f"\\<!--\n<details>\n\\-->\n{block}\n</details>{tail}"),
+                ("escaped-close-details", f"<details>\n\\</details>\n{block}\n</details>{tail}"),
+                ("indented-close-details", f"<details>\n    </details>\n{block}\n</details>{tail}"),
                 (
                     "nested-details",
-                    f"<details><summary>Outer</summary>\n<details><summary>Inner</summary>x</details>\n"
-                    f"## TL;DR\n\n{tldr_tier}\n\n{area_table}\n</details>\n## Blast radius & review tier\n\n{meta_line}\n",
+                    f"<details><summary>Outer</summary>\n<details><summary>Inner</summary>x</details>\n{block}\n</details>{tail}",
                 ),
             ]:
                 with self.subTest(hidden=label):
                     p.write_text(hidden_body, encoding="utf-8")
                     errs = pr_intel.verify_pr_body(p, report)
-                    self.assertTrue(any("Missing visible `## TL;DR`" in e for e in errs), errs)
-
-            # Honest prose with backticked `<details>`, backticked `<!--`, or fenced `<!--` closed by longer fence must PASS.
-            honest_prose = (
-                f"## TL;DR\n\nMentions `<!--` in inline code.\n\n- {tldr_tier}\n\n{area_table}\n\n"
-                "## Limitations\n\nKeep bulky tables inside `<details>` blocks.\n\n"
-                "```markdown\n<!-- example comment\n````\n\n"
-                f"## Related docs\n\n{docs_block}\n\n"
-                f"## Blast radius & review tier\n\n{meta_line}\n"
-            )
-            p.write_text(honest_prose, encoding="utf-8")
-            self.assertEqual(pr_intel.verify_pr_body(p, report), [])
+                    self.assertTrue(any("must begin directly with `## TL;DR`" in e for e in errs), errs)
 
             # Table and tier inside fenced code block must fail.
             fenced = (
@@ -253,15 +257,51 @@ def cli(sub):
             )
             p.write_text(fenced, encoding="utf-8")
             errs = pr_intel.verify_pr_body(p, report)
-            self.assertTrue(any("code fences" in e for e in errs), errs)
+            self.assertTrue(any("First non-blank line under `## TL;DR`" in e for e in errs), errs)
+
+            # Honest prose AFTER the table with unbalanced backtick, `<details>`, `<!--`, and longer closing fence must PASS.
+            honest_prose = (
+                f"## TL;DR\n\n- {tldr_tier}\n\n{area_table}\n\n"
+                "Summary mentioning `<!--` and one stray ` backtick in prose.\n\n"
+                "## Limitations\n\nKeep bulky tables inside `<details>` blocks.\n\n"
+                "```markdown\n<!-- example comment\n````\n\n"
+                f"## Related docs\n\n{docs_block}\n\n"
+                f"## Blast radius & review tier\n\n{meta_line}\n"
+            )
+            p.write_text(honest_prose, encoding="utf-8")
+            self.assertEqual(pr_intel.verify_pr_body(p, report), [])
 
             # Visible Tier 1 alongside collapsed Tier 3 must fail.
             contradictory = valid.replace(
                 tldr_tier,
-                f"**Review tier:** **Tier 1 — Auto-merge**\n<details><summary>Tier</summary>\n{tldr_tier}\n</details>",
-            )
+                "**Review tier:** **Tier 1 — Auto-merge**",
+            ) + f"\n<details><summary>Tier</summary>\n{tldr_tier}\n</details>\n"
             p.write_text(contradictory, encoding="utf-8")
-            self.assertTrue(any("must declare `Tier 3`" in e for e in pr_intel.verify_pr_body(p, report)))
+            self.assertTrue(any("declares `Tier 1`" in e for e in pr_intel.verify_pr_body(p, report)))
+
+    def test_non_ascii_and_quoted_paths_classify_critical(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / ".agents").mkdir(parents=True)
+            (repo / "services" / "gateway").mkdir(parents=True)
+            (repo / ".agents" / "pr-intel.json").write_text(
+                (ROOT / ".agents" / "pr-intel.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (repo / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+            base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            for fname in ("café.py", 'a"b.py'):
+                (repo / "services" / "gateway" / fname).write_text("X = 1\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+                subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", f"add {fname}"], check=True)
+                rep = pr_intel.analyze_pr(repo, base_ref=base_sha, allow_stale_base=True)
+                self.assertEqual(rep["tier"]["importance"], "Critical", (fname, rep["tier"]))
+                self.assertEqual(rep["tier"]["final_tier"], 3, (fname, rep["tier"]))
 
     def test_verify_body_handles_escalated_tier_both_ways(self):
         with tempfile.TemporaryDirectory() as td:
@@ -294,7 +334,7 @@ def cli(sub):
                 meta = re.search(r"<!-- pr-review-meta: .* -->", rep["markdown"]["blast_radius"]).group(0)
                 docs = "\n".join(f"- {d['path']}" for d in rep["related_docs"])
                 return (
-                    f"## TL;DR\n\nSummary.\n\n{rep['markdown']['tldr_tier']}\n\n{rep['markdown']['area_table']}\n\n"
+                    f"## TL;DR\n\n{rep['markdown']['tldr_tier']}\n\n{rep['markdown']['area_table']}\n\nSummary.\n\n"
                     f"## Related docs\n\n{docs}\n\n"
                     f"## Blast radius & review tier\n\n{meta}\n"
                 )

@@ -1,17 +1,10 @@
 """PR Markdown rendering, tier-override calibration, and body verification gate for pr_intel."""
 from __future__ import annotations
 
-import argparse
 from collections import defaultdict
-import fnmatch
-import hashlib
 import json
-import os
 from pathlib import Path
-import posixpath
 import re
-import subprocess
-import sys
 from typing import Any
 from pr_intel_git import (
     AREA_ORDER,
@@ -254,7 +247,7 @@ def build_blast_radius_markdown(
         "generated_churn": c["gen_added"] + c["gen_deleted"],
         "importance": tier_info["importance"],
         "script_floor_tier": floor_t,
-        "final_tier": final_tier_int(final_t),
+        "final_tier": int(final_t),
         "auto_merge_candidate": tier_info["auto_merge_candidate"],
         "escalation_reason": tier_info["escalation_reason"],
     }
@@ -274,10 +267,6 @@ def build_blast_radius_markdown(
         meta_comment,
     ]
     return "\n".join(lines)
-
-
-def final_tier_int(val: int) -> int:
-    return int(val)
 
 
 def build_tests_markdown(tests_inv: dict[str, Any]) -> str:
@@ -380,85 +369,60 @@ def summarize_pr_tier_overrides(prs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _strip_hidden_markdown(md: str) -> str:
-    """Strip fenced code blocks, inline code spans, HTML comments/CDATA/PI, and `<details>` blocks.
-
-    Masks fenced blocks and inline code spans before HTML stripping so backticked
-    `<details>` or `<!--` in honest prose/snippets never swallow following sections,
-    while properly tracking longer closing fences and nested `<details>` blocks.
-    """
-    lines = md.splitlines(keepends=True)
-    unfenced: list[str] = []
-    fence_char = ""
-    fence_len = 0
-    for line in lines:
-        if not fence_char:
-            m_open = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$", line.rstrip("\r\n"))
-            if m_open and not (m_open.group(1)[0] == "`" and "`" in m_open.group(2)):
-                fence_char = m_open.group(1)[0]
-                fence_len = len(m_open.group(1))
-                unfenced.append("\n")
-                continue
-            unfenced.append(line)
-        else:
-            m_close = re.match(
-                rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$",
-                line.rstrip("\r\n"),
-            )
-            unfenced.append("\n")
-            if m_close:
-                fence_char = ""
-                fence_len = 0
-    text = "".join(unfenced)
-
-    out_chars: list[str] = []
+def _verify_tldr_prefix(body: str, expected_table: str) -> tuple[int | None, list[str]]:
+    """Require the PR body to open directly with `## TL;DR`, one `**Review tier:**` line
+    (no `<` characters), and the exact unindented generated Scope table — so nothing
+    author-written can precede or hide them in GitHub's renderer."""
+    errors: list[str] = []
+    lines = body.splitlines()
+    n = len(lines)
     i = 0
-    n = len(text)
-    while i < n:
-        if text[i] == "`":
-            j = i
-            while j < n and text[j] == "`":
-                j += 1
-            tick_len = j - i
-            close = text.find("`" * tick_len, j)
-            while close != -1:
-                before_ok = close == j or text[close - 1] != "`"
-                after_ok = close + tick_len == n or text[close + tick_len] != "`"
-                if before_ok and after_ok:
-                    break
-                close = text.find("`" * tick_len, close + 1)
-            if close != -1:
-                span = text[i : close + tick_len]
-                out_chars.append("".join("\n" if ch == "\n" else " " for ch in span))
-                i = close + tick_len
-                continue
-        out_chars.append(text[i])
+    while i < n and not lines[i].strip():
         i += 1
-    text = "".join(out_chars)
-
-    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
-    text = re.sub(r"<!--.*$", "", text, flags=re.S)
-    text = re.sub(r"<!\[CDATA\[.*?\]\]>", "", text, flags=re.S)
-    text = re.sub(r"<!\[CDATA\[.*$", "", text, flags=re.S)
-    text = re.sub(r"<\?.*?\?>", "", text, flags=re.S)
-    text = re.sub(r"<\?.*$", "", text, flags=re.S)
-
-    tag_re = re.compile(r"</?details\b[^>]*>", re.I)
-    visible_parts: list[str] = []
-    depth = 0
-    pos = 0
-    for m in tag_re.finditer(text):
-        if depth == 0:
-            visible_parts.append(text[pos : m.start()])
-        if m.group(0).startswith("</"):
-            if depth > 0:
-                depth -= 1
-        else:
-            depth += 1
-        pos = m.end()
-    if depth == 0:
-        visible_parts.append(text[pos:])
-    return "".join(visible_parts)
+    if i >= n or not re.match(r"^[ ]{0,3}##\s+TL;DR[ \t]*$", lines[i]):
+        return None, ["PR body must begin directly with `## TL;DR` (no preceding prose, HTML, or comments)."]
+    i += 1
+    while i < n and not lines[i].strip():
+        i += 1
+    if i >= n:
+        return None, ["Missing `**Review tier:**` line directly under `## TL;DR`."]
+    tier_line = lines[i]
+    if "<" in tier_line:
+        return None, ["`**Review tier:**` line directly under `## TL;DR` must not contain raw `<` HTML."]
+    lead_match = re.match(
+        r"^[ ]{0,3}(?:[-*>]\s+)*\*\*Review tier:\*\*\s*\*{0,2}\s*Tier\s+([123])\b",
+        tier_line,
+        re.I,
+    )
+    if not lead_match:
+        return None, ["First non-blank line under `## TL;DR` must be the `**Review tier:**` callout."]
+    declared_tier = int(lead_match.group(1))
+    i += 1
+    while i < n and not lines[i].strip():
+        i += 1
+    expected_rows = (
+        [row.strip() for row in expected_table.strip().splitlines() if row.strip()] if expected_table else []
+    )
+    if expected_rows:
+        actual_slice = lines[i : i + len(expected_rows)]
+        table_ok = len(actual_slice) == len(expected_rows) and all(
+            not (row.startswith("\t") or row.startswith("    ")) and row.strip() == exp
+            for row, exp in zip(actual_slice, expected_rows)
+        )
+        if not table_ok:
+            errors.append(
+                "Generated `| Area | Changed? |` scope table must appear verbatim and unindented immediately after `**Review tier:**` under `## TL;DR`."
+            )
+    elif (
+        i >= n
+        or lines[i].startswith("\t")
+        or lines[i].startswith("    ")
+        or not lines[i].strip().startswith("| Area | Changed? |")
+    ):
+        errors.append(
+            "Generated `| Area | Changed? |` scope table must appear directly after `**Review tier:**` under `## TL;DR`."
+        )
+    return declared_tier, errors
 
 
 def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
@@ -467,25 +431,12 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
         return [f"PR body file does not exist: {body_path}"]
     body = body_path.read_text(encoding="utf-8", errors="replace")
 
-    # 1. Required structural headers & visible scope table directly inside `## TL;DR`
-    visible_body = _strip_hidden_markdown(body)
-    tldr_visible = extract_markdown_section(visible_body, "TL;DR")
-    if not tldr_visible:
-        errors.append("Missing visible `## TL;DR` section.")
-    else:
-        expected_table = (report.get("markdown") or {}).get("area_table") or ""
-        if expected_table:
-            norm_visible = "\n".join(line.strip() for line in tldr_visible.splitlines())
-            norm_expected = "\n".join(line.strip() for line in expected_table.strip().splitlines())
-            if norm_expected not in norm_visible:
-                if "| Area | Changed? |" not in tldr_visible:
-                    errors.append("Generated `| Area | Changed? |` scope table must be visible directly under `## TL;DR`, not hidden inside `<details>`, code fences, or HTML comments.")
-                else:
-                    errors.append("Scope table under `## TL;DR` does not match the full generated `pr_intel.py` area table.")
-        elif "| Area | Changed? |" not in tldr_visible:
-            errors.append("Generated `| Area | Changed? |` scope table must be visible directly under `## TL;DR`, not hidden inside `<details>`, code fences, or HTML comments.")
-    if not extract_markdown_section(visible_body, "Blast radius & review tier"):
-        errors.append("Missing visible `## Blast radius & review tier` section.")
+    # 1. Required prefix: `## TL;DR` -> `**Review tier:**` -> exact generated Scope table
+    expected_table = (report.get("markdown") or {}).get("area_table") or ""
+    declared_tier, prefix_errors = _verify_tldr_prefix(body, expected_table)
+    errors.extend(prefix_errors)
+    if not re.search(r"^[ ]{0,3}##\s+Blast radius & review tier[ \t]*$", body, re.M):
+        errors.append("Missing `## Blast radius & review tier` section.")
 
     # 2. Related docs completeness
     for doc in report["related_docs"]:
@@ -599,27 +550,11 @@ def verify_pr_body(body_path: Path, report: dict[str, Any]) -> list[str]:
                 errors.append(
                     f"Body escalates Tier {floor_tier} -> Tier {claimed_final} without setting `escalation_reason` in `pr-review-meta`."
                 )
-            if tldr_visible:
-                tier_lines = [
-                    line for line in tldr_visible.splitlines() if re.search(r"\*\*Review tier:\*\*", line, re.I)
-                ]
-                if len(tier_lines) != 1:
-                    errors.append(
-                        f"Visible `## TL;DR` must contain exactly one `**Review tier:**` line (found {len(tier_lines)})."
-                    )
-                else:
-                    lead_match = re.match(
-                        r"^\s*(?:[-*>]\s+)*\*\*Review tier:\*\*\s*\*{0,2}\s*Tier\s+([123])\b",
-                        tier_lines[0],
-                        re.I,
-                    )
-                    if not lead_match or int(lead_match.group(1)) != claimed_final:
-                        errors.append(
-                            f"Visible `**Review tier:**` line in `## TL;DR` must declare `Tier {claimed_final}` to match `pr-review-meta`."
-                        )
+            if declared_tier is not None and declared_tier != claimed_final:
+                errors.append(
+                    f"Visible `**Review tier:**` line under `## TL;DR` declares `Tier {declared_tier}` but `pr-review-meta` claims `Tier {claimed_final}`."
+                )
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             errors.append(f"Invalid `pr-review-meta` JSON comment: {exc}")
 
     return errors
-
-
