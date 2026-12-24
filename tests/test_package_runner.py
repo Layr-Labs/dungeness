@@ -164,13 +164,20 @@ class DockerChecks:
         self.author = author
         self.env = env
         self.output = Path(output)
+        self.tags = []
+        self.log_count = 0
+        self.dependencies = None
+        self.scratch_image = None
         self.logs = self.output / "logs"
-        self.logs.mkdir(parents=True, exist_ok=True)
+        self.logs.mkdir()
         self.created = []
         self.commands = []
         self.run_calls = []
-        self.scratch_image = None
         self.closed = False
+
+    def log(self, label, output, *, fallback=False):
+        self.log_count += 1
+        (self.logs / f"{self.log_count:03d}-{label}.log").write_text(output, encoding="utf-8")
 
     def create(self, image, argv, mounts, workdir, limit, env=None, user="10000:10000", interactive=False, network="none"):
         self.created.append({
@@ -180,10 +187,14 @@ class DockerChecks:
         return "fake-harness-container"
 
     def command(self, label, args, timeout):
+        self.log_count += 1
+        (self.logs / f"{self.log_count:03d}-{label}.log").write_text("ok\\n", encoding="utf-8")
         self.commands.append({"label": label, "args": list(args), "timeout": timeout})
         return 0, "ok"
 
     def run(self, image, argv, mounts, workdir, env=None, user="10000:10000"):
+        stage = {"/work": "candidate", "/output": "scorer"}.get(workdir, "harness")
+        self.log(stage, "ok\\n")
         self.run_calls.append({"workdir": workdir, "env": dict(env or {}), "user": user, "argv": list(argv)})
         return 0, "ok"
 
@@ -573,11 +584,13 @@ class PackageRunnerContractTests(unittest.TestCase):
             tools_dir = root / "openrsi-problems"
             tools_sha = _make_fake_tools(tools_dir)
             author, checks, _ = load_verified_tools(tools_dir, tools_sha)
+            out_dir = root / "out"
+            out_dir.mkdir()
             engine = make_final_score_engine(
                 checks,
                 author,
                 {"limits": {}},
-                root / "out",
+                out_dir,
                 final_scorer_env={"CONSENSUS_SEED_KEY": "top-secret"},
                 deadline_seconds=120,
             )

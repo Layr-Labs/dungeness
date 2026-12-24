@@ -29,6 +29,10 @@ additive changes do not require an envelope version change.
 | `model-credential-inputs-v1` | `dungeness providers --details` describes credential inputs from the registry; `dungeness.credential_access` describes and stages explicit inputs privately. Newly compiled runs include managed file-credential snapshots and cleanup. |
 | `validated-access-selection-v1` | Per-run model access choices (`provider`, or compatible `endpoint` and `authentication`) are validated against the trusted registry at compilation and gateway startup; `DUNGENESS_ACCESS_SELECTION` carries validated choices and `providers --details` exports `access_policy` with its SHA-256 digest. |
 | `google-native-protocol-v1` | Google routes (`api: google-genai`) forward native `generateContent` and `streamGenerateContent` requests and responses without OpenAI translation, preserving native parts, function calls and thought signatures. |
+| `package-runner-v1` | `dungeness run-package` validates pinned `openrsi-problem-v1` package specs, enforces host capacity without clamping, isolates the harness, and grades a frozen candidate snapshot. |
+| `package-interactive-eval-v1` | `dungeness run-package` supports opt-in interactive evaluation over `problem_internal` mediated by the gateway and host-side cancellable evaluation slots. |
+| `package-split-dev-final-v1` | `dungeness run-package` supports `--phase {all,harness,final-score}` and split dev/final evaluation (`interactive_evaluation.mode = "dev"` with non-reserved `final_scorer_env` applied strictly to final grading). |
+| `package-explicit-final-select-v1` | `POST /evaluator/select-final` verifies a candidate digest against a run-local retained passing candidate without unpacking archives in the gateway and atomically records `usage/final-submission/selection.json`. |
 
 This declaration is a compatibility interface, not a security attestation.
 Consumers must still select a trusted runtime revision and verify that the

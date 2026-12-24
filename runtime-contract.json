@@ -19,6 +19,8 @@
     "google-native-protocol-v1",
     "gateway-mediated-evaluator-v1",
     "package-runner-v1",
-    "package-interactive-eval-v1"
+    "package-interactive-eval-v1",
+    "package-split-dev-final-v1",
+    "package-explicit-final-select-v1"
   ]
 }

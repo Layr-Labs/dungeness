@@ -97,6 +97,7 @@ def instrumentation_route(path: str) -> str:
         "/status",
         "/evaluator/status",
         "/evaluator/score",
+        "/evaluator/select-final",
         "/task",
         "/metrics",
         "/internal/events",
@@ -300,6 +301,10 @@ async def evaluator_score(request: Request) -> Response:
     return await gateway.evaluator.score_response(request)
 
 
+async def evaluator_select_final(request: Request) -> Response:
+    return await gateway.evaluator.select_final_response(request)
+
+
 async def metrics(_request: Request) -> Response:
     return PlainTextResponse(
         METRICS.render(gateway.ledger), media_type="text/plain; version=0.0.4"
@@ -497,6 +502,7 @@ app = Starlette(
         Route("/status", status, methods=["GET"]),
         Route("/evaluator/status", evaluator_status, methods=["GET"]),
         Route("/evaluator/score", evaluator_score, methods=["POST"]),
+        Route("/evaluator/select-final", evaluator_select_final, methods=["POST"]),
         Route("/task", assigned_task, methods=["GET"]),
         Route("/task/files/{name}", assigned_file, methods=["GET"]),
         Route("/{problem_slug}/{release}/description", assigned_resource, methods=["GET"]),
