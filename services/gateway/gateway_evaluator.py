@@ -10,6 +10,8 @@ never unpacks untrusted archives in the credential-bearing process.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 from collections import deque
 import hashlib
 import json
@@ -30,11 +32,15 @@ from gateway_usage import (
     log_event,
     private_directory,
     private_file,
+    private_read,
+    utc_now,
 )
 
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 STATUS_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 ALLOWED_CONTENT_TYPES = frozenset({"application/octet-stream", "application/x-tar"})
+PACKAGE_DIGEST_FORMAT = "openrsi-package-files-sha256-v1"
+MAX_SELECT_FINAL_BYTES = 16 * 1024
 DEFAULT_MAX_SOURCE_BYTES = 16 * 1024 * 1024
 MAX_SOURCE_BYTES_CEILING = 32 * 1024 * 1024
 # JSON escaping can expand up to 8 MiB of valid UTF-8 source up to 6x (~48 MiB).
@@ -157,40 +163,143 @@ def _safe_relative_posix(path: str) -> str:
     return path
 
 
-def validate_and_retain_candidate(
-    usage_dir: Path, retained: Any, expected_digest: str | None
-) -> None:
-    """Verify canonical UTF-8 candidate files against their digest and persist atomically."""
+def verify_retained_candidate(
+    retained: Any, expected_digest: str | None
+) -> dict[str, Any]:
+    """Verify a retained candidate envelope against its declared digest without unpacking archives.
+
+    Supports both the legacy v1 null-delimited UTF-8 digest format (when
+    ``digest_format`` is omitted) and the canonical package runner format
+    (``openrsi-package-files-sha256-v1``).
+    """
     if not isinstance(expected_digest, str) or not SHA256_RE.fullmatch(expected_digest):
         raise ValueError("Retained candidate requires a 64-hex candidate_sha256.")
     if (
         not isinstance(retained, dict)
-        or set(retained) != {"schema_version", "candidate_sha256", "files"}
         or type(retained.get("schema_version")) is not int
         or retained["schema_version"] != 1
         or retained.get("candidate_sha256") != expected_digest
     ):
         raise ValueError("Malformed retained_candidate envelope.")
+
+    digest_format = retained.get("digest_format")
+    if digest_format is None:
+        if set(retained) != {"schema_version", "candidate_sha256", "files"}:
+            raise ValueError("Malformed retained_candidate envelope.")
+        files = retained["files"]
+        if not isinstance(files, dict) or not 0 < len(files) <= MAX_RETAINED_CANDIDATE_FILES:
+            raise ValueError("Retained candidate file count is out of bounds.")
+
+        normalized_files: dict[str, str] = {}
+        checksum = hashlib.sha256()
+        total_bytes = 0
+        for name, text in sorted(files.items()):
+            safe_name = _safe_relative_posix(name)
+            if not isinstance(text, str):
+                raise ValueError("Retained candidate content must be UTF-8 text.")
+            encoded = text.encode("utf-8")
+            total_bytes += len(encoded)
+            if total_bytes > MAX_RETAINED_CANDIDATE_BYTES:
+                raise ValueError("Retained candidate exceeds 8 MiB.")
+            checksum.update(safe_name.encode("utf-8") + b"\0" + encoded + b"\0")
+            normalized_files[safe_name] = text
+
+        if checksum.hexdigest() != expected_digest:
+            raise ValueError("Retained candidate digest does not match its files.")
+
+        return {
+            "schema_version": 1,
+            "candidate_sha256": expected_digest,
+            "files": normalized_files,
+        }
+
+    if digest_format != PACKAGE_DIGEST_FORMAT:
+        raise ValueError("Unsupported retained_candidate digest_format.")
+    allowed_keys = {
+        "schema_version",
+        "digest_format",
+        "candidate_sha256",
+        "files",
+        "files_base64",
+    }
+    if not {"schema_version", "digest_format", "candidate_sha256", "files"} <= set(retained) or (
+        set(retained) - allowed_keys
+    ):
+        raise ValueError("Malformed retained_candidate envelope.")
     files = retained["files"]
-    if not isinstance(files, dict) or not 0 < len(files) <= MAX_RETAINED_CANDIDATE_FILES:
+    files_b64 = retained.get("files_base64", {})
+    if not isinstance(files, dict) or not isinstance(files_b64, dict):
+        raise ValueError("Retained candidate files must be JSON objects.")
+    total_files = len(files) + len(files_b64)
+    if not 0 < total_files <= MAX_RETAINED_CANDIDATE_FILES:
         raise ValueError("Retained candidate file count is out of bounds.")
 
-    normalized_files: dict[str, str] = {}
-    checksum = hashlib.sha256()
+    normalized_files = {}
+    normalized_b64: dict[str, str] = {}
+    seen_lower: set[str] = set()
+    file_digests: dict[str, str] = {}
     total_bytes = 0
+
     for name, text in sorted(files.items()):
         safe_name = _safe_relative_posix(name)
+        lower = safe_name.lower()
+        if lower in seen_lower:
+            raise ValueError("Retained candidate contains duplicate or case-colliding paths.")
         if not isinstance(text, str):
             raise ValueError("Retained candidate content must be UTF-8 text.")
         encoded = text.encode("utf-8")
         total_bytes += len(encoded)
         if total_bytes > MAX_RETAINED_CANDIDATE_BYTES:
             raise ValueError("Retained candidate exceeds 8 MiB.")
-        checksum.update(safe_name.encode("utf-8") + b"\0" + encoded + b"\0")
+        seen_lower.add(lower)
         normalized_files[safe_name] = text
+        file_digests[safe_name] = hashlib.sha256(encoded).hexdigest()
 
-    if checksum.hexdigest() != expected_digest:
+    for name, b64_text in sorted(files_b64.items()):
+        safe_name = _safe_relative_posix(name)
+        lower = safe_name.lower()
+        if lower in seen_lower:
+            raise ValueError("Retained candidate contains duplicate or case-colliding paths.")
+        if not isinstance(b64_text, str):
+            raise ValueError("Retained candidate binary content must be base64 text.")
+        try:
+            decoded = base64.b64decode(b64_text, validate=True)
+        except (binascii.Error, ValueError):
+            raise ValueError("Retained candidate binary content is not valid base64.") from None
+        total_bytes += len(decoded)
+        if total_bytes > MAX_RETAINED_CANDIDATE_BYTES:
+            raise ValueError("Retained candidate exceeds 8 MiB.")
+        seen_lower.add(lower)
+        normalized_b64[safe_name] = base64.b64encode(decoded).decode("ascii")
+        file_digests[safe_name] = hashlib.sha256(decoded).hexdigest()
+
+    canonical = json.dumps(
+        file_digests,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    if hashlib.sha256(canonical).hexdigest() != expected_digest:
         raise ValueError("Retained candidate digest does not match its files.")
+
+    document: dict[str, Any] = {
+        "schema_version": 1,
+        "digest_format": PACKAGE_DIGEST_FORMAT,
+        "candidate_sha256": expected_digest,
+        "files": normalized_files,
+    }
+    if normalized_b64:
+        document["files_base64"] = normalized_b64
+    return document
+
+
+def validate_and_retain_candidate(
+    usage_dir: Path, retained: Any, expected_digest: str | None
+) -> None:
+    """Verify canonical candidate files against their digest and persist atomically."""
+    document = verify_retained_candidate(retained, expected_digest)
+    assert isinstance(expected_digest, str)
 
     root = usage_dir / "passing-candidates"
     private_directory(root)
@@ -201,11 +310,6 @@ def validate_and_retain_candidate(
         if not target.is_file():
             raise ValueError("Retained candidate target must be a regular file.")
         return
-    document = {
-        "schema_version": 1,
-        "candidate_sha256": expected_digest,
-        "files": normalized_files,
-    }
     temporary = root / f".candidate-{expected_digest}-{os.getpid()}-{time.time_ns()}.tmp"
     try:
         with private_file(temporary) as output:
@@ -272,6 +376,7 @@ class EvaluatorProxy:
         )
         self._active = 0
         self._waiters: deque[asyncio.Event] = deque()
+        self._select_lock = asyncio.Lock()
         self.client: httpx.AsyncClient | None = (
             httpx.AsyncClient(
                 timeout=httpx.Timeout(self.timeout_seconds, connect=10.0),
@@ -636,3 +741,239 @@ class EvaluatorProxy:
         finally:
             self._active -= 1
             self._wake_next_waiter()
+
+    async def select_final_response(self, request: Request) -> Response:
+        """Select a run-local retained valid candidate as the explicit final submission."""
+        if not self.enabled:
+            return JSONResponse({"error": "No evaluator sidecar assigned."}, status_code=404)
+        if request.url.query:
+            return JSONResponse(
+                {"error": "Evaluator requests do not accept query parameters."},
+                status_code=400,
+            )
+        if self.gateway.stopping:
+            return JSONResponse(
+                {"error": "Gateway is stopping; final selection cannot be recorded."},
+                status_code=503,
+            )
+        raw_ctype = request.headers.get("content-type", "")
+        if raw_ctype:
+            media_type = raw_ctype.partition(";")[0].strip().lower()
+            if media_type != "application/json":
+                return JSONResponse(
+                    {"error": "select-final requires application/json."}, status_code=400
+                )
+        body = await request.body()
+        if not 0 < len(body) <= MAX_SELECT_FINAL_BYTES:
+            return JSONResponse(
+                {"error": "missing or oversized selection payload"}, status_code=400
+            )
+        try:
+            payload = json.loads(body)
+        except (ValueError, UnicodeError, RecursionError):
+            return JSONResponse(
+                {"error": "Selection payload must be valid JSON."}, status_code=400
+            )
+        if not isinstance(payload, dict):
+            return JSONResponse(
+                {"error": "Selection payload must be a JSON object."}, status_code=400
+            )
+        if unknown := sorted(set(payload) - {"candidate_sha256", "finalize"}):
+            return JSONResponse(
+                {"error": f"Unknown selection fields: {', '.join(unknown)}."},
+                status_code=400,
+            )
+        candidate_sha256 = payload.get("candidate_sha256")
+        if not isinstance(candidate_sha256, str) or not SHA256_RE.fullmatch(candidate_sha256):
+            return JSONResponse(
+                {"error": "candidate_sha256 must be a 64-character lowercase hex digest."},
+                status_code=400,
+            )
+        raw_finalize = payload.get("finalize", False)
+        if type(raw_finalize) is not bool:
+            return JSONResponse(
+                {"error": "finalize must be a boolean."}, status_code=400
+            )
+        finalize = raw_finalize
+        request_id = getattr(request.state, "request_id", None)
+
+        async with self._select_lock:
+            if self.gateway.stopping:
+                return JSONResponse(
+                    {"error": "Gateway is stopping; final selection cannot be recorded."},
+                    status_code=503,
+                )
+
+            usage_dir = self.gateway.ledger.directory
+            selection_dir = usage_dir / "final-submission"
+            if selection_dir.is_symlink():
+                return JSONResponse(
+                    {"error": "Final selection storage failed safety verification."},
+                    status_code=409,
+                )
+            selection_path = selection_dir / "selection.json"
+            try:
+                existing_handle = private_read(selection_path)
+            except (ValueError, OSError):
+                return JSONResponse(
+                    {"error": "Final selection storage failed safety verification."},
+                    status_code=409,
+                )
+            if existing_handle is not None:
+                with existing_handle:
+                    existing_raw = existing_handle.read(MAX_SELECT_FINAL_BYTES + 1)
+                if len(existing_raw) > MAX_SELECT_FINAL_BYTES:
+                    return JSONResponse(
+                        {"error": "Existing final selection exceeds size limit."},
+                        status_code=409,
+                    )
+                try:
+                    existing = json.loads(existing_raw)
+                except (ValueError, UnicodeError, RecursionError):
+                    return JSONResponse(
+                        {"error": "Existing final selection storage is corrupted."},
+                        status_code=409,
+                    )
+                if (
+                    not isinstance(existing, dict)
+                    or type(existing.get("schema_version")) is not int
+                    or existing["schema_version"] != 1
+                    or existing.get("run_id") != self.gateway.run_id
+                    or not isinstance(existing.get("candidate_sha256"), str)
+                    or not SHA256_RE.fullmatch(existing["candidate_sha256"])
+                    or type(existing.get("finalize")) is not bool
+                ):
+                    return JSONResponse(
+                        {"error": "Existing final selection storage is corrupted."},
+                        status_code=409,
+                    )
+                existing_sha = existing["candidate_sha256"]
+                existing_finalized = existing["finalize"]
+                if existing_finalized:
+                    if existing_sha == candidate_sha256 and finalize:
+                        return JSONResponse(
+                            {
+                                "status": "ok",
+                                "run_id": self.gateway.run_id,
+                                "candidate_sha256": candidate_sha256,
+                                "finalize": True,
+                                "selected_at": existing.get("selected_at"),
+                                "digest_format": existing.get("digest_format"),
+                            },
+                            status_code=200,
+                        )
+                    return JSONResponse(
+                        {"error": "Final submission is already finalized and locked."},
+                        status_code=409,
+                    )
+                if existing_sha == candidate_sha256 and not finalize:
+                    return JSONResponse(
+                        {
+                            "status": "ok",
+                            "run_id": self.gateway.run_id,
+                            "candidate_sha256": candidate_sha256,
+                            "finalize": False,
+                            "selected_at": existing.get("selected_at"),
+                            "digest_format": existing.get("digest_format"),
+                        },
+                        status_code=200,
+                    )
+
+            passing_dir = usage_dir / "passing-candidates"
+            if passing_dir.is_symlink():
+                return JSONResponse(
+                    {"error": "Retained candidate storage failed safety verification."},
+                    status_code=409,
+                )
+            retained_path = passing_dir / f"{candidate_sha256}.json"
+            try:
+                saved = private_read(retained_path)
+            except (ValueError, OSError):
+                return JSONResponse(
+                    {"error": "Retained candidate storage failed safety verification."},
+                    status_code=409,
+                )
+            if saved is None:
+                return JSONResponse(
+                    {
+                        "error": (
+                            "Unknown or unvalidated candidate_sha256; "
+                            "only retained passing candidates may be selected."
+                        )
+                    },
+                    status_code=404,
+                )
+            with saved:
+                raw_retained = saved.read(MAX_EVALUATOR_RESPONSE_BYTES + 1)
+            if len(raw_retained) > MAX_EVALUATOR_RESPONSE_BYTES:
+                return JSONResponse(
+                    {"error": "Retained candidate exceeds size limit."}, status_code=409
+                )
+            try:
+                retained_doc = json.loads(raw_retained)
+                verified = verify_retained_candidate(retained_doc, candidate_sha256)
+            except (ValueError, TypeError, UnicodeError, RecursionError):
+                return JSONResponse(
+                    {"error": "Retained candidate failed digest verification."},
+                    status_code=409,
+                )
+
+            selected_at = utc_now()
+            selection_doc = {
+                "schema_version": 1,
+                "run_id": self.gateway.run_id,
+                "candidate_sha256": candidate_sha256,
+                "finalize": finalize,
+                "selected_at": selected_at,
+                "digest_format": verified.get("digest_format", "legacy-null-delimited-v1"),
+                "retained_path": f"passing-candidates/{candidate_sha256}.json",
+            }
+            try:
+                private_directory(selection_dir)
+                if selection_path.is_symlink():
+                    raise ValueError("Final selection path cannot be a symlink.")
+                temporary = (
+                    selection_dir
+                    / f".selection-{os.getpid()}-{time.time_ns()}.tmp"
+                )
+                try:
+                    with private_file(temporary) as output:
+                        json.dump(
+                            selection_doc,
+                            output,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                        )
+                        output.write("\n")
+                        output.flush()
+                        os.fsync(output.fileno())
+                    temporary.replace(selection_path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                return JSONResponse(
+                    {"error": "Failed to persist final selection."}, status_code=500
+                )
+
+            self.gateway.ledger.emit(
+                source="evaluator",
+                kind="evaluation.final_selected",
+                request_id=request_id,
+                data={
+                    "operation": "select_final",
+                    "candidate_sha256": candidate_sha256,
+                    "finalize": finalize,
+                },
+            )
+            return JSONResponse(
+                {
+                    "status": "ok",
+                    "run_id": self.gateway.run_id,
+                    "candidate_sha256": candidate_sha256,
+                    "finalize": finalize,
+                    "selected_at": selected_at,
+                    "digest_format": selection_doc["digest_format"],
+                },
+                status_code=200,
+            )

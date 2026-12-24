@@ -7,6 +7,7 @@ independent final grading on a frozen candidate snapshot.
 """
 from __future__ import annotations
 
+import argparse
 from contextlib import ExitStack
 import hashlib
 import importlib
@@ -15,6 +16,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import sys
 import tempfile
@@ -25,8 +27,11 @@ import uuid
 from dungeness.credential_access import credential_requirements, prepare_credentials
 from dungeness.package.candidates import (
     MAX_TOTAL_BYTES,
+    candidate_files,
     canonical_json,
     capture_candidate,
+    digest_files,
+    materialize_retained_candidate,
     read_regular_bytes,
     safe_relative,
 )
@@ -37,8 +42,12 @@ RUN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
 ENV_NAME_RE = re.compile(r"[A-Z_][A-Z0-9_]*")
+LOG_NUMBER_RE = re.compile(r"^(\d+)-.*\.log$")
 MAX_INTERACTIVE_SOURCE_BYTES = 32 * 1024 * 1024
 GATEWAY_SETTLE_TIMEOUT_SECONDS = 660
+VALID_PHASES = ("all", "harness", "final-score")
+MAX_SELECTION_BYTES = 16 * 1024
+MAX_RETAINED_JSON_BYTES = 64 * 1024 * 1024
 RESERVED_SCORER_ENV = frozenset({
     "HOME", "PATH", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
     "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME",
@@ -158,10 +167,15 @@ def validate_package_spec(raw: Any) -> dict[str, Any]:
 
     raw_ie = spec.get("interactive_evaluation")
     ie = _mapping({} if raw_ie is None else raw_ie, "interactive_evaluation", {
-        "enabled", "mode", "max_parallel", "max_waiters", "submissions_limit", "timeout_seconds", "max_source_bytes",
+        "enabled", "mode", "max_parallel", "max_waiters", "submissions_limit",
+        "timeout_seconds", "max_source_bytes", "require_explicit_selection",
     })
-    if type(ie.get("enabled", False)) is not bool or ie.get("mode", "score") not in {"score", "research"}:
-        raise ValueError("Invalid interactive_evaluation.enabled or mode.")
+    if (
+        type(ie.get("enabled", False)) is not bool
+        or ie.get("mode", "score") not in {"score", "dev", "research"}
+        or type(ie.get("require_explicit_selection", False)) is not bool
+    ):
+        raise ValueError("Invalid interactive_evaluation.enabled, mode, or require_explicit_selection.")
     interactive = {
         "enabled": ie.get("enabled", False), "mode": ie.get("mode", "score"),
         "max_parallel": _int(ie.get("max_parallel", 1), "interactive_evaluation.max_parallel", 1, 16),
@@ -170,9 +184,11 @@ def validate_package_spec(raw: Any) -> dict[str, Any]:
         "timeout_seconds": final_timeout if ie.get("timeout_seconds") is None else _int(ie["timeout_seconds"], "interactive_evaluation.timeout_seconds", 1),
         "max_source_bytes": _int(ie.get("max_source_bytes", MAX_INTERACTIVE_SOURCE_BYTES),
                                  "interactive_evaluation.max_source_bytes", 1, MAX_INTERACTIVE_SOURCE_BYTES),
+        "require_explicit_selection": ie.get("require_explicit_selection", False),
     }
-    # Rule 6 (code-enforced): refuse ANY interactive run carrying held-out grading secrets.
-    if interactive["enabled"] and final_scorer_env:
+    # Rule 6 (code-enforced): refuse interactive runs carrying held-out grading
+    # secrets unless split dev/final evaluation is explicitly declared (mode == "dev").
+    if interactive["enabled"] and final_scorer_env and interactive["mode"] != "dev":
         raise ValueError("Refusing interactive evaluation when final_scorer_env carries held-out grading secrets.")
 
     raw_ma = spec.get("model_access")
@@ -227,7 +243,8 @@ def validate_package_spec(raw: Any) -> dict[str, Any]:
     return {
         "schema_version": 1, "run_id": run_id, "package": package, "harness": harness,
         "resources": resources, "limits": limits, "interactive_evaluation": interactive,
-        "model_access": model_access, "final_scorer_env": final_scorer_env, "output": output,
+        "model_access": model_access, "final_scorer_env": final_scorer_env,
+        "output": output,
     }
 
 
@@ -286,10 +303,10 @@ def load_verified_source(author, source_path: Path | str, snapshot_dir: Path, ex
             or any(not isinstance(defn[k], str) or not 0 < len(defn[k].encode()) <= m for k, m in (("title", 512), ("description", 16384)))):
         raise ValueError("Invalid definition.json metadata.")
     ev = defn["evaluator"]
-    if not isinstance(ev, dict) or not {"candidate_path", "build", "score"} <= set(ev) or set(ev) - {"candidate_path", "build", "score", "research"}:
+    if not isinstance(ev, dict) or not {"candidate_path", "build", "score"} <= set(ev) or set(ev) - {"candidate_path", "build", "score", "dev_score", "research"}:
         raise ValueError("Unsupported evaluator definition.")
     author.relative(ev["candidate_path"])
-    for key in ("build", "score", *(("research",) if "research" in ev else ())):
+    for key in ("build", "score", *(("dev_score",) if "dev_score" in ev else ()), *(("research",) if "research" in ev else ())):
         author.command_args(ev[key])
     if "content/problem/description.md" not in captured or any(
         n.startswith("content/") and not n.startswith(("content/problem/", "content/workspace/")) for n in captured
@@ -303,21 +320,23 @@ def validate_interactive_policy(definition: dict[str, Any], spec: dict[str, Any]
     ie = spec["interactive_evaluation"]
     if not ie["enabled"]:
         return
-    if spec.get("final_scorer_env"):
+    if spec.get("final_scorer_env") and ie["mode"] != "dev":
         raise ValueError("Refusing interactive evaluation when final_scorer_env carries held-out grading secrets.")
     if definition.get("evaluator", {}).get("research"):
         raise ValueError("Interactive evaluation refused: problem declares evaluator.research; never substitute final score.py.")
-    if ie["mode"] != "score":
+    if ie["mode"] not in {"score", "dev"}:
         raise ValueError(f"Unsupported interactive_evaluation.mode: {ie['mode']!r}.")
 
 
-def validate_host_capacity(spec: dict[str, Any], env: dict[str, Any], actual: dict[str, Any], contract) -> dict[str, int]:
+def validate_host_capacity(
+    spec: dict[str, Any], env: dict[str, Any], actual: dict[str, Any], contract, *, phase: str = "all"
+) -> dict[str, int]:
     """Validate resolved numeric limits against Docker host capacity without clamping."""
     stages = env["limits"]["candidate"]["timeout_seconds"] + env["limits"]["scorer"]["timeout_seconds"]
     if spec["limits"]["final_evaluation_timeout_seconds"] < stages:
         raise ValueError(f"final_evaluation_timeout_seconds ({spec['limits']['final_evaluation_timeout_seconds']}s) is shorter than declared stages ({stages}s).")
     ie = spec["interactive_evaluation"]
-    if ie["enabled"] and ie["timeout_seconds"] < stages:
+    if phase in {"all", "harness"} and ie["enabled"] and ie["timeout_seconds"] < stages:
         raise ValueError(f"interactive_evaluation.timeout_seconds ({ie['timeout_seconds']}s) is shorter than declared stages ({stages}s).")
     if issues := contract.compatibility(env, actual):
         raise ValueError("; ".join(issues))
@@ -330,7 +349,10 @@ def validate_host_capacity(spec: dict[str, Any], env: dict[str, Any], actual: di
             f"the problem's declared per-slot requirement ({declared['cpus']} CPUs, {declared['memory_mib']} MiB)."
         )
     overhead = spec["resources"]["system_overhead_mib"]
-    if ie["enabled"]:
+    if phase == "final-score":
+        req_cpus = slot["cpus"]
+        req_mem = slot["memory_mib"] + overhead
+    elif ie["enabled"]:
         req_cpus = ws["cpus"] + ie["max_parallel"] * slot["cpus"]
         req_mem = ws["memory_mib"] + ie["max_parallel"] * slot["memory_mib"] + overhead
     else:
@@ -398,6 +420,11 @@ def _collect_supplied_credentials(ma: dict[str, Any]) -> dict[str, str]:
     return supplied
 
 
+def is_strict_retention(interactive: dict[str, Any]) -> bool:
+    """Return True when passing interactive candidates must fit in retained storage."""
+    return interactive.get("mode") == "dev" or bool(interactive.get("require_explicit_selection", False))
+
+
 def build_gateway_environment(spec: dict[str, Any], *, env: dict[str, Any], evaluator_port: int | None = None) -> dict[str, str]:
     """Build non-secret environment variables for the Dungeness gateway container."""
     ma, limits = spec["model_access"], spec["limits"]
@@ -434,6 +461,7 @@ def build_gateway_environment(spec: dict[str, Any], *, env: dict[str, Any], eval
         })
     if evaluator_port is not None:
         ie = spec["interactive_evaluation"]
+        strict_retention = is_strict_retention(ie)
         result.update({
             "DUNGENESS_EVALUATOR_PORT": str(evaluator_port),
             "DUNGENESS_MAX_SUBMISSIONS": str(ie["submissions_limit"]),
@@ -442,7 +470,7 @@ def build_gateway_environment(spec: dict[str, Any], *, env: dict[str, Any], eval
             "DUNGENESS_EVALUATOR_DIRECTION": str(env.get("score", {}).get("direction", "minimize")),
             "DUNGENESS_EVALUATOR_TIMEOUT_SECONDS": str(ie["timeout_seconds"]),
             "DUNGENESS_EVALUATOR_MAX_SOURCE_BYTES": str(ie["max_source_bytes"]),
-            "DUNGENESS_EVALUATOR_ALLOW_NULL_RETAINED": "1",
+            "DUNGENESS_EVALUATOR_ALLOW_NULL_RETAINED": "0" if strict_retention else "1",
         })
     return result
 
@@ -467,7 +495,28 @@ def make_final_score_engine(checks_module, author, env: dict[str, Any], output: 
     """DockerChecks subclass injecting final_scorer_env strictly on /output final grading."""
     class FinalScoreEngine(checks_module.DockerChecks):
         def __init__(self) -> None:
-            super().__init__(author, env, output)
+            output_path = Path(output)
+            logs_dir = output_path / "logs"
+            if logs_dir.is_symlink():
+                raise ValueError("Output logs path cannot be a symlink.")
+            if logs_dir.exists():
+                if not logs_dir.is_dir():
+                    raise ValueError("Output logs path must be a directory.")
+                # DockerChecks.__init__ calls self.logs.mkdir() without exist_ok=True.
+                # Initialize against a fresh scratch dir so every base attribute is set
+                # cleanly, then rebind output/logs and advance log_count past Phase 1 logs.
+                with tempfile.TemporaryDirectory(prefix="dungeness-logs-init-") as init_dir:
+                    super().__init__(author, env, Path(init_dir))
+                self.output = output_path
+                self.logs = logs_dir
+                highest = int(getattr(self, "log_count", 0) or 0)
+                for entry in logs_dir.iterdir():
+                    match = LOG_NUMBER_RE.match(entry.name)
+                    if match is not None:
+                        highest = max(highest, int(match.group(1)))
+                self.log_count = highest
+            else:
+                super().__init__(author, env, output_path)
             self._final_scorer_env, self._final_grading_active, self._deadline = dict(final_scorer_env), False, None
 
         def begin_final_grading(self) -> None:
@@ -579,7 +628,8 @@ def _run_harness_phase(*, author, checks, engine, spec: dict[str, Any], source: 
                        definition: dict[str, Any], env: dict[str, Any], stage: Path,
                        output: Path) -> tuple[Path, dict[str, Any], dict[str, Any]]:
     package, ma, limits, ie = spec["package"], spec["model_access"], spec["limits"], spec["interactive_evaluation"]
-    live, need_gateway = ma["mode"] == "live", ma["mode"] == "live" or ie["enabled"]
+    live = ma["mode"] == "live"
+    need_gateway = live or ie["enabled"]
     relative = safe_relative(definition["evaluator"]["candidate_path"])
     entrypoint = resolve_harness_entrypoint(author, spec["harness"])
 
@@ -599,8 +649,10 @@ def _run_harness_phase(*, author, checks, engine, spec: dict[str, Any], source: 
         "gateway": gateway_url, "model": primary["name"] if live else "none",
         "reasoning_effort": primary["reasoning_effort"] if live else "none",
         "evaluation": (
-            {"interactive": True, "command": "/run/openrsi/evaluate", "url": eval_url,
-             "endpoints": {"status": f"{eval_url}/status", "score": f"{eval_url}/score"},
+            {"interactive": True, "mode": ie["mode"], "command": "/run/openrsi/evaluate", "url": eval_url,
+             "endpoints": {"status": f"{eval_url}/status", "score": f"{eval_url}/score",
+                           "select_final": f"{eval_url}/select-final"},
+             "require_explicit_selection": ie.get("require_explicit_selection", False),
              "max_parallel_evaluations": ie["max_parallel"], "submissions_limit": ie["submissions_limit"],
              "timeout_seconds": ie["timeout_seconds"]}
             if ie["enabled"] else {"interactive": False, "command": None}
@@ -699,6 +751,7 @@ def _run_harness_phase(*, author, checks, engine, spec: dict[str, Any], source: 
             if state.get("Running") or state.get("Error"):
                 raise RuntimeError("Harness did not stop cleanly; candidate capture refused.")
             harness_meta = {
+                "run_id": spec["run_id"],
                 "exit_code": state["ExitCode"], "timed_out": timed_out, "started_at": started_at,
                 "finished_at": finished_at, "elapsed_ms": max(0, round((time.monotonic() - started_mono) * 1000)),
             }
@@ -727,9 +780,322 @@ def _run_harness_phase(*, author, checks, engine, spec: dict[str, Any], source: 
             _cleanup_docker(author, session=session, containers=(harness_name, gw_name), networks=(problem_net, agent_net))
 
 
-def run_package(spec_or_path: dict[str, Any] | Path | str, *, validate_only: bool = False,
-                skip_image_check: bool = False) -> dict[str, Any]:
-    """Validate and execute one openrsi-problem-v1 package run."""
+def _read_frozen_selection(usage_dir: Path, expected_run_id: str) -> dict[str, Any] | None:
+    """Read and validate frozen usage/final-submission/selection.json without following symlinks."""
+    if usage_dir.is_symlink():
+        raise ValueError("Usage directory cannot be a symlink.")
+    selection_dir = usage_dir / "final-submission"
+    if selection_dir.is_symlink():
+        raise ValueError("Frozen final selection directory cannot be a symlink.")
+    selection_path = selection_dir / "selection.json"
+    if not selection_path.exists() and not selection_path.is_symlink():
+        return None
+    raw = read_regular_bytes(selection_path, MAX_SELECTION_BYTES)
+    if raw is None:
+        raise ValueError("Frozen final selection file is invalid, oversized, or a symlink.")
+    try:
+        doc = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise ValueError("Frozen final selection file is not valid JSON.") from None
+    if (
+        not isinstance(doc, dict)
+        or type(doc.get("schema_version")) is not int
+        or doc["schema_version"] != 1
+        or not isinstance(doc.get("candidate_sha256"), str)
+        or not SHA256_RE.fullmatch(doc["candidate_sha256"])
+    ):
+        raise ValueError("Frozen final selection file has an invalid schema or candidate_sha256.")
+    if not isinstance(doc.get("run_id"), str) or doc["run_id"] != expected_run_id:
+        raise ValueError("Frozen final selection run_id does not match package spec run_id.")
+    if "finalize" in doc and type(doc["finalize"]) is not bool:
+        raise ValueError("Frozen final selection finalize flag must be a boolean.")
+    return doc
+
+
+def _load_retained_candidate(usage_dir: Path, candidate_sha256: str) -> dict[str, Any]:
+    if not isinstance(candidate_sha256, str) or not SHA256_RE.fullmatch(candidate_sha256):
+        raise ValueError("Invalid retained candidate digest.")
+    if usage_dir.is_symlink():
+        raise ValueError("Usage directory cannot be a symlink.")
+    passing_dir = usage_dir / "passing-candidates"
+    if passing_dir.is_symlink():
+        raise ValueError("Retained passing candidates directory cannot be a symlink.")
+    retained_path = passing_dir / f"{candidate_sha256}.json"
+    raw = read_regular_bytes(retained_path, MAX_RETAINED_JSON_BYTES)
+    if raw is None:
+        raise ValueError(f"Retained passing candidate missing or inaccessible: {candidate_sha256}")
+    try:
+        doc = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise ValueError(f"Retained passing candidate is not valid JSON: {candidate_sha256}") from None
+    if not isinstance(doc, dict):
+        raise ValueError(f"Retained passing candidate must be a JSON object: {candidate_sha256}")
+    return doc
+
+
+def _remove_candidate_snapshot(dst_dir: Path) -> None:
+    """Remove an existing non-symlink output/candidate directory cleanly."""
+    if dst_dir.is_symlink():
+        raise ValueError("Output candidate directory cannot be a symlink.")
+    if not dst_dir.exists():
+        return
+    if not dst_dir.is_dir():
+        raise ValueError("Output candidate path must be a directory.")
+    dst_dir.chmod(0o700)
+    # Captured candidate files are chmod 0o444; ensure owner write before removal,
+    # refusing symlinks before chmod so links outside output/candidate are never touched.
+    for root_dir, dirnames, filenames in os.walk(dst_dir, followlinks=False):
+        root_path = Path(root_dir)
+        for name in dirnames:
+            path = root_path / name
+            if path.is_symlink():
+                raise ValueError("Output candidate directory cannot contain symlinks.")
+            path.chmod(0o700)
+        for name in filenames:
+            path = root_path / name
+            if path.is_symlink():
+                raise ValueError("Output candidate directory cannot contain symlinks.")
+            path.chmod(0o600)
+    shutil.rmtree(dst_dir)
+
+
+def _replace_candidate_snapshot(src_dir: Path, dst_dir: Path) -> None:
+    """Replace output/candidate cleanly with the verified selected candidate snapshot."""
+    _remove_candidate_snapshot(dst_dir)
+    shutil.copytree(src_dir, dst_dir, symlinks=False)
+    for path in dst_dir.rglob("*"):
+        if path.is_symlink():
+            raise ValueError("Output candidate directory cannot contain symlinks.")
+        if path.is_file():
+            path.chmod(0o444)
+
+
+def _read_harness_phase_metadata(effective_output: Path, expected_run_id: str) -> dict[str, Any]:
+    """Read and validate regular non-symlink harness-phase.json matching expected_run_id."""
+    hp_raw = read_regular_bytes(effective_output / "harness-phase.json", 64 * 1024)
+    if hp_raw is None:
+        raise ValueError("harness-phase.json is missing, oversized, or not a regular file.")
+    try:
+        hp = json.loads(hp_raw)
+    except (ValueError, UnicodeError):
+        raise ValueError("harness-phase.json is not valid JSON.") from None
+    if (
+        not isinstance(hp, dict)
+        or type(hp.get("schema_version")) is not int
+        or hp["schema_version"] != 1
+        or hp.get("phase") != "harness"
+    ):
+        raise ValueError("harness-phase.json has an invalid schema or phase.")
+    if not isinstance(hp.get("run_id"), str) or hp["run_id"] != expected_run_id:
+        raise ValueError("harness-phase.json run_id does not match package spec run_id.")
+    if not isinstance(hp.get("started_at"), str) or not hp["started_at"]:
+        raise ValueError("harness-phase.json is missing a valid started_at timestamp.")
+    ws_digest = hp.get("workspace_candidate_digest")
+    if ws_digest is not None and (not isinstance(ws_digest, str) or not SHA256_RE.fullmatch(ws_digest)):
+        raise ValueError("harness-phase.json has an invalid workspace_candidate_digest.")
+    if "workspace_candidate_is_file" in hp and type(hp["workspace_candidate_is_file"]) is not bool:
+        raise ValueError("harness-phase.json workspace_candidate_is_file must be a boolean.")
+    return hp
+
+
+def _prepare_final_candidate(
+    *,
+    effective_output: Path,
+    root: Path,
+    definition: dict[str, Any],
+    spec: dict[str, Any],
+    workspace_candidate_path: Path | None = None,
+) -> tuple[Path | None, str | None, str, dict[str, Any] | None]:
+    """Resolve and verify the candidate directory to be graded by final scoring."""
+    candidate_rel = definition["evaluator"]["candidate_path"]
+    usage_dir = effective_output / "usage"
+    cand_dir = effective_output / "candidate"
+    selection = _read_frozen_selection(usage_dir, spec["run_id"])
+    if selection is not None:
+        selected_sha = selection["candidate_sha256"]
+        retained_doc = _load_retained_candidate(usage_dir, selected_sha)
+        staged_dir = root / "selected-candidate"
+        materialize_retained_candidate(retained_doc, staged_dir, candidate_rel, selected_sha)
+        _replace_candidate_snapshot(staged_dir, cand_dir)
+        return staged_dir, selected_sha, "explicit_selection", None
+
+    if spec["interactive_evaluation"].get("require_explicit_selection", False):
+        _remove_candidate_snapshot(cand_dir)
+        return (
+            None,
+            None,
+            "missing_required_selection",
+            {"status": "invalid", "reason": "explicit_final_selection_missing"},
+        )
+
+    if workspace_candidate_path is not None:
+        try:
+            _, candidate_digest = capture_candidate(
+                workspace_candidate_path,
+                cand_dir,
+                candidate_rel,
+                max_bytes=MAX_TOTAL_BYTES,
+            )
+        except ValueError:
+            _remove_candidate_snapshot(cand_dir)
+            return (
+                None,
+                None,
+                "workspace_fallback",
+                {"status": "invalid", "reason": "candidate_missing_or_file_policy"},
+            )
+        return cand_dir, candidate_digest, "workspace_fallback", None
+
+    # --phase final-score workspace fallback: verify captured effective_output/candidate
+    # against trusted Phase 1 harness-phase.json metadata.
+    harness_phase_meta = _read_harness_phase_metadata(effective_output, spec["run_id"])
+    expected_ws_digest = harness_phase_meta.get("workspace_candidate_digest")
+    if cand_dir.is_symlink():
+        raise ValueError("Output candidate directory cannot be a symlink.")
+    if expected_ws_digest is None:
+        if cand_dir.exists():
+            raise ValueError(
+                "Unexpected output/candidate directory present when harness-phase.json "
+                "recorded workspace_candidate_digest=None."
+            )
+        return (
+            None,
+            None,
+            "workspace_fallback",
+            {"status": "invalid", "reason": "candidate_missing_or_file_policy"},
+        )
+
+    if not cand_dir.exists() or not cand_dir.is_dir():
+        raise ValueError(
+            "Captured workspace candidate directory is missing before final scoring "
+            f"(expected {expected_ws_digest})."
+        )
+    ws_is_file = bool(harness_phase_meta.get("workspace_candidate_is_file", False))
+    try:
+        if ws_is_file:
+            single_target = cand_dir / safe_relative(Path(candidate_rel).name)
+            files = candidate_files(single_target, candidate_rel, max_bytes=MAX_TOTAL_BYTES)
+        else:
+            files = candidate_files(cand_dir, candidate_rel, max_bytes=MAX_TOTAL_BYTES)
+        recomputed = digest_files(files)
+    except ValueError as err:
+        raise ValueError(
+            f"Captured workspace candidate failed integrity check before final scoring: {err}"
+        ) from None
+    if recomputed != expected_ws_digest:
+        raise ValueError(
+            f"Captured workspace candidate digest mismatch before final scoring "
+            f"(expected {expected_ws_digest}, got {recomputed})."
+        )
+    return cand_dir, recomputed, "workspace_fallback", None
+
+
+def _write_final_artifacts(
+    *,
+    author,
+    effective_output: Path,
+    spec: dict[str, Any],
+    definition: dict[str, Any],
+    env: dict[str, Any],
+    actual: dict[str, Any],
+    started_at: str,
+    harness_meta: dict[str, Any],
+    summary: dict[str, Any],
+    evaluation: dict[str, Any],
+    candidate_digest: str | None,
+    selection_source: str,
+) -> dict[str, Any]:
+    package = spec["package"]
+    candidate_rel = definition["evaluator"]["candidate_path"]
+    finished_at = utc_now()
+    result_doc = {
+        "schema_version": 1, "run_id": spec["run_id"],
+        "problem": {"id": definition["id"], "release": definition["release"], "candidate_path": candidate_rel},
+        "evaluation": evaluation, "candidate_digest": candidate_digest,
+        "selection_source": selection_source,
+        "runtime": actual, "verification_gaps": env["verification_gaps"],
+    }
+    author.write_json(effective_output / "result.json", result_doc)
+
+    eval_summary = summary.get("evaluation") if isinstance(summary.get("evaluation"), dict) else {}
+    author.write_json(effective_output / "record.json", {
+        "schema_version": 1, "type": "package-run", "id": spec["run_id"], "created_at": started_at,
+        "data": {
+            "run_id": spec["run_id"], "status": "completed", "started_at": started_at, "finished_at": finished_at,
+            "problem": {"id": definition["id"], "release": definition["release"],
+                        "source_sha256": package["source_sha256"], "tools_sha256": package["tools_sha256"]},
+            "harness": {"exit_code": harness_meta["exit_code"], "timed_out": harness_meta["timed_out"]},
+            "metric": env["score"],
+            "evaluation": {
+                "status": evaluation.get("status"), "score": evaluation.get("score"),
+                "candidate_digest": candidate_digest,
+                "selection_source": selection_source,
+                "interactive_enabled": spec["interactive_evaluation"]["enabled"],
+                "interactive_submissions_used": eval_summary.get("submissions_used", 0),
+                "interactive_best_score": eval_summary.get("best_score"),
+            },
+            "usage": summary.get("usage", {}),
+        },
+    })
+    return result_doc
+
+
+def _read_prior_harness_state(effective_output: Path, spec: dict[str, Any]) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    expected_run_id = spec["run_id"]
+    hp = _read_harness_phase_metadata(effective_output, expected_run_id)
+
+    hm_raw = read_regular_bytes(effective_output / "harness.json", 64 * 1024)
+    if hm_raw is None:
+        raise ValueError("harness.json is missing, oversized, or not a regular file.")
+    try:
+        harness_meta = json.loads(hm_raw)
+    except (ValueError, UnicodeError):
+        raise ValueError("harness.json is not valid JSON.") from None
+    if not isinstance(harness_meta, dict):
+        raise ValueError("harness.json must be a JSON object.")
+    if not isinstance(harness_meta.get("run_id"), str) or harness_meta["run_id"] != expected_run_id:
+        raise ValueError("harness.json run_id does not match package spec run_id.")
+    exit_code = harness_meta.get("exit_code")
+    if exit_code is not None and type(exit_code) is not int:
+        raise ValueError("harness.json exit_code must be an integer or null.")
+    if type(harness_meta.get("timed_out")) is not bool:
+        raise ValueError("harness.json timed_out must be a boolean.")
+    started_at = harness_meta.get("started_at")
+    if not isinstance(started_at, str) or not started_at:
+        started_at = hp["started_at"]
+
+    usage_dir = effective_output / "usage"
+    if usage_dir.is_symlink():
+        raise ValueError("usage directory cannot be a symlink.")
+    summary_raw = read_regular_bytes(usage_dir / "summary.json", 1024 * 1024)
+    if summary_raw is None:
+        raise ValueError("usage/summary.json is missing, oversized, or not a regular file.")
+    try:
+        summary = json.loads(summary_raw)
+    except (ValueError, UnicodeError):
+        raise ValueError("usage/summary.json is not valid JSON.") from None
+    if not isinstance(summary, dict):
+        raise ValueError("usage/summary.json must be a JSON object.")
+    if not isinstance(summary.get("run_id"), str) or summary["run_id"] != expected_run_id:
+        raise ValueError("usage/summary.json run_id does not match package spec run_id.")
+    usage = summary.get("usage")
+    if not isinstance(usage, dict):
+        raise ValueError("usage/summary.json must contain a usage JSON object.")
+    if usage.get("model_accounting_state") != "settled":
+        raise RuntimeError("Model accounting is incomplete; no graded result will be issued.")
+    return started_at, harness_meta, summary
+
+
+def run_package(
+    spec_or_path: dict[str, Any] | Path | str,
+    *,
+    validate_only: bool = False,
+    skip_image_check: bool = False,
+    phase: str = "all",
+) -> dict[str, Any]:
+    """Validate and execute one openrsi-problem-v1 package run (or one split phase)."""
+    if phase not in VALID_PHASES:
+        raise ValueError(f"Unsupported run-package phase {phase!r}; expected one of {', '.join(VALID_PHASES)}.")
     if skip_image_check and not validate_only:
         raise ValueError("skip_image_check is only permitted with validate_only=True.")
     raw = json.loads(Path(spec_or_path).read_text(encoding="utf-8")) if isinstance(spec_or_path, (Path, str)) else spec_or_path
@@ -739,9 +1105,13 @@ def run_package(spec_or_path: dict[str, Any] | Path | str, *, validate_only: boo
 
     output = Path(spec["output"])
     if not validate_only:
-        if output.exists() and (not output.is_dir() or any(output.iterdir())):
-            raise ValueError(f"Output directory already exists and is not empty: {output}")
-        output.mkdir(parents=True, mode=0o755, exist_ok=True)
+        if phase in {"all", "harness"}:
+            if output.exists() and (not output.is_dir() or any(output.iterdir())):
+                raise ValueError(f"Output directory already exists and is not empty: {output}")
+            output.mkdir(parents=True, mode=0o755, exist_ok=True)
+        else:
+            if output.is_symlink() or not output.is_dir():
+                raise ValueError(f"Output directory must already exist for --phase {phase}: {output}")
 
     engine_ref: list[Any] = [None]
 
@@ -749,7 +1119,8 @@ def run_package(spec_or_path: dict[str, Any] | Path | str, *, validate_only: boo
         source_dir = root / "source"
         definition = load_verified_source(author, Path(package["source"]), source_dir, package["source_sha256"])
         validate_interactive_policy(definition, spec)
-        resolve_harness_entrypoint(author, spec["harness"])
+        if phase in {"all", "harness"}:
+            resolve_harness_entrypoint(author, spec["harness"])
 
         env = contract.environment(source_dir, author)
         declared = env["requirements"]["architecture"]
@@ -757,17 +1128,27 @@ def run_package(spec_or_path: dict[str, Any] | Path | str, *, validate_only: boo
             raise ValueError(f"Runtime architecture {package['architecture']!r} is unsupported by problem.")
         env["requirements"]["architecture"] = package["architecture"]
         actual = checks.docker_runtime(author, env, effective_output)
-        required_capacity = validate_host_capacity(spec, env, actual, contract)
+        required_capacity = validate_host_capacity(spec, env, actual, contract, phase=phase)
 
         if not skip_image_check:
-            images = [spec["harness"]["image"], package["evaluator_image"],
-                      *([package["gateway_image"]] if package["gateway_image"] else [])]
+            if phase == "final-score":
+                images = [package["evaluator_image"]]
+            elif phase == "harness":
+                need_gw = spec["model_access"]["mode"] == "live" or spec["interactive_evaluation"]["enabled"]
+                images = [
+                    spec["harness"]["image"],
+                    *([package["evaluator_image"]] if spec["interactive_evaluation"]["enabled"] else []),
+                    *([package["gateway_image"]] if need_gw and package["gateway_image"] else []),
+                ]
+            else:
+                images = [spec["harness"]["image"], package["evaluator_image"],
+                          *([package["gateway_image"]] if package["gateway_image"] else [])]
             for image in dict.fromkeys(images):
                 inspect_image(author, image, package["architecture"])
 
         if validate_only:
             return {
-                "valid": True, "run_id": spec["run_id"],
+                "valid": True, "run_id": spec["run_id"], "phase": phase,
                 "problem": {"id": definition["id"], "release": definition["release"],
                             "candidate_path": definition["evaluator"]["candidate_path"]},
                 "required_capacity": required_capacity, "runtime": actual,
@@ -776,10 +1157,43 @@ def run_package(spec_or_path: dict[str, Any] | Path | str, *, validate_only: boo
                 "images_checked": not skip_image_check,
             }
 
+        if phase == "final-score":
+            started_at, harness_meta, summary = _read_prior_harness_state(effective_output, spec)
+            engine = make_final_score_engine(
+                checks, author, env, effective_output,
+                final_scorer_env=spec["final_scorer_env"],
+                deadline_seconds=spec["limits"]["final_evaluation_timeout_seconds"],
+            )
+            engine_ref[0] = engine
+            try:
+                grade_dir, candidate_digest, selection_source, invalid_eval = _prepare_final_candidate(
+                    effective_output=effective_output, root=root, definition=definition, spec=spec,
+                )
+                if invalid_eval is not None or grade_dir is None:
+                    evaluation = invalid_eval or {"status": "invalid", "reason": "candidate_missing_or_file_policy"}
+                else:
+                    engine.begin_final_grading()
+                    try:
+                        evaluation = checks.score(
+                            author, engine, package["evaluator_image"], definition["evaluator"],
+                            grade_dir, root / "score", env,
+                        )
+                    finally:
+                        engine.end_final_grading()
+                return _write_final_artifacts(
+                    author=author, effective_output=effective_output, spec=spec,
+                    definition=definition, env=env, actual=actual, started_at=started_at,
+                    harness_meta=harness_meta, summary=summary, evaluation=evaluation,
+                    candidate_digest=candidate_digest, selection_source=selection_source,
+                )
+            finally:
+                engine.close()
+
         started_at = utc_now()
+        # Defense in depth: --phase harness never receives final_scorer_env.
         engine = make_final_score_engine(
             checks, author, env, effective_output,
-            final_scorer_env=spec["final_scorer_env"],
+            final_scorer_env={} if phase == "harness" else spec["final_scorer_env"],
             deadline_seconds=spec["limits"]["final_evaluation_timeout_seconds"],
         )
         engine_ref[0] = engine
@@ -788,52 +1202,61 @@ def run_package(spec_or_path: dict[str, Any] | Path | str, *, validate_only: boo
                 author=author, checks=checks, engine=engine, spec=spec, source=source_dir,
                 definition=definition, env=env, stage=root / "harness", output=effective_output,
             )
-            candidate_rel, candidate_digest = definition["evaluator"]["candidate_path"], None
-            try:
-                _, candidate_digest = capture_candidate(
-                    candidate_path, effective_output / "candidate", candidate_rel, max_bytes=MAX_TOTAL_BYTES,
-                )
-            except ValueError:
-                evaluation = {"status": "invalid", "reason": "candidate_missing_or_file_policy"}
+            if phase == "harness":
+                candidate_rel = definition["evaluator"]["candidate_path"]
+                ws_digest: str | None = None
+                ws_error: str | None = None
+                ws_is_file = False
+                if not spec["interactive_evaluation"].get("require_explicit_selection", False):
+                    try:
+                        ws_is_file = candidate_path.is_file() and not candidate_path.is_symlink()
+                        _, ws_digest = capture_candidate(
+                            candidate_path, effective_output / "candidate", candidate_rel, max_bytes=MAX_TOTAL_BYTES,
+                        )
+                    except ValueError:
+                        ws_is_file = False
+                        ws_error = "candidate_missing_or_file_policy"
+                        _remove_candidate_snapshot(effective_output / "candidate")
+                selection_present = (effective_output / "usage" / "final-submission" / "selection.json").is_file()
+                phase_doc = {
+                    "schema_version": 1,
+                    "phase": "harness",
+                    "run_id": spec["run_id"],
+                    "started_at": started_at,
+                    "finished_at": utc_now(),
+                    "problem": {"id": definition["id"], "release": definition["release"], "candidate_path": candidate_rel},
+                    "harness": harness_meta,
+                    "workspace_candidate_digest": ws_digest,
+                    "workspace_candidate_is_file": ws_is_file,
+                    "workspace_candidate_error": ws_error,
+                    "selection_present": selection_present,
+                    "runtime": actual,
+                }
+                author.write_json(effective_output / "harness-phase.json", phase_doc)
+                return phase_doc
+
+            grade_dir, candidate_digest, selection_source, invalid_eval = _prepare_final_candidate(
+                effective_output=effective_output, root=root, definition=definition, spec=spec,
+                workspace_candidate_path=candidate_path,
+            )
+            if invalid_eval is not None or grade_dir is None:
+                evaluation = invalid_eval or {"status": "invalid", "reason": "candidate_missing_or_file_policy"}
             else:
                 engine.begin_final_grading()
                 try:
                     evaluation = checks.score(
                         author, engine, package["evaluator_image"], definition["evaluator"],
-                        effective_output / "candidate", root / "score", env,
+                        grade_dir, root / "score", env,
                     )
                 finally:
                     engine.end_final_grading()
 
-            finished_at = utc_now()
-            result_doc = {
-                "schema_version": 1, "run_id": spec["run_id"],
-                "problem": {"id": definition["id"], "release": definition["release"], "candidate_path": candidate_rel},
-                "evaluation": evaluation, "candidate_digest": candidate_digest,
-                "runtime": actual, "verification_gaps": env["verification_gaps"],
-            }
-            author.write_json(effective_output / "result.json", result_doc)
-
-            eval_summary = summary.get("evaluation") if isinstance(summary.get("evaluation"), dict) else {}
-            author.write_json(effective_output / "record.json", {
-                "schema_version": 1, "type": "package-run", "id": spec["run_id"], "created_at": started_at,
-                "data": {
-                    "run_id": spec["run_id"], "status": "completed", "started_at": started_at, "finished_at": finished_at,
-                    "problem": {"id": definition["id"], "release": definition["release"],
-                                "source_sha256": package["source_sha256"], "tools_sha256": package["tools_sha256"]},
-                    "harness": {"exit_code": harness_meta["exit_code"], "timed_out": harness_meta["timed_out"]},
-                    "metric": env["score"],
-                    "evaluation": {
-                        "status": evaluation.get("status"), "score": evaluation.get("score"),
-                        "candidate_digest": candidate_digest,
-                        "interactive_enabled": spec["interactive_evaluation"]["enabled"],
-                        "interactive_submissions_used": eval_summary.get("submissions_used", 0),
-                        "interactive_best_score": eval_summary.get("best_score"),
-                    },
-                    "usage": summary.get("usage", {}),
-                },
-            })
-            return result_doc
+            return _write_final_artifacts(
+                author=author, effective_output=effective_output, spec=spec,
+                definition=definition, env=env, actual=actual, started_at=started_at,
+                harness_meta=harness_meta, summary=summary, evaluation=evaluation,
+                candidate_digest=candidate_digest, selection_source=selection_source,
+            )
         finally:
             engine.close()
 
@@ -847,20 +1270,30 @@ def run_package(spec_or_path: dict[str, Any] | Path | str, *, validate_only: boo
 def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     os.umask(0o022)
-    args = sys.argv[1:] if argv is None else argv
-    validate_only, skip_image_check = "--validate-only" in args, "--skip-image-check" in args
-    unknown = [a for a in args if a.startswith("-") and a not in {"--validate-only", "--skip-image-check"}]
-    positional = [a for a in args if not a.startswith("-")]
-    if unknown or len(positional) != 1:
-        print("usage: dungeness run-package <spec.json> [--validate-only] [--skip-image-check]", file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(
+        prog="dungeness run-package",
+        usage="dungeness run-package <spec.json> [--validate-only] [--skip-image-check] [--phase {all,harness,final-score}]",
+    )
+    parser.add_argument("spec", help="path to a run-package JSON spec file")
+    parser.add_argument("--validate-only", action="store_true")
+    parser.add_argument("--skip-image-check", action="store_true")
+    parser.add_argument("--phase", choices=VALID_PHASES, default="all")
     try:
-        result = run_package(Path(positional[0]), validate_only=validate_only, skip_image_check=skip_image_check)
+        parsed = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    except SystemExit as err:
+        return int(err.code) if isinstance(err.code, int) else 2
+    try:
+        result = run_package(
+            Path(parsed.spec),
+            validate_only=parsed.validate_only,
+            skip_image_check=parsed.skip_image_check,
+            phase=parsed.phase,
+        )
     except KeyboardInterrupt:
         return 130
     except Exception as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
-    if validate_only:
+    if parsed.validate_only:
         print(json.dumps(result, indent=2, sort_keys=True))
     return 0

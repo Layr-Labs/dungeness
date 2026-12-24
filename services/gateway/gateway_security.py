@@ -17,6 +17,10 @@ MAX_ACTIVE_REQUESTS = 24
 # Separate pool for /evaluator/score (up to 16 active + 32 waiting ceiling) so
 # long-running or queued evaluations can never starve model calls.
 MAX_ACTIVE_EVALUATOR_REQUESTS = 48
+# Separate pool and tight body cap for explicit final-selection requests so
+# they can never starve model calls or evaluator scoring slots.
+MAX_ACTIVE_SELECT_FINAL_REQUESTS = 8
+MAX_SELECT_FINAL_REQUEST_BYTES = 16 * 1024
 REQUEST_BODY_TIMEOUT_SECONDS = 30
 
 
@@ -117,14 +121,22 @@ class RequestBoundsMiddleware:
         self.app = app
         self.active = 0
         self.evaluator_active = 0
+        self.select_final_active = 0
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        is_probe = scope["path"] in {"/healthz", "/status", "/metrics", "/evaluator/status"}
-        is_evaluator = scope["path"] == "/evaluator/score"
-        counted = not is_probe and not is_evaluator
-        limit = 1024 if is_probe else MAX_REQUEST_BYTES
+        path = scope["path"]
+        is_probe = path in {"/healthz", "/status", "/metrics", "/evaluator/status"}
+        is_evaluator = path == "/evaluator/score"
+        is_select_final = path == "/evaluator/select-final"
+        counted = not is_probe and not is_evaluator and not is_select_final
+        if is_probe:
+            limit = 1024
+        elif is_select_final:
+            limit = MAX_SELECT_FINAL_REQUEST_BYTES
+        else:
+            limit = MAX_REQUEST_BYTES
         if counted and self.active >= MAX_ACTIVE_REQUESTS:
             return await admission_error("gateway_capacity", 429, retryable=True)(scope, receive, send)
         if is_evaluator and self.evaluator_active >= MAX_ACTIVE_EVALUATOR_REQUESTS:
@@ -133,11 +145,19 @@ class RequestBoundsMiddleware:
                 status_code=429,
                 headers={"retry-after": "5"},
             )(scope, receive, send)
+        if is_select_final and self.select_final_active >= MAX_ACTIVE_SELECT_FINAL_REQUESTS:
+            return await JSONResponse(
+                {"error": "final selection request capacity reached; retry shortly"},
+                status_code=429,
+                headers={"retry-after": "1"},
+            )(scope, receive, send)
         # No await between checking and incrementing: atomic within the event loop.
         if counted:
             self.active += 1
         elif is_evaluator:
             self.evaluator_active += 1
+        elif is_select_final:
+            self.select_final_active += 1
         try:
             body = bytearray()
             try:
@@ -188,3 +208,5 @@ class RequestBoundsMiddleware:
                 self.active -= 1
             elif is_evaluator:
                 self.evaluator_active -= 1
+            elif is_select_final:
+                self.select_final_active -= 1

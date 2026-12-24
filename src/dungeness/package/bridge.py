@@ -20,7 +20,7 @@ from pathlib import Path
 SIDECAR_CONTRACT = "stateless-evaluator-v1"
 ALLOWED_CONTENT_TYPES = frozenset({"application/x-tar", "application/octet-stream"})
 REQ_ID_RE = re.compile(r"[0-9a-f]{32}")
-MAX_RESPONSE_BYTES = 1024 * 1024
+MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 
 
 def _read_regular(path: Path, limit: int) -> bytes | None:

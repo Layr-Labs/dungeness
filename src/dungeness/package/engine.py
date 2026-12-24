@@ -14,10 +14,12 @@ from typing import Any, Protocol
 
 from dungeness.package.bridge import BRIDGE_PORT, BRIDGE_SCRIPT, EVALUATE_CLI
 from dungeness.package.candidates import (
-    MAX_DEPTH, MAX_ENTRIES, MAX_FILE_BYTES, MAX_FILES,
-    atomic_write_json, digest_files, read_regular_bytes, safe_relative,
+    MAX_DEPTH, MAX_ENTRIES, MAX_FILE_BYTES, MAX_FILES, MAX_RETAINED_CANDIDATE_BYTES,
+    RetainedCandidateTooLarge,
+    atomic_write_json, build_retained_candidate, digest_files,
+    read_regular_bytes, safe_relative,
 )
-from dungeness.package.runner import hardened_container_args, wait_container_healthy
+from dungeness.package.runner import hardened_container_args, is_strict_retention, wait_container_healthy
 
 MAX_SOURCE_BYTES_CEILING = 32 * 1024 * 1024
 MAX_DETAIL_CHARS = 65536
@@ -78,14 +80,16 @@ def _normalize_tar_member(raw_name: str, *, is_dir: bool) -> str | None:
 def unpack_candidate_upload(
     body: bytes, content_type: str, relative: str, target_dir: Path, *,
     filename: str | None = None, max_bytes: int = MAX_SOURCE_BYTES_CEILING,
+    max_extracted_bytes: int | None = None,
     max_files: int = MAX_FILES, max_file_bytes: int = MAX_FILE_BYTES,
 ) -> tuple[dict[str, bytes], str]:
     """Validate an uploaded candidate payload BEFORE writing any bytes to disk."""
     safe_relative(relative)
     if not 0 < len(body) <= max_bytes:
         raise ValueError("missing or oversized candidate")
+    extracted_limit = max_bytes if max_extracted_bytes is None else min(max_bytes, max_extracted_bytes)
     if content_type == "application/octet-stream":
-        if len(body) > min(max_file_bytes, max_bytes):
+        if len(body) > min(max_file_bytes, extracted_limit):
             raise ValueError("Candidate exceeds its 8 MiB file limit.")
         if filename is not None:
             normalized = _normalize_tar_member(filename, is_dir=False)
@@ -141,7 +145,7 @@ def unpack_candidate_upload(
             if len(staged) >= max_files:
                 raise ValueError("Candidate archive contains too many files.")
             total_bytes += member.size
-            if total_bytes > max_bytes:
+            if total_bytes > extracted_limit:
                 raise ValueError("Candidate archive exceeds total byte limit.")
             seen_files_lower.add(lower)
             staged.append((normalized, member))
@@ -156,7 +160,7 @@ def unpack_candidate_upload(
             if data is None or len(data) > max_file_bytes or len(data) != member.size:
                 raise ValueError("Candidate archive member size mismatch or limit exceeded.")
             actual_total += len(data)
-            if actual_total > max_bytes:
+            if actual_total > extracted_limit:
                 raise ValueError("Candidate archive exceeds total byte limit.")
             extracted.append((normalized, data))
 
@@ -289,13 +293,22 @@ class EvalBackend(Protocol):
 
 class ScoreEvalBackend:
     """Score-backed interactive evaluator invoking problem_check.score (zero secrets)."""
-    mode = "score"
 
     def __init__(self, *, author, checks, evaluator_image: str, evaluator_policy: dict[str, Any],
-                 env: dict[str, Any], container_registry: set[str], registry_lock: threading.Lock) -> None:
+                 env: dict[str, Any], container_registry: set[str], registry_lock: threading.Lock,
+                 mode: str = "score", strict_retention: bool | None = None) -> None:
+        if mode not in {"score", "dev"}:
+            raise ValueError(f"Unsupported ScoreEvalBackend mode: {mode!r}")
+        self.mode = mode
+        self.strict_retention = (mode == "dev") if strict_retention is None else bool(strict_retention)
         self.author, self.checks, self.evaluator_image = author, checks, evaluator_image
         self.evaluator_policy, self.env = evaluator_policy, env
         self.container_registry, self.registry_lock, self.note = container_registry, registry_lock, metric_note(env)
+
+    def _effective_policy(self) -> dict[str, Any]:
+        if self.mode == "dev" and "dev_score" in self.evaluator_policy:
+            return {**self.evaluator_policy, "score": self.evaluator_policy["dev_score"]}
+        return self.evaluator_policy
 
     def evaluate(self, candidate_dir: Path, eval_root: Path, candidate_sha256: str,
                  cancel_event: threading.Event, *, on_engine=None) -> dict[str, Any]:
@@ -309,7 +322,7 @@ class ScoreEvalBackend:
             on_engine(eval_engine)
         try:
             scored = self.checks.score(
-                self.author, eval_engine, self.evaluator_image, self.evaluator_policy,
+                self.author, eval_engine, self.evaluator_image, self._effective_policy(),
                 candidate_dir, eval_root / "stage", self.env,
             )
         finally:
@@ -317,10 +330,23 @@ class ScoreEvalBackend:
         if cancel_event.is_set():
             raise EvalCancelled("Interactive evaluation cancelled.")
         valid = isinstance(scored, dict) and scored.get("status") == "evaluated"
+        retained_candidate: dict[str, Any] | None = None
+        if valid:
+            relative = str(self.evaluator_policy.get("candidate_path") or "candidate")
+            try:
+                retained_candidate = build_retained_candidate(
+                    candidate_dir, relative, expected_sha256=candidate_sha256,
+                )
+            except RetainedCandidateTooLarge:
+                if self.strict_retention:
+                    raise
+                retained_candidate = None
         payload: dict[str, Any] = {
             "status": "ok" if valid else "invalid", "valid": valid,
             "score": scored.get("score") if valid else None,
-            "candidate_sha256": candidate_sha256, "retained_candidate": None, "note": self.note,
+            "candidate_sha256": candidate_sha256,
+            "retained_candidate": retained_candidate,
+            "note": self.note,
         }
         if isinstance(scored.get("metrics"), dict) and scored["metrics"]:
             payload["metrics"] = scored["metrics"]
@@ -341,8 +367,8 @@ class ResearchEvalBackend:
 
 
 def make_eval_backend(mode: str, **kwargs) -> EvalBackend:
-    if mode == "score":
-        return ScoreEvalBackend(**kwargs)
+    if mode in {"score", "dev"}:
+        return ScoreEvalBackend(mode=mode, **kwargs)
     if mode == "research":
         return ResearchEvalBackend()
     raise ValueError(f"Unsupported interactive evaluation backend mode: {mode!r}")
@@ -354,13 +380,19 @@ class HostEvalDispatcher:
     def __init__(self, *, author, checks, backend: EvalBackend, relative: str,
                  channel_dir: Path, scratch_root: Path, max_parallel: int,
                  max_source_bytes: int, container_registry: set[str],
-                 registry_lock: threading.Lock) -> None:
+                 registry_lock: threading.Lock, strict_retention: bool | None = None) -> None:
         self.author, self.checks, self.backend = author, checks, backend
         self.relative, self.channel_dir, self.scratch_root = safe_relative(relative), channel_dir, scratch_root
         self.requests_dir, self.responses_dir = channel_dir / "requests", channel_dir / "responses"
         self.cancel_dir, self.shutdown_marker = channel_dir / "cancel", channel_dir / "shutdown"
         self.max_parallel = max(1, int(max_parallel))
         self.max_source_bytes = max(1, min(MAX_SOURCE_BYTES_CEILING, int(max_source_bytes)))
+        if strict_retention is None:
+            self.strict_retention = bool(
+                getattr(backend, "strict_retention", getattr(backend, "mode", None) == "dev")
+            )
+        else:
+            self.strict_retention = bool(strict_retention)
         self._registry, self._registry_lock = container_registry, registry_lock
         self._shutdown, self._seen_ids = threading.Event(), set()
         self._pool: ThreadPoolExecutor | None = None
@@ -441,6 +473,9 @@ class HostEvalDispatcher:
                     _, candidate_sha256 = unpack_candidate_upload(
                         raw_body, content_type, self.relative, candidate_dir,
                         filename=filename, max_bytes=self.max_source_bytes,
+                        max_extracted_bytes=(
+                            MAX_RETAINED_CANDIDATE_BYTES if self.strict_retention else None
+                        ),
                     )
                 except ValueError as err:
                     return self._safe_write_response(req_id, 400, {"error": str(err)[:400]})
@@ -489,15 +524,18 @@ class InteractiveEvalSession:
         self.bridge_container: str | None = None
         registry, lock = set(), threading.Lock()
         ie = spec["interactive_evaluation"]
+        strict_retention = is_strict_retention(ie)
         backend = make_eval_backend(
             ie["mode"], author=author, checks=checks, evaluator_image=spec["package"]["evaluator_image"],
             evaluator_policy=definition["evaluator"], env=env, container_registry=registry, registry_lock=lock,
+            strict_retention=strict_retention,
         )
         self.dispatcher = HostEvalDispatcher(
             author=author, checks=checks, backend=backend, relative=definition["evaluator"]["candidate_path"],
             channel_dir=self.channel_dir, scratch_root=self.scratch_root,
             max_parallel=ie["max_parallel"], max_source_bytes=ie["max_source_bytes"],
             container_registry=registry, registry_lock=lock,
+            strict_retention=strict_retention,
         )
 
     def start(self) -> None:
